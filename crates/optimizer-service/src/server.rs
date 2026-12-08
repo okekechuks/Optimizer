@@ -30,6 +30,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
 
 use crate::data_dir;
+use crate::ecoqos::ProcessEcoQos;
 use crate::games::GameStore;
 use crate::journal::{self, Journal, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
@@ -658,7 +659,10 @@ fn only_unrestorable_left(summary: &RestoreSummary) -> bool {
 /// without the module being active (ADR-020). Each module adds its own here
 /// when it lands.
 fn restorers() -> Vec<Box<dyn Restorer>> {
-    vec![Box::new(OperationRestorer(ProcessPriority))]
+    vec![
+        Box::new(OperationRestorer(ProcessPriority)),
+        Box::new(OperationRestorer(ProcessEcoQos)),
+    ]
 }
 
 fn create_instance(security: &mut SecurityDescriptor, first: bool) -> io::Result<NamedPipeServer> {

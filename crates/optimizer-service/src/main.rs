@@ -11,6 +11,7 @@
 //!   (no arguments)                    Started by the Service Control Manager
 
 mod data_dir;
+mod ecoqos;
 mod games;
 mod install;
 mod journal;
@@ -18,6 +19,7 @@ mod log;
 mod operation;
 mod os_check;
 mod priority;
+mod process_target;
 mod security;
 mod server;
 mod service_host;

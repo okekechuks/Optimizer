@@ -323,3 +323,21 @@ Record decisions here before implementation hardens them into code. Each entry s
   - A program that sets its own priority later is not fought over: restore sees a class that is neither the original nor the one set, and leaves it.
   - `ModuleId::ProcessPriority` is added without raising the protocol version, because nothing reports modules to the UI yet. The version must be raised when the service first sends module reports.
   - Not yet run as the service (SYSTEM) on another user's process. The tests use processes of the same user.
+
+## ADR-023 — EcoQoS prototype
+
+- **Status:** Decided (9 December 2026); GO-034
+- **Date:** 9 December 2026
+- **Context:** OPTIMIZATION_SAFETY §4 allows EcoQoS for clearly non-foreground background work and says it is a scheduling signal, not a core placement. GO-034 asks for the state to be recorded and restored, with no claim of efficiency-core placement.
+- **Decision:**
+  - **What is changed.** Only the execution-speed part of the process's power-throttling policy, set through `SetProcessInformation(ProcessPowerThrottling)`. It has three states: decided by Windows (default), EcoQoS and HighQoS. The journal records the state by name (`default`, `eco`, `high`).
+  - **One direction.** The module sets EcoQoS, and only on a process whose execution speed Windows decides. A process that chose its own, by asking for EcoQoS or HighQoS or through Efficiency mode in Task Manager, is skipped.
+  - **Only our bit.** Each write reads the process's throttling masks and writes them back with only the execution-speed bit changed, on the same handle. Other policies, such as ignoring timer resolution, stay as the process set them.
+  - **Shared gates.** The approved list, the start-time check and the classifier (ADR-021) now live in `process_target`, used by both the priority and EcoQoS modules, together with the safe process opening of ADR-022. A module states its change as a desired state and a rule for which current states it may start from.
+  - **Restore.** Through `OperationRestorer`, registered with recovery: an ended process, or one whose execution speed was changed by something else, is left as it is and the record says why.
+  - **No placement claims.** Nothing in the product may say that EcoQoS moves a process to efficiency cores. Windows decides scheduling; on a hybrid CPU it may prefer them, and on other CPUs EcoQoS mainly lowers clock speed for that work.
+- **Not decided here:** which processes are approved and when the module runs (GO-035, GO-037).
+- **Tested:** 7 tests, 6 of them on real child processes: mark, verify with Windows and restore; recovery after the service dies; a timer-resolution policy kept through apply and restore; EcoQoS and HighQoS chosen by the process left alone; a changed or ended process left alone; unapproved and reused-ID processes never touched. The 8 priority tests pass unchanged on the shared code.
+- **Consequences:**
+  - Windows may apply EcoQoS on its own to background windows while the state is "decided by Windows". That is not a change by this product, and restore returning to "decided by Windows" lets it continue.
+  - Not yet run as the service (SYSTEM) on another user's process.

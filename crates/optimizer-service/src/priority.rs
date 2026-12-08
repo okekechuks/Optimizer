@@ -8,10 +8,10 @@
 //! - Realtime cannot be expressed. [`PriorityClass`] has no such value, a
 //!   journal record that names it cannot be read, and a process found at
 //!   Realtime is never touched.
-//! - A target must be on an explicit approved list and must not be protected
-//!   by `process-engine`. Both are checked before anything is read or written.
+//! - A target passes the gates every per-process module shares
+//!   (`process_target`): approved, identified, and not protected.
 //!
-//! The change itself goes through [`operation::apply`], so the original class
+//! The change itself goes through `operation::apply`, so the original class
 //! is in the journal before the new one is set, and it is restored by
 //! [`OperationRestorer`] like every other module's change.
 
@@ -20,24 +20,21 @@
 // restorer.
 #![allow(dead_code)]
 
-use std::collections::HashSet;
 use std::fmt;
 
 use game_detection::ProcessInfo;
 use optimizer_core::protocol::ModuleId;
-use process_engine::{Classification, Context, Facts, Protection, classify};
+use process_engine::{Context, Facts};
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
-    GetProcessTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess,
-    PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
+    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
 };
 
-use crate::journal::{ErrorInfo, Journal};
-use crate::log::log_info;
-use crate::operation::{self, ApplyOutcome, OpError, Operation, Recorded};
+use crate::journal::Journal;
+use crate::operation::{ApplyOutcome, OpError, Operation, Recorded};
+use crate::process_target::{self, Approved, Change, Target, last_error, open, win_error};
 
 /// `REALTIME_PRIORITY_CLASS`. Named here only so it can be refused.
 const WINDOWS_REALTIME: u32 = 0x100;
@@ -101,88 +98,6 @@ pub const LOWERED: PriorityClass = PriorityClass::BelowNormal;
 /// the user or by the program itself, and is not ours to change.
 pub const LOWERED_FROM: PriorityClass = PriorityClass::Normal;
 
-/// A process, by ID and start time, so a reused ID is never mistaken for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Target {
-    pub pid: u32,
-    pub create_time: u64,
-}
-
-/// The executables the user or policy has approved for lowering, by file
-/// name. Nothing outside it is touched, however it is classified.
-#[derive(Clone, Debug, Default)]
-pub struct Approved(HashSet<String>);
-
-impl Approved {
-    pub fn new<I, S>(names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        Self(
-            names
-                .into_iter()
-                .map(|n| n.as_ref().trim().to_lowercase())
-                .filter(|n| !n.is_empty())
-                .collect(),
-        )
-    }
-
-    fn contains(&self, file_name: &str) -> bool {
-        self.0.contains(&file_name.to_lowercase())
-    }
-}
-
-/// Why a process was not lowered, as the skip reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    NotApproved(String),
-    Protected(Protection),
-    /// Its start time is unknown, so its ID could later belong to another
-    /// program.
-    NoIdentity,
-}
-
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotApproved(name) => write!(f, "{name} is not on the approved list"),
-            Self::Protected(protection) => protection.fmt(f),
-            Self::NoIdentity => f.write_str(
-                "its start time could not be read, so it could not be told apart \
-                 from a later process with the same ID",
-            ),
-        }
-    }
-}
-
-/// Policy: may this process be lowered at all? Pure; changes and reads
-/// nothing in the system.
-pub fn check(
-    process: &ProcessInfo,
-    facts: &Facts,
-    ctx: &Context<'_>,
-    approved: &Approved,
-) -> Result<Target, Refusal> {
-    let name = process.file_name();
-    if !approved.contains(name) {
-        return Err(Refusal::NotApproved(name.to_owned()));
-    }
-    // Before classification, which would also protect it, so this rule
-    // does not depend on the classifier.
-    if !process.key.create_time_known() {
-        return Err(Refusal::NoIdentity);
-    }
-    if let Classification::Protected(protection) = classify(process, facts, ctx) {
-        return Err(Refusal::Protected(protection));
-    }
-    Ok(Target {
-        pid: process.key.pid,
-        create_time: process.key.create_time,
-    })
-}
-
 /// Lowers `process` to Below Normal for `session_id`, if policy allows and
 /// it is at Normal. Skips, with the reason, anything else.
 pub fn lower_priority(
@@ -193,40 +108,21 @@ pub fn lower_priority(
     ctx: &Context<'_>,
     approved: &Approved,
 ) -> ApplyOutcome {
-    let name = process.file_name();
-    let target = match check(process, facts, ctx, approved) {
-        Ok(target) => target,
-        Err(refusal) => {
-            // Most processes are simply not approved; logging each of them
-            // would fill the log on every session.
-            if !matches!(refusal, Refusal::NotApproved(_)) {
-                log_info!("priority: skipped {name} ({}): {refusal}", process.key.pid);
+    let change = Change {
+        op: &ProcessPriority,
+        label: "priority",
+        desired: LOWERED,
+        ready: |current| {
+            if *current == LOWERED_FROM {
+                Ok(())
+            } else {
+                Err(format!(
+                    "its priority is {current}, which was set on purpose"
+                ))
             }
-            return ApplyOutcome::Skipped(refusal.to_string());
-        }
+        },
     };
-    let op = ProcessPriority;
-    match op.read(&target) {
-        Ok(current) if current == LOWERED_FROM => {}
-        Ok(current) => {
-            let why = format!("its priority is {current}, which was set on purpose");
-            log_info!("priority: skipped {name} ({}): {why}", target.pid);
-            return ApplyOutcome::Skipped(why);
-        }
-        Err(OpError::Gone(why)) => {
-            log_info!("priority: skipped {name} ({}): {why}", target.pid);
-            return ApplyOutcome::Skipped(why);
-        }
-        Err(OpError::Failed(error)) => {
-            return ApplyOutcome::Failed {
-                error,
-                record: None,
-            };
-        }
-    }
-    let outcome = operation::apply(journal, session_id, &op, &target, &LOWERED);
-    log_info!("priority: {name} ({}): {outcome:?}", target.pid);
-    outcome
+    process_target::change_process(journal, session_id, process, facts, ctx, approved, &change)
 }
 
 /// Reads and sets one process's priority class.
@@ -282,184 +178,29 @@ fn managed(value: u32) -> Result<PriorityClass, OpError> {
     })
 }
 
-/// Opens the process, and confirms it is still the one in `target`.
-fn open(target: &Target, access: PROCESS_ACCESS_RIGHTS) -> Result<Handle, OpError> {
-    // SAFETY: plain Win32 call; the handle is closed by the guard.
-    let handle = unsafe { OpenProcess(access, false, target.pid) }.map_err(|e| {
-        if win32_code(&e) == 87 {
-            // ERROR_INVALID_PARAMETER: no process has this ID.
-            OpError::Gone("the process has ended".into())
-        } else {
-            OpError::Failed(win_error("opening the process", &e))
-        }
-    })?;
-    let handle = Handle(handle);
-    match creation_time(handle.0) {
-        Some(time) if time == target.create_time => {}
-        Some(_) => {
-            return Err(OpError::Gone(
-                "its process ID now belongs to a different program".into(),
-            ));
-        }
-        None => {
-            return Err(OpError::Failed(last_error(
-                "confirming which process this is",
-            )));
-        }
-    }
-    let mut exit_code = 0u32;
-    // SAFETY: a valid handle and an out-pointer.
-    unsafe { GetExitCodeProcess(handle.0, &mut exit_code) }
-        .map_err(|e| OpError::Failed(win_error("checking the process", &e)))?;
-    if exit_code != STILL_ACTIVE.0 as u32 {
-        return Err(OpError::Gone("the process has ended".into()));
-    }
-    Ok(handle)
-}
-
-fn creation_time(process: HANDLE) -> Option<u64> {
-    let (mut created, mut exited, mut kernel, mut user) = Default::default();
-    // SAFETY: four valid FILETIME out-pointers.
-    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
-    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
-}
-
-struct Handle(HANDLE);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle was returned open by the call that created it.
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
-
-/// The Win32 error code inside an `HRESULT` made from one.
-fn win32_code(error: &windows::core::Error) -> u32 {
-    let hr = error.code().0 as u32;
-    if hr >> 16 == 0x8007 { hr & 0xFFFF } else { hr }
-}
-
-fn win_error(what: &str, error: &windows::core::Error) -> ErrorInfo {
-    ErrorInfo::new(
-        Some(win32_code(error)),
-        format!("{what} failed: {}", error.message()),
-    )
-}
-
-fn last_error(what: &str) -> ErrorInfo {
-    win_error(what, &windows::core::Error::from_thread())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::journal::Status;
-    use crate::operation::OperationRestorer;
-    use game_detection::{ProcessKey, ProcessTracker, ProfileSet, sys};
-    use process_engine::{AudioSessions, Foreground};
-    use std::os::windows::io::AsRawHandle;
-    use std::path::PathBuf;
-    use std::process::{Child, Command, Stdio};
+    use crate::operation::{self, OperationRestorer};
+    use crate::process_target::Refusal;
+    use crate::process_target::testing::{Sleeper, temp_dir, with_context};
+    use game_detection::{ProcessKey, sys};
 
-    /// A real, harmless process outside the Windows folder: a copy of ping
-    /// that waits two minutes.
-    struct Sleeper {
-        child: Child,
-        dir: PathBuf,
-        name: String,
+    fn class_of(sleeper: &Sleeper) -> u32 {
+        // SAFETY: std's child handle has full access.
+        unsafe { GetPriorityClass(sleeper.handle()) }
     }
 
-    impl Sleeper {
-        fn start(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("go-prio-{}-{tag}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let name = format!("gotest-sleeper-{tag}.exe");
-            let system = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
-            std::fs::copy(
-                PathBuf::from(system).join(r"System32\PING.EXE"),
-                dir.join(&name),
-            )
-            .unwrap();
-            let child = Command::new(dir.join(&name))
-                .args(["-n", "120", "127.0.0.1"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            Self { child, dir, name }
-        }
-
-        fn handle(&self) -> HANDLE {
-            HANDLE(self.child.as_raw_handle())
-        }
-
-        fn target(&self) -> Target {
-            Target {
-                pid: self.child.id(),
-                create_time: creation_time(self.handle()).unwrap(),
-            }
-        }
-
-        fn class(&self) -> u32 {
-            // SAFETY: std's child handle has full access.
-            unsafe { GetPriorityClass(self.handle()) }
-        }
-
-        fn set(&self, class: PROCESS_CREATION_FLAGS) {
-            // SAFETY: as above.
-            unsafe { SetPriorityClass(self.handle(), class) }.unwrap();
-        }
-
-        fn info(&self) -> ProcessInfo {
-            sys::snapshot()
-                .unwrap()
-                .into_iter()
-                .find(|p| p.key.pid == self.child.id())
-                .expect("the sleeper is in the process list")
-        }
-    }
-
-    impl Drop for Sleeper {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
+    fn set(sleeper: &Sleeper, class: PROCESS_CREATION_FLAGS) {
+        // SAFETY: as above.
+        unsafe { SetPriorityClass(sleeper.handle(), class) }.unwrap();
     }
 
     fn lower(journal: &mut Journal, info: &ProcessInfo, approved: &Approved) -> ApplyOutcome {
-        let snapshot = sys::snapshot().unwrap();
-        // The session being optimised is this test's own.
-        let user_session = snapshot
-            .iter()
-            .find(|p| p.key.pid == std::process::id())
-            .and_then(|p| p.session_id);
-        let mut tracker = ProcessTracker::new();
-        tracker.reconcile(snapshot);
-        let profiles = ProfileSet::default();
-        let audio = AudioSessions::default();
-        let ctx = Context {
-            profiles: &profiles,
-            tracker: &tracker,
-            foreground: Foreground::Nothing,
-            own_pid: std::process::id(),
-            user_session,
-            audio: Some(&audio),
-        };
         let facts = process_engine::probe(info);
-        lower_priority(journal, 1, info, &facts, &ctx, approved)
+        with_context(|ctx| lower_priority(journal, 1, info, &facts, ctx, approved))
     }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("go-prio-j-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn normal() -> u32 {
         NORMAL_PRIORITY_CLASS.0
     }
@@ -508,7 +249,7 @@ mod tests {
     fn an_approved_process_at_normal_is_lowered_recorded_and_restored() {
         let sleeper = Sleeper::start("a");
         let info = sleeper.info();
-        assert_eq!(sleeper.class(), normal());
+        assert_eq!(class_of(&sleeper), normal());
         let dir = temp_dir("a");
         let mut journal = Journal::open(Some(&dir));
 
@@ -516,7 +257,7 @@ mod tests {
         let ApplyOutcome::Applied { record } = outcome else {
             panic!("{outcome:?}");
         };
-        assert_eq!(sleeper.class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(class_of(&sleeper), BELOW_NORMAL_PRIORITY_CLASS.0);
 
         // The original is on disk, with the identity of the process.
         let saved = Journal::open(Some(&dir));
@@ -531,7 +272,7 @@ mod tests {
 
         let summary = journal.restore_incomplete(&[&OperationRestorer(ProcessPriority)]);
         assert_eq!((summary.restored, summary.remaining), (1, 0));
-        assert_eq!(sleeper.class(), normal());
+        assert_eq!(class_of(&sleeper), normal());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -548,12 +289,12 @@ mod tests {
                 "{outcome:?}"
             );
         } // the service dies here, the process keeps running lowered
-        assert_eq!(sleeper.class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(class_of(&sleeper), BELOW_NORMAL_PRIORITY_CLASS.0);
 
         let mut journal = Journal::open(Some(&dir));
         let summary = journal.restore_incomplete(&[&OperationRestorer(ProcessPriority)]);
         assert_eq!((summary.restored, summary.remaining), (1, 0));
-        assert_eq!(sleeper.class(), normal());
+        assert_eq!(class_of(&sleeper), normal());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -574,7 +315,7 @@ mod tests {
                 "{outcome:?}"
             );
         }
-        changed.set(HIGH_PRIORITY_CLASS); // someone else raised it meanwhile
+        set(&changed, HIGH_PRIORITY_CLASS); // someone else raised it meanwhile
         let mut ended = ended;
         ended.child.kill().unwrap();
         ended.child.wait().unwrap();
@@ -582,7 +323,7 @@ mod tests {
         let summary = journal.restore_incomplete(&[&OperationRestorer(ProcessPriority)]);
         assert_eq!((summary.not_restorable, summary.remaining), (2, 0));
         assert_eq!(
-            changed.class(),
+            class_of(&changed),
             HIGH_PRIORITY_CLASS.0,
             "the other change is kept"
         );
@@ -599,14 +340,14 @@ mod tests {
             HIGH_PRIORITY_CLASS,
             IDLE_PRIORITY_CLASS,
         ] {
-            sleeper.set(class);
+            set(&sleeper, class);
             let outcome = lower(
                 &mut journal,
                 &sleeper.info(),
                 &Approved::new([&sleeper.name]),
             );
             assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
-            assert_eq!(sleeper.class(), class.0);
+            assert_eq!(class_of(&sleeper), class.0);
         }
         assert!(journal.records().is_empty(), "nothing was recorded");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -661,7 +402,7 @@ mod tests {
             ApplyOutcome::Skipped(Refusal::NoIdentity.to_string())
         );
 
-        assert_eq!(sleeper.class(), normal());
+        assert_eq!(class_of(&sleeper), normal());
         assert!(journal.records().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -685,7 +426,7 @@ mod tests {
             operation::apply(&mut journal, 1, &op, &impostor, &LOWERED),
             ApplyOutcome::Skipped(_)
         ));
-        assert_eq!(sleeper.class(), normal());
+        assert_eq!(class_of(&sleeper), normal());
 
         // An ID that no process has.
         let nobody = Target {

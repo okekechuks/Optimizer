@@ -148,6 +148,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-034 — Prototype EcoQoS read/apply/restore
 - Use supported process power-throttling APIs for safe background targets.
 - **Acceptance:** QoS state is recorded/restored; no claim of guaranteed E-core placement.
+- **Status:** Prototype implemented (`optimizer-service::ecoqos`, ADR-023). It sets EcoQoS on an approved, unprotected process whose execution speed Windows decides, and nothing else, changing only the execution-speed bit and keeping the process's other throttling policies. Recorded in the journal by state name and restored by Stop, shutdown or recovery. The approval, identity and protection gates are now shared with the priority module (`process_target`). 7 tests, 6 on real child processes, with the state read back from Windows. Docs and code make no core-placement claim. Not wired into Start: the target list comes from GO-035. Not yet run as the service on another user's process.
 
 ### GO-035 — Implement background-app policy model
 - Add allowlisted app actions and skip explanations.
