@@ -188,6 +188,15 @@ pub struct GameMatch<'a> {
     pub dependencies: Vec<(&'a ProcessInfo, DependencyRole)>,
 }
 
+/// An executable's place in the profiles.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Listed<'a> {
+    /// One of the profile's own game executables.
+    Game(&'a GameProfile),
+    /// One of the profile's listed dependencies.
+    Dependency(&'a GameProfile, DependencyRole),
+}
+
 /// Validated profiles, indexed for matching.
 #[derive(Debug, Default)]
 pub struct ProfileSet {
@@ -294,6 +303,24 @@ impl ProfileSet {
         }
         // Removing a profile cannot make a valid set invalid.
         Self::from_file(file).ok()
+    }
+
+    /// Every way the profiles list an executable, by file name and without
+    /// regard to whether it is running. A name can be one profile's game and
+    /// another's dependency.
+    pub fn listed_as(&self, file_name: &str) -> Vec<Listed<'_>> {
+        let name = file_name.to_lowercase();
+        let game = self
+            .games
+            .get(&name)
+            .map(|&index| Listed::Game(&self.profiles[index]));
+        let dependencies = self
+            .dependencies
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .map(|&(index, role)| Listed::Dependency(&self.profiles[index], role));
+        game.into_iter().chain(dependencies).collect()
     }
 
     /// Games with at least one running process, in profile order.
@@ -593,6 +620,30 @@ mod tests {
                 (40, DependencyRole::AntiCheat)
             ]
         );
+    }
+
+    #[test]
+    fn listed_as_finds_games_and_dependencies_by_name_alone() {
+        let set = ProfileSet::from_json(SAMPLE).unwrap();
+        // Case does not matter and nothing needs to be running.
+        let game = set.listed_as("SPACESHOOTER.exe");
+        assert!(matches!(game.as_slice(), [Listed::Game(p)] if p.id == "space-shooter"));
+        let launcher = set.listed_as("launcher.exe");
+        assert!(
+            launcher
+                .iter()
+                .all(|l| matches!(l, Listed::Dependency(_, DependencyRole::Launcher)))
+                && !launcher.is_empty()
+        );
+        assert!(
+            set.listed_as("EasyAntiCheat.exe")
+                .iter()
+                .any(|l| matches!(l, Listed::Dependency(_, DependencyRole::AntiCheat)))
+        );
+        // Unlisted names, including a game's unlisted child, are not listed.
+        assert!(set.listed_as("crashreporter.exe").is_empty());
+        assert!(set.listed_as("").is_empty());
+        assert!(ProfileSet::default().listed_as("anything.exe").is_empty());
     }
 
     #[test]

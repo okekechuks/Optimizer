@@ -137,6 +137,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-032 — Implement protected-process classification
 - Add protected categories and reasons for skip decisions.
 - **Acceptance:** audio, security, display, input, networking, storage, driver, game and anti-cheat dependencies are protected by default.
+- **Status:** Implemented (`process-engine`, ADR-021). A fail-closed classifier: a process is unprotected only when everything about it was read and nothing protects it, otherwise it is protected with a category and a reason for the skip log. Protected by default: audio, security, display, input, networking, storage, driver, game and anti-cheat dependencies, launchers, Windows components, service accounts, programs started by a game, other sessions, the foreground program and programs with an audio session. 25 unit tests and a live run over this machine's real process list. Not yet run as the service, which can read more facts than an unelevated user.
 
 ### GO-033 — Prototype process priority read/apply/restore
 - Implement only narrowly scoped, explicitly approved targets.

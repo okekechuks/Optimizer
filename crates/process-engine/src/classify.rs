@@ -1,0 +1,567 @@
+//! Deciding whether a process is protected (GO-032).
+//!
+//! The answer fails closed: a process is `Unprotected` only when everything
+//! needed to judge it was read and nothing protects it. Anything that could
+//! not be checked is protected as `Unverified`, with what was missing.
+//!
+//! Checks run in this order, and the first that matches gives the reason:
+//!
+//! 1. Game Optimizer's own programs.
+//! 2. The user's game list: games, and each profile's listed dependencies.
+//! 3. Protected names (security, audio, display, input, networking,
+//!    storage, drivers, anti-cheat, launchers).
+//! 4. Protected folders (vendor program folders, anti-cheat folders).
+//! 5. The Windows folder and the kernel's pseudo-processes.
+//! 6. What Windows says: critical processes and protected processes.
+//! 7. System and service accounts, and the services session.
+//! 8. Programs started by a running game.
+//! 9. Another Windows session than the one being optimised.
+//! 10. The program in the foreground.
+//! 11. Programs with an audio session.
+//! 12. Anything that could not be verified.
+
+use game_detection::{DependencyRole, Listed, ProcessInfo, ProcessKey, ProcessTracker, ProfileSet};
+
+use crate::audio::{AudioSessions, AudioState};
+use crate::category::{Category, Classification, Protection};
+use crate::facts::{Account, Facts};
+use crate::path::ImagePath;
+use crate::rules;
+
+/// How many parents to follow when looking for a game above a process.
+const MAX_ANCESTORS: usize = 32;
+
+/// Names of the kernel's own processes, which have no image file.
+const PSEUDO_PROCESSES: &[&str] = &[
+    "system",
+    "registry",
+    "memory compression",
+    "secure system",
+    "system idle process",
+];
+
+/// What is known about the machine and the session being optimised.
+pub struct Context<'a> {
+    pub profiles: &'a ProfileSet,
+    pub tracker: &'a ProcessTracker,
+    /// The process the user is working in, from the foreground check
+    /// (ADR-018).
+    pub foreground: Option<ProcessKey>,
+    /// This process, so it is never a target even under another name.
+    pub own_pid: u32,
+    /// The Windows session being optimised, when known.
+    pub user_session: Option<u32>,
+    /// Audio sessions, or `None` if they could not be listed.
+    pub audio: Option<&'a AudioSessions>,
+}
+
+/// Classifies one process. `facts` are what the system said about it
+/// (`facts::probe`); the default, nothing known, protects it as unverified.
+pub fn classify(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Classification {
+    match protection(process, facts, ctx) {
+        Some(protection) => Classification::Protected(protection),
+        None => Classification::Unprotected,
+    }
+}
+
+fn protection(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Option<Protection> {
+    let path = ImagePath::parse(&process.image);
+    let name = path.file.as_str();
+    let protect = |category, detail: String| Some(Protection::new(category, detail));
+
+    if process.key.pid == ctx.own_pid {
+        return protect(Category::Product, "this is Game Optimizer itself".into());
+    }
+    if let Some(found) = listed(ctx.profiles, name) {
+        return Some(found);
+    }
+    if let Some((category, detail)) = rules::by_name(name) {
+        return protect(category, detail);
+    }
+    if let Some((category, detail)) = rules::by_folder(&path) {
+        return protect(category, detail);
+    }
+    if path.in_windows_folder() {
+        return protect(
+            Category::WindowsCore,
+            "it runs from the Windows folder".into(),
+        );
+    }
+    if !path.has_folders && PSEUDO_PROCESSES.contains(&name) {
+        return protect(
+            Category::WindowsCore,
+            format!("{name} is part of the Windows kernel"),
+        );
+    }
+    if facts.critical == Some(true) {
+        return protect(
+            Category::WindowsCore,
+            "Windows would stop working if it ended".into(),
+        );
+    }
+    if facts.protected == Some(true) {
+        return protect(
+            Category::WindowsCore,
+            "Windows runs it as a protected process".into(),
+        );
+    }
+    if process.session_id == Some(0) {
+        return protect(
+            Category::ServiceAccount,
+            "it runs in the Windows services session".into(),
+        );
+    }
+    if facts.account == Some(Account::Windows) {
+        return protect(
+            Category::ServiceAccount,
+            "it runs as a Windows system or service account".into(),
+        );
+    }
+    if let Some(game) = started_by_game(process, ctx) {
+        return protect(
+            Category::GameDependency,
+            format!("it was started by {game}"),
+        );
+    }
+    if let (Some(user), Some(session)) = (ctx.user_session, process.session_id)
+        && session != user
+    {
+        return protect(
+            Category::OtherSession,
+            format!("it runs in Windows session {session}, not {user}"),
+        );
+    }
+    if ctx.foreground == Some(process.key) {
+        return protect(
+            Category::Foreground,
+            "it is the program in use right now".into(),
+        );
+    }
+    if let Some(audio) = ctx.audio
+        && let Some(state) = audio.state(process.key.pid)
+    {
+        let detail = match state {
+            AudioState::Active => "it is playing or recording sound",
+            AudioState::Idle => "it has an open audio session",
+        };
+        return protect(Category::ActiveAudio, detail.into());
+    }
+    unverified(process, &path, facts, ctx)
+}
+
+/// The first thing that could not be read, as a protection. `None` when
+/// everything was read.
+fn unverified(
+    process: &ProcessInfo,
+    path: &ImagePath,
+    facts: &Facts,
+    ctx: &Context<'_>,
+) -> Option<Protection> {
+    let missing = if !path.has_folders {
+        "where its program file is"
+    } else if !process.key.create_time_known() {
+        "when it started"
+    } else if process.session_id.is_none() {
+        "its Windows session"
+    } else if facts.account.is_none() {
+        "which account it runs as"
+    } else if facts.critical.is_none() || facts.protected.is_none() {
+        "whether Windows protects it"
+    } else if ctx.audio.is_none() {
+        "which programs use audio"
+    } else {
+        return None;
+    };
+    Some(Protection::new(
+        Category::Unverified,
+        format!("could not read {missing}"),
+    ))
+}
+
+/// The game list's view of an executable: a listed game, or a dependency.
+fn listed(profiles: &ProfileSet, name: &str) -> Option<Protection> {
+    let mut found: Option<Protection> = None;
+    for entry in profiles.listed_as(name) {
+        let candidate = match entry {
+            Listed::Game(profile) => Protection::new(
+                Category::Game,
+                format!("{} is in your game list", profile.display_name),
+            ),
+            Listed::Dependency(profile, role) => Protection::new(
+                if role == DependencyRole::AntiCheat {
+                    Category::AntiCheat
+                } else {
+                    Category::GameDependency
+                },
+                format!("{name} is a {} for {}", role.as_str(), profile.display_name),
+            ),
+        };
+        // A game outranks an anti-cheat, which outranks other dependencies.
+        let rank = |p: &Protection| match p.category {
+            Category::Game => 0,
+            Category::AntiCheat => 1,
+            _ => 2,
+        };
+        if found.as_ref().is_none_or(|f| rank(&candidate) < rank(f)) {
+            found = Some(candidate);
+        }
+    }
+    found
+}
+
+/// The display name of a listed game that this process descends from.
+fn started_by_game(process: &ProcessInfo, ctx: &Context<'_>) -> Option<String> {
+    let mut current = process;
+    for _ in 0..MAX_ANCESTORS {
+        let parent = ctx
+            .tracker
+            .get_by_pid(current.parent_pid)
+            .filter(|parent| current.is_child_of(parent))?;
+        let game = ctx
+            .profiles
+            .listed_as(parent.file_name())
+            .into_iter()
+            .find_map(|entry| match entry {
+                Listed::Game(profile) => Some(profile.display_name.clone()),
+                Listed::Dependency(..) => None,
+            });
+        if game.is_some() {
+            return game;
+        }
+        current = parent;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(pid: u32, create: u64, parent: u32, session: Option<u32>, image: &str) -> ProcessInfo {
+        ProcessInfo {
+            key: ProcessKey::new(pid, create),
+            parent_pid: parent,
+            session_id: session,
+            image: image.to_owned(),
+        }
+    }
+
+    /// An ordinary program in the user's session.
+    fn app(pid: u32, image: &str) -> ProcessInfo {
+        info(pid, 1_000 + u64::from(pid), 4, Some(1), image)
+    }
+
+    const FIREFOX: &str = r"\Device\HarddiskVolume3\Program Files\Mozilla Firefox\firefox.exe";
+
+    fn profiles() -> ProfileSet {
+        ProfileSet::from_json(
+            r#"{"schema_version":1,"profiles":[
+                {"id":"racer","display_name":"Racer","executables":["racer.exe"],
+                 "dependencies":[
+                   {"executable":"RacerAC.exe","role":"anti_cheat"},
+                   {"executable":"RacerLauncher.exe","role":"launcher"}]},
+                {"id":"shooter","display_name":"Shooter","executables":["shooter.exe"],
+                 "dependencies":[{"executable":"racer.exe","role":"other"}]}]}"#,
+        )
+        .unwrap()
+    }
+
+    struct World {
+        profiles: ProfileSet,
+        tracker: ProcessTracker,
+        audio: Option<AudioSessions>,
+        foreground: Option<ProcessKey>,
+        user_session: Option<u32>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                profiles: profiles(),
+                tracker: ProcessTracker::new(),
+                audio: Some(AudioSessions::default()),
+                foreground: None,
+                user_session: Some(1),
+            }
+        }
+
+        fn classify(&self, process: &ProcessInfo, facts: &Facts) -> Classification {
+            let ctx = Context {
+                profiles: &self.profiles,
+                tracker: &self.tracker,
+                foreground: self.foreground,
+                own_pid: 9_999,
+                user_session: self.user_session,
+                audio: self.audio.as_ref(),
+            };
+            classify(process, facts, &ctx)
+        }
+
+        fn category(&self, process: &ProcessInfo) -> Option<Category> {
+            self.classify(process, &Facts::ordinary())
+                .protection()
+                .map(|p| p.category)
+        }
+    }
+
+    #[test]
+    fn an_ordinary_program_is_the_only_thing_left_unprotected() {
+        let world = World::new();
+        assert_eq!(
+            world.classify(&app(100, FIREFOX), &Facts::ordinary()),
+            Classification::Unprotected
+        );
+    }
+
+    #[test]
+    fn every_category_the_safety_policy_lists_is_protected() {
+        let world = World::new();
+        let cases = [
+            (
+                r"C:\Program Files\Windows Defender\MsMpEng.exe",
+                Category::Security,
+            ),
+            (r"C:\Program Files\Foo\audiodg.exe", Category::Audio),
+            (r"C:\Program Files\Foo\dwm.exe", Category::Display),
+            (r"C:\Program Files\Foo\ctfmon.exe", Category::Input),
+            (r"C:\Program Files\Foo\openvpn.exe", Category::Networking),
+            (r"C:\Program Files\Foo\vssvc.exe", Category::Storage),
+            (r"C:\Program Files\Foo\wudfhost.exe", Category::Driver),
+            (r"D:\Games\Foo\BEService.exe", Category::AntiCheat),
+            (r"C:\Program Files\Foo\steam.exe", Category::Launcher),
+            (r"C:\Windows\System32\svchost.exe", Category::WindowsCore),
+            (r"C:\Windows\explorer.exe", Category::WindowsCore),
+            (r"C:\Foo\game-optimizer-service.exe", Category::Product),
+        ];
+        for (image, expected) in cases {
+            assert_eq!(world.category(&app(100, image)), Some(expected), "{image}");
+        }
+    }
+
+    #[test]
+    fn the_game_list_protects_games_and_their_dependencies() {
+        let world = World::new();
+        let game = |name: &str| world.category(&app(100, &format!(r"D:\Games\{name}")));
+        assert_eq!(game("Racer.exe"), Some(Category::Game));
+        assert_eq!(game("RACER.EXE"), Some(Category::Game));
+        assert_eq!(game("RacerAC.exe"), Some(Category::AntiCheat));
+        assert_eq!(game("RacerLauncher.exe"), Some(Category::GameDependency));
+        // A listed game that is not running is still protected.
+        assert_eq!(game("shooter.exe"), Some(Category::Game));
+        // A game outranks being listed as another profile's dependency.
+        let p = world
+            .classify(&app(100, r"D:\Games\racer.exe"), &Facts::ordinary())
+            .protection()
+            .cloned()
+            .unwrap();
+        assert!(p.detail.contains("Racer is in your game list"), "{p}");
+    }
+
+    #[test]
+    fn what_a_game_started_is_protected_however_deep() {
+        let mut world = World::new();
+        let racer = info(200, 5_000, 4, Some(1), r"D:\Games\racer.exe");
+        let helper = info(201, 6_000, 200, Some(1), r"D:\Games\crashreporter.exe");
+        let nested = info(202, 7_000, 201, Some(1), r"D:\Games\nested.exe");
+        let unrelated = info(300, 8_000, 4, Some(1), FIREFOX);
+        for p in [&racer, &helper, &nested, &unrelated] {
+            world.tracker.apply_start((*p).clone());
+        }
+        let p = world.classify(&nested, &Facts::ordinary());
+        let p = p.protection().unwrap();
+        assert_eq!(p.category, Category::GameDependency);
+        assert!(p.detail.contains("started by Racer"), "{p}");
+        assert!(
+            !world
+                .classify(&unrelated, &Facts::ordinary())
+                .is_protected()
+        );
+
+        // A parent PID reused by a newer process is not the game.
+        let reused = info(200, 9_000, 4, Some(1), r"C:\Program Files\Foo\foo.exe");
+        let mut other = World::new();
+        other.tracker.apply_start(reused);
+        assert!(!other.classify(&helper, &Facts::ordinary()).is_protected());
+    }
+
+    #[test]
+    fn windows_signals_protect_even_an_ordinary_looking_program() {
+        let world = World::new();
+        let p = app(100, FIREFOX);
+        let with = |f: fn(&mut Facts)| {
+            let mut facts = Facts::ordinary();
+            f(&mut facts);
+            world.classify(&p, &facts).protection().map(|p| p.category)
+        };
+        assert_eq!(
+            with(|f| f.critical = Some(true)),
+            Some(Category::WindowsCore)
+        );
+        assert_eq!(
+            with(|f| f.protected = Some(true)),
+            Some(Category::WindowsCore)
+        );
+        assert_eq!(
+            with(|f| f.account = Some(Account::Windows)),
+            Some(Category::ServiceAccount)
+        );
+        let services = info(100, 1_100, 4, Some(0), FIREFOX);
+        assert_eq!(world.category(&services), Some(Category::ServiceAccount));
+    }
+
+    #[test]
+    fn context_protects_the_foreground_other_sessions_and_audio_users() {
+        let mut world = World::new();
+        let p = app(100, FIREFOX);
+        world.foreground = Some(p.key);
+        assert_eq!(world.category(&p), Some(Category::Foreground));
+        world.foreground = None;
+
+        let other = info(101, 1_101, 4, Some(3), FIREFOX);
+        assert_eq!(world.category(&other), Some(Category::OtherSession));
+        world.user_session = None; // not known which session is being optimised
+        assert_eq!(world.category(&other), None);
+
+        let mut audio = AudioSessions::default();
+        audio.insert(100, AudioState::Idle);
+        audio.insert(102, AudioState::Active);
+        world.audio = Some(audio);
+        for pid in [100, 102] {
+            let p = world.classify(&app(pid, FIREFOX), &Facts::ordinary());
+            assert_eq!(p.protection().unwrap().category, Category::ActiveAudio);
+        }
+        assert!(
+            !world
+                .classify(&app(103, FIREFOX), &Facts::ordinary())
+                .is_protected()
+        );
+    }
+
+    #[test]
+    fn anything_that_could_not_be_read_is_protected_and_says_what() {
+        let mut world = World::new();
+        let cases: [(ProcessInfo, Facts, &str); 6] = [
+            (
+                app(100, "firefox.exe"),
+                Facts::ordinary(),
+                "where its program file is",
+            ),
+            (
+                info(100, 0, 4, Some(1), FIREFOX),
+                Facts::ordinary(),
+                "when it started",
+            ),
+            (
+                info(100, 1_100, 4, None, FIREFOX),
+                Facts::ordinary(),
+                "its Windows session",
+            ),
+            (
+                app(100, FIREFOX),
+                Facts {
+                    account: None,
+                    ..Facts::ordinary()
+                },
+                "which account it runs as",
+            ),
+            (
+                app(100, FIREFOX),
+                Facts {
+                    critical: None,
+                    ..Facts::ordinary()
+                },
+                "whether Windows protects it",
+            ),
+            (
+                app(100, FIREFOX),
+                Facts::default(),
+                "which account it runs as",
+            ),
+        ];
+        for (process, facts, missing) in cases {
+            let c = world.classify(&process, &facts);
+            let p = c
+                .protection()
+                .unwrap_or_else(|| panic!("{missing} not protected"));
+            assert_eq!(p.category, Category::Unverified);
+            assert!(p.detail.contains(missing), "{p}");
+            assert!(!p.critical());
+        }
+        world.audio = None;
+        let p = world.classify(&app(100, FIREFOX), &Facts::ordinary());
+        assert!(
+            p.protection()
+                .unwrap()
+                .detail
+                .contains("which programs use audio")
+        );
+    }
+
+    #[test]
+    fn the_kernels_pseudo_processes_are_windows_not_unverified() {
+        let world = World::new();
+        for name in ["System", "Registry", "Memory Compression", "Secure System"] {
+            let process = info(4, 0, 0, Some(0), name);
+            assert_eq!(
+                world
+                    .classify(&process, &Facts::default())
+                    .protection()
+                    .unwrap()
+                    .category,
+                Category::WindowsCore,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn this_process_is_protected_under_any_name() {
+        let world = World::new();
+        let me = app(9_999, r"C:\Temp\renamed.exe");
+        assert_eq!(world.category(&me), Some(Category::Product));
+    }
+
+    #[test]
+    fn critical_categories_are_the_infrastructure_ones() {
+        use Category::*;
+        for c in [
+            WindowsCore,
+            Security,
+            Audio,
+            Display,
+            Input,
+            Networking,
+            Storage,
+            Driver,
+            AntiCheat,
+            Product,
+            ServiceAccount,
+        ] {
+            assert!(c.critical(), "{c:?}");
+        }
+        for c in [
+            Game,
+            GameDependency,
+            Launcher,
+            Foreground,
+            ActiveAudio,
+            OtherSession,
+            Unverified,
+        ] {
+            assert!(!c.critical(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_protection_reads_as_a_skip_reason() {
+        let world = World::new();
+        let c = world.classify(
+            &app(100, r"C:\Program Files\Foo\audiodg.exe"),
+            &Facts::ordinary(),
+        );
+        assert_eq!(
+            c.protection().unwrap().to_string(),
+            "protected (audio): audiodg.exe is on the protected list"
+        );
+    }
+}
