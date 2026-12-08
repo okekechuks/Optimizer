@@ -10,13 +10,14 @@
 //! and `game` and `issues` in the status. Version 3 added foreground
 //! reports (`ReportForeground`), `foreground` on the followed game and
 //! `choosing_game` in the status (ADR-018). Version 4 added the recovery
-//! journal's `JournalUnavailable` issue and rejection (ADR-019).
+//! journal's `JournalUnavailable` issue and rejection (ADR-019). Version 5
+//! added the `UnrestorableChanges` issue.
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Local named pipe. Remote clients are rejected by the server.
 /// The `v1` names the pipe, not the protocol: versions are checked per
@@ -177,6 +178,10 @@ pub enum ServiceIssue {
     /// The recovery journal cannot be used, so no session can start: nothing
     /// may be changed without a durable record of the original state.
     JournalUnavailable,
+    /// The journal lists changes that this version cannot undo (they were
+    /// made by another version). Restore cannot help; the version that made
+    /// them, or an administrator, must deal with them.
+    UnrestorableChanges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,7 +261,7 @@ mod tests {
         let json = serde_json::to_string(&Request::new(7, Command::StartSession)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":4,"request_id":7,"command":"start_session"}"#
+            r#"{"protocol_version":5,"request_id":7,"command":"start_session"}"#
         );
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -264,7 +269,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":4,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":5,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -272,22 +277,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":4,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":5,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":4,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":5,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":4,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":5,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":4,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":5,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
@@ -330,6 +335,7 @@ mod tests {
                 issues: vec![
                     ServiceIssue::DetectionUnavailable,
                     ServiceIssue::JournalUnavailable,
+                    ServiceIssue::UnrestorableChanges,
                 ],
                 choosing_game: true,
             }),

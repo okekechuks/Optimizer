@@ -2,7 +2,9 @@
 //!
 //! Usage:
 //!   game-optimizer-service install    Copy to Program Files, register and start (administrator)
-//!   game-optimizer-service uninstall  Stop and remove the service (administrator)
+//!   game-optimizer-service uninstall [--force]
+//!                                     Stop and remove the service (administrator); refused while
+//!                                     unrestored changes remain, unless --force
 //!   game-optimizer-service run        Run in this console until Ctrl+C (development)
 //!   game-optimizer-service watch [profiles.json]
 //!                                     Print process and game detection (development, administrator)
@@ -27,7 +29,9 @@ Game Optimizer service
 
 Usage:
   game-optimizer-service install    Install to Program Files, register and start (run as administrator)
-  game-optimizer-service uninstall  Stop and remove the service (run as administrator)
+  game-optimizer-service uninstall [--force]
+                                    Stop and remove the service (run as administrator). Refused while
+                                    changes remain in the recovery journal, unless --force.
   game-optimizer-service run        Run in this console until Ctrl+C (development)
   game-optimizer-service watch [profiles.json]
                                     Print process starts/stops and running games until Ctrl+C
@@ -37,7 +41,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("install") => install::install(),
-        Some("uninstall") => install::uninstall(),
+        Some("uninstall") => install::uninstall(args.get(1).map(String::as_str) == Some("--force")),
         Some("run") => run_console(),
         Some("watch") => watch::run(args.get(1).map(Path::new)),
         Some("--help" | "-h" | "help") => {

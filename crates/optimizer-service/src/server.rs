@@ -31,7 +31,7 @@ use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
 
 use crate::data_dir;
 use crate::games::GameStore;
-use crate::journal::{self, Journal, Restorer};
+use crate::journal::{self, Journal, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
 use crate::os_check;
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
@@ -74,9 +74,14 @@ pub fn run(
 struct Shared {
     core: Mutex<Core>,
     games: Mutex<GameStore>,
-    /// Lock order: `core`, then `games`; `journal` is never held while taking
-    /// either (modules will be called with it, GO-031).
+    /// Lock order: `core`, then `games`. `journal` is held during a restore,
+    /// so restorers (and later the modules, GO-031) must not take `core` or
+    /// `games`, and nothing may take `journal` while holding either.
     journal: Mutex<Journal>,
+    /// Whether the journal could be opened. Fixed at startup, so Start can
+    /// check it without waiting for a restore that holds the lock. An
+    /// unusable journal is only looked at again when the service restarts.
+    journal_usable: bool,
     /// One per module, so recovery can undo what a module recorded even when
     /// that module is not active (ADR-019). None exist yet.
     restorers: Vec<Box<dyn Restorer>>,
@@ -168,13 +173,17 @@ impl Shared {
     ) -> Self {
         // Recovery comes before anything else: changes left by a crashed or
         // interrupted session are undone before a new session can start.
-        if journal.problem().is_some() {
+        let journal_usable = journal.problem().is_none();
+        if !journal_usable {
             issues.insert(ServiceIssue::JournalUnavailable);
         }
         let summary = {
             let refs: Vec<&dyn Restorer> = restorers.iter().map(|r| r.as_ref()).collect();
             journal.restore_incomplete(&refs)
         };
+        if summary.unknown > 0 {
+            issues.insert(ServiceIssue::UnrestorableChanges);
+        }
         let unrestored = (summary.remaining > 0)
             .then(|| journal.incomplete_session())
             .flatten();
@@ -206,6 +215,7 @@ impl Shared {
             core: Mutex::new(core),
             games: Mutex::new(games),
             journal: Mutex::new(journal),
+            journal_usable,
             restorers,
             os_supported,
             trace_session,
@@ -299,7 +309,7 @@ impl Shared {
         }
         // Nothing may be changed without a durable record of the original
         // state (OPTIMIZATION_SAFETY §6.1), so no journal means no session.
-        if lock(&self.journal).problem().is_some() {
+        if !self.journal_usable {
             return Outcome::Rejected(RejectReason::JournalUnavailable);
         }
         let session_id = {
@@ -426,12 +436,18 @@ impl Shared {
         drop(tracing);
         // Everything the journal still lists is restored, not only this
         // session's records: recovery after a crash may have left older ones.
-        let all_restored = self.restore_from_journal();
+        let summary = self.restore_from_journal();
 
         let mut core = self.lock();
         core.game = None;
         core.choosing_game = false;
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
+        if summary.unknown > 0 {
+            core.issues.insert(ServiceIssue::UnrestorableChanges);
+        } else {
+            core.issues.remove(&ServiceIssue::UnrestorableChanges);
+        }
+        let all_restored = summary.remaining == 0;
         if core.machine.finish_stop(all_restored).is_ok() {
             log_info!("session {session_id}: {:?}", core.machine.state());
         }
@@ -444,8 +460,8 @@ impl Shared {
         self.lock().closing = true;
     }
 
-    /// Restores every incomplete journal record. True if none are left.
-    fn restore_from_journal(&self) -> bool {
+    /// Restores every incomplete journal record.
+    fn restore_from_journal(&self) -> RestoreSummary {
         let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
         let summary = lock(&self.journal).restore_incomplete(&refs);
         if summary.remaining > 0 {
@@ -456,7 +472,7 @@ impl Shared {
                 summary.unknown
             );
         }
-        summary.remaining == 0
+        summary
     }
 
     fn set_game(&self, session_id: u64, game: Option<SessionGame>, choosing: bool) {
@@ -710,7 +726,15 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
     loop {
         match shared.stop(None, "service stopping") {
             Outcome::Accepted => {
-                log_info!("active session restored before stopping");
+                // Accepted also covers a restore that left changes behind.
+                if shared.lock().machine.state() == SessionState::Idle {
+                    log_info!("active session restored before stopping");
+                } else {
+                    log_error!(
+                        "changes remain in the recovery journal; \
+                         they are restored when the service next starts"
+                    );
+                }
                 break;
             }
             Outcome::Rejected(RejectReason::Busy) if Instant::now() < deadline => {
@@ -1041,6 +1065,14 @@ mod tests {
 
         let s = shared_with(Journal::open(Some(&dir)), Vec::new());
         assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+        // Retrying cannot help, and the UI is told so, unlike a failure
+        // that a retry may fix.
+        assert!(
+            s.status_tx
+                .borrow()
+                .issues
+                .contains(&ServiceIssue::UnrestorableChanges)
+        );
         s.handle_test(&request(Command::StopSession));
         assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
         assert_eq!(
@@ -1049,6 +1081,35 @@ mod tests {
             "the record is not dropped"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failure_that_a_retry_may_fix_is_not_reported_as_unrestorable() {
+        let dir = journal_dir("retryable");
+        let mut journal = Journal::open(Some(&dir));
+        journal.begin(change(3)).unwrap();
+        let works = Arc::new(AtomicBool::new(false));
+        let s = shared_with(Journal::open(Some(&dir)), vec![Box::new(Flaky(works))]);
+        assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+        assert!(s.status_tx.borrow().issues.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn start_does_not_wait_for_a_restore_that_holds_the_journal() {
+        let s = shared(true);
+        let guard = lock(&s.journal);
+        let (done, answer) = std::sync::mpsc::channel();
+        let worker = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(s.handle_test(&request(Command::StartSession)));
+            })
+        };
+        let outcome = answer.recv_timeout(Duration::from_secs(5));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(outcome, Ok(Outcome::Accepted));
     }
 
     fn request(command: Command) -> Request {

@@ -123,6 +123,30 @@ fn prepare_with(dir: &Path, sddl: &str) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
+/// Refuses a file inside a prepared folder that is a link, is not a plain
+/// file, or is owned by an account other than the trusted ones. Securing the
+/// folder does not change who owns files that were already in it, and an
+/// owner can always read and change its file.
+pub fn check_file(file: &Path) -> Result<(), String> {
+    let shown = file.display();
+    let meta = std::fs::symlink_metadata(file).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(format!("{shown} is a link, not a file; refusing to use it"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a file"));
+    }
+    let owner =
+        owner_sid(&wide(file)).map_err(|e| format!("cannot read the owner of {shown}: {e}"))?;
+    let me = current_user_sid().map_err(|e| format!("cannot read this process's account: {e}"))?;
+    if !is_trusted_owner(&owner, &me) {
+        return Err(format!(
+            "{shown} is owned by {owner}, not by SYSTEM or Administrators; refusing to use it"
+        ));
+    }
+    Ok(())
+}
+
 fn is_trusted_owner(owner: &str, current_user: &str) -> bool {
     [
         SYSTEM_SID,
@@ -249,17 +273,83 @@ mod tests {
         let dir = temp("private");
         assert_eq!(prepare_private(&dir).unwrap(), dir);
         prepare_private(&dir).unwrap();
-        let out = std::process::Command::new("icacls")
-            .arg(&dir)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
+        // Read back as SDDL, which names accounts by locale-neutral codes
+        // (icacls prints localised names).
+        let sddl = dacl_sddl(&dir);
         assert!(
-            !text.contains("BUILTIN\\Users"),
-            "users have access: {text}"
+            sddl.starts_with("D:P"),
+            "the DACL must be protected: {sddl}"
         );
-        assert!(!text.contains("(I)"), "nothing inherited: {text}");
-        assert!(text.contains("Administrators"), "{text}");
+        for code in ["SY", "BA"] {
+            assert!(
+                sddl.contains(&format!(";;;{code})")),
+                "{code} missing: {sddl}"
+            );
+        }
+        for code in ["BU", "WD", "AU", "IU"] {
+            assert!(
+                !sddl.contains(&format!(";;;{code})")),
+                "{code} has access: {sddl}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn dacl_sddl(path: &Path) -> String {
+        use windows::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+        let wide = wide(path);
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: NUL-terminated path; the descriptor is freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                PCWSTR(wide.as_ptr()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                None,
+                None,
+                &mut descriptor,
+            )
+        };
+        assert_eq!(status, ERROR_SUCCESS);
+        let mut text = PWSTR::null();
+        // SAFETY: a valid descriptor; the string is freed below.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                None,
+            )
+        }
+        .unwrap();
+        // SAFETY: NUL-terminated string from the call above.
+        let result = unsafe { text.to_string() }.unwrap();
+        // SAFETY: both allocated by the calls above.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+            let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        }
+        result
+    }
+
+    #[test]
+    fn a_file_is_checked_for_links_and_owner() {
+        let dir = temp("file-check");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.json");
+        std::fs::write(&file, "{}").unwrap();
+        check_file(&file).unwrap();
+        assert!(check_file(&dir.join("missing.json")).is_err());
+        assert!(check_file(&dir).unwrap_err().contains("not a file"));
+
+        let link = dir.join("link.json");
+        // Needs a privilege that ordinary accounts may lack; skip then.
+        if std::os::windows::fs::symlink_file(&file, &link).is_ok() {
+            assert!(check_file(&link).unwrap_err().contains("is a link"));
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

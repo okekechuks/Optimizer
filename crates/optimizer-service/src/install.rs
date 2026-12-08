@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use optimizer_core::protocol::SERVICE_NAME;
 
 use crate::data_dir;
+use crate::journal::{self, Journal};
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, SC_HANDLE, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
     SERVICE_REQUIRED_PRIVILEGES_INFOW,
@@ -112,9 +113,30 @@ pub fn install() -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall() -> Result<()> {
+/// What the recovery journal still lists after the service has stopped.
+/// `None` when nothing is left to restore.
+fn unrestored_changes(journal_dir: &Path) -> Option<String> {
+    let journal = Journal::open(Some(journal_dir));
+    if let Some(problem) = journal.problem() {
+        return Some(format!(
+            "the recovery journal cannot be read ({problem}), so it is not known whether changes remain"
+        ));
+    }
+    let count = journal.incomplete().count();
+    (count > 0).then(|| {
+        let session = journal
+            .incomplete_session()
+            .map_or(String::new(), |s| format!(" of session {s}"));
+        format!("{count} change(s){session} are still in the recovery journal")
+    })
+}
+
+pub fn uninstall(force: bool) -> Result<()> {
     let manager = open_manager(ServiceManagerAccess::CONNECT)?;
-    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE;
+    let access = ServiceAccess::QUERY_STATUS
+        | ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::DELETE;
     let service = match manager.open_service(SERVICE_NAME, access) {
         Ok(service) => service,
         Err(err) if is_missing(&err) => {
@@ -125,6 +147,31 @@ pub fn uninstall() -> Result<()> {
     };
     // Stopping restores any active session before removal.
     stop_and_wait(&service)?;
+    // The service is what restores changes, so it must not be removed while
+    // the journal says some are still in effect. Stopping it exits normally
+    // even when the restore failed, so the journal is checked here.
+    let journal_dir = data_dir::service_dir().join(journal::DIR_NAME);
+    if let Some(left) = unrestored_changes(&journal_dir) {
+        if !force {
+            // Running again, it retries the restore at every start.
+            let restarted = service.start::<&str>(&[]).is_ok();
+            return Err(format!(
+                "not removed: {left}. Removing the service would leave them in place.{} \
+                 Check {} and try again, or run uninstall --force to remove it anyway.",
+                if restarted {
+                    " The service was started again so that it retries the restore."
+                } else {
+                    ""
+                },
+                journal_dir.display()
+            )
+            .into());
+        }
+        println!(
+            "Warning: {left}. Removing anyway (--force). Keep {}: it holds the original state of those changes.",
+            journal_dir.display()
+        );
+    }
     service.delete()?;
     drop(service);
     println!("Service '{SERVICE_NAME}' removed.");
@@ -145,7 +192,8 @@ pub fn uninstall() -> Result<()> {
         let _ = fs::remove_dir(&dir); // only succeeds if empty
     }
     println!(
-        "Logs and the game list are kept in {}; delete it if no longer needed.",
+        "Logs, the game list and the recovery journal are kept in {}. \
+         Do not delete the journal folder while it still lists changes; it holds their original state.",
         data_dir::service_dir().display()
     );
     Ok(())
@@ -232,4 +280,49 @@ fn wait_for(service: &Service, state: ServiceState) -> Result<()> {
         sleep(Duration::from_millis(250));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::NewRecord;
+    use optimizer_core::protocol::ModuleId;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("go-install-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn uninstall_checks_what_the_journal_still_lists() {
+        // Nothing recorded, or no journal at all: nothing is left.
+        let dir = temp("clean");
+        assert!(unrestored_changes(&dir).is_none());
+
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal
+            .begin(NewRecord {
+                session_id: 6,
+                module: ModuleId::PowerScheme,
+                operation: "set_scheme".into(),
+                target: serde_json::json!({}),
+                original: serde_json::json!({}),
+                desired: serde_json::json!({}),
+            })
+            .unwrap();
+        let left = unrestored_changes(&dir).expect("an unfinished record must be reported");
+        assert!(left.contains("1 change(s) of session 6"), "{left}");
+
+        journal.mark_restored(id).unwrap();
+        assert!(unrestored_changes(&dir).is_none());
+
+        // An unreadable journal could hide changes, so it is not "clean".
+        fs::write(dir.join(journal::FILE_NAME), "{ damaged").unwrap();
+        let left = unrestored_changes(&dir).unwrap();
+        assert!(left.contains("cannot be read"), "{left}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

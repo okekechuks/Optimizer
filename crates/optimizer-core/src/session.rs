@@ -76,7 +76,9 @@ impl SessionMachine {
                 SessionState::Idle
             },
             session_id: unrestored,
-            next_id: highest + 1,
+            // Saturating: a corrupt number must not wrap and reuse low IDs.
+            // The journal also refuses numbers anywhere near the limit.
+            next_id: highest.saturating_add(1),
         }
     }
 
@@ -93,7 +95,7 @@ impl SessionMachine {
         match self.state {
             SessionState::Idle => {
                 let session_id = self.next_id;
-                self.next_id += 1;
+                self.next_id = self.next_id.saturating_add(1);
                 self.session_id = Some(session_id);
                 self.state = SessionState::Preparing;
                 StartDecision::Begin { session_id }
@@ -236,6 +238,14 @@ mod tests {
         let mut m = SessionMachine::after_restart(7, None);
         assert_eq!(m.state(), SessionState::Idle);
         assert_eq!(m.begin_start(), StartDecision::Begin { session_id: 8 });
+    }
+
+    #[test]
+    fn a_huge_last_session_number_does_not_overflow() {
+        let m = SessionMachine::after_restart(u64::MAX, None);
+        assert_eq!(m.next_id, u64::MAX);
+        let m = SessionMachine::after_restart(0, Some(u64::MAX));
+        assert_eq!(m.state(), SessionState::AttentionRequired);
     }
 
     #[test]

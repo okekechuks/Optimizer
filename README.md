@@ -93,7 +93,7 @@ target\debug\game-optimizer-service.exe run
 
 # Install as a real Windows service (administrator terminal). Copies the binary to Program Files.
 target\release\game-optimizer-service.exe install
-target\release\game-optimizer-service.exe uninstall
+target\release\game-optimizer-service.exe uninstall   # refused while the recovery journal lists unrestored changes; --force overrides
 
 # Development: print process starts/stops and running profiled games (administrator terminal).
 target\debug\game-optimizer-service.exe watch [profiles.json]

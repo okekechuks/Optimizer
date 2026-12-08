@@ -271,6 +271,11 @@ pub fn status_text(status: &ServiceStatus) -> String {
         CoreState::Idle if !status.os_supported => {
             "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
         }
+        // Without a data folder there is no journal folder either; the data
+        // folder is what an administrator has to fix.
+        CoreState::Idle if status.issues.contains(&ServiceIssue::DataFolderUnavailable) => {
+            "Optimisation is unavailable because the service could not secure its data folder. Reinstall the service as an administrator."
+        }
         CoreState::Idle if status.issues.contains(&ServiceIssue::JournalUnavailable) => {
             journal_problem()
         }
@@ -281,6 +286,11 @@ pub fn status_text(status: &ServiceStatus) -> String {
         }
         CoreState::Active => "Optimisations are applied.",
         CoreState::Restoring => "Returning settings to their previous values.",
+        CoreState::AttentionRequired
+            if status.issues.contains(&ServiceIssue::UnrestorableChanges) =>
+        {
+            "Changes made by another version of Game Optimizer are still in effect, and this version cannot undo them. Restoring will not help. Install the version that made them, or ask an administrator to check the recovery journal in %ProgramData%\\GameOptimizer\\journal."
+        }
         CoreState::AttentionRequired => {
             "Some changes could not be applied or restored. Select Restore settings to try again."
         }
@@ -316,13 +326,15 @@ fn rejection_text(reason: &RejectReason) -> String {
             "The service and this app are different versions. Reinstall Game Optimizer.".into()
         }
         RejectReason::GamesUnavailable => "The game list is unavailable.".into(),
-        RejectReason::JournalUnavailable => journal_problem().into(),
+        RejectReason::JournalUnavailable => {
+            "Optimisation is unavailable because the recovery journal cannot be used. See the message on the home screen.".into()
+        }
         RejectReason::Invalid(text) => text.clone(),
     }
 }
 
 fn journal_problem() -> &'static str {
-    "Optimisation is unavailable because the recovery journal cannot be used. An administrator can check the journal folder in %ProgramData%\\GameOptimizer."
+    "Optimisation is unavailable because the recovery journal cannot be used. Changes made by an earlier session may not have been restored. An administrator should fix or delete %ProgramData%\\GameOptimizer\\journal\\journal.json and then restart the Game Optimizer service."
 }
 
 /// Why the game list cannot be used, if it cannot.
@@ -444,8 +456,38 @@ mod tests {
     fn an_unusable_journal_is_explained_when_idle() {
         let mut s = status(CoreState::Idle, true);
         s.issues = vec![ServiceIssue::JournalUnavailable];
-        assert!(status_text(&s).contains("recovery journal"));
+        let text = status_text(&s);
+        assert!(text.contains("recovery journal"));
+        // The two things an administrator needs: where, and that a restart follows.
+        assert!(text.contains("journal\\journal.json") && text.contains("restart"));
+        assert!(text.contains("may not have been restored"));
         assert!(rejection_text(&RejectReason::JournalUnavailable).contains("recovery journal"));
+    }
+
+    #[test]
+    fn a_missing_data_folder_is_blamed_before_the_journal() {
+        let mut s = status(CoreState::Idle, true);
+        s.issues = vec![
+            ServiceIssue::DataFolderUnavailable,
+            ServiceIssue::JournalUnavailable,
+        ];
+        let text = status_text(&s);
+        assert!(
+            text.contains("data folder") && !text.contains("journal"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn changes_this_version_cannot_undo_are_not_offered_a_retry() {
+        let mut s = status(CoreState::AttentionRequired, true);
+        assert!(status_text(&s).contains("try again"));
+        s.issues = vec![ServiceIssue::UnrestorableChanges];
+        let text = status_text(&s);
+        assert!(
+            text.contains("cannot undo") && !text.contains("try again"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -27,9 +27,16 @@
 //! write-through. The file is versioned, bounded in size, and kept in a
 //! private folder that standard users cannot read.
 //!
+//! The bounds fit together: each part of a record is limited when it is
+//! recorded and again when a file is loaded, the file is written compactly,
+//! and the file limit is derived from the record limits. So a journal that
+//! loads can always be saved again, including the change that marks a
+//! restore as done.
+//!
 //! A journal that exists but cannot be read is never overwritten. It is
 //! reported as unavailable, and no session starts until an administrator
-//! fixes or deletes it, because it may hold the only record of a change.
+//! fixes or deletes it and restarts the service, because it may hold the
+//! only record of a change.
 
 // Only recovery runs in production until the first module lands (GO-031),
 // which is what calls `begin` and the `mark_*` methods.
@@ -37,19 +44,22 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use optimizer_core::protocol::ModuleId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::core::PCWSTR;
 
+use crate::data_dir;
 use crate::log::{log_error, log_info, log_warn};
 
 /// The private folder inside the data folder.
@@ -57,15 +67,27 @@ pub const DIR_NAME: &str = "journal";
 pub const FILE_NAME: &str = "journal.json";
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Larger files are refused when loading and when saving.
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Records that still need restoring. New operations are refused beyond it.
 const MAX_INCOMPLETE: usize = 256;
 /// Finished records kept for diagnostics; older ones are dropped on save.
 const KEEP_FINISHED: usize = 64;
-/// Each of a record's target, original and desired state.
+/// Each of a record's target, original and desired state, as compact JSON.
 const MAX_STATE_BYTES: usize = 4 * 1024;
 const MAX_TEXT_CHARS: usize = 500;
+/// One record written compactly, at most: its three states, plus its other
+/// fields with an error text of `MAX_TEXT_CHARS` characters (up to 6 bytes
+/// each once escaped).
+const MAX_RECORD_BYTES: usize = 3 * MAX_STATE_BYTES + 6 * 1024;
+/// Larger files are refused. Derived from the record limits, so any journal
+/// that passes them fits.
+const MAX_FILE_BYTES: u64 = ((MAX_INCOMPLETE + KEEP_FINISHED) * MAX_RECORD_BYTES + 4096) as u64;
+/// Session and record numbers beyond this are refused, so counting up can
+/// never overflow, even from a hand-edited file.
+const MAX_ID: u64 = 1 << 53;
+/// An antivirus or backup program may hold the journal open for a moment,
+/// which fails the rename; it is tried again this often.
+const REPLACE_ATTEMPTS: u32 = 20;
+const REPLACE_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,6 +144,34 @@ impl ErrorInfo {
     }
 }
 
+/// The module of a record. A journal written by a newer version may name a
+/// module this version does not know. Such a record is kept and reported as
+/// one nobody here can restore; it is not treated as a damaged file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Module {
+    Known(ModuleId),
+    Unknown(String),
+}
+
+impl Module {
+    pub fn known(&self) -> Option<ModuleId> {
+        match self {
+            Self::Known(id) => Some(*id),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Known(id) => write!(f, "{id:?}"),
+            Self::Unknown(name) => write!(f, "{name}"),
+        }
+    }
+}
+
 /// One reversible operation (§6.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,7 +180,7 @@ pub struct Record {
     pub id: u64,
     pub session_id: u64,
     /// The category.
-    pub module: ModuleId,
+    pub module: Module,
     /// The kind of operation, for example `set_priority_class`. The module
     /// defines the kinds and the shape of the three states below.
     pub operation: String,
@@ -197,6 +247,8 @@ pub enum JournalError {
     /// A part of the record, or the whole file, is over its size limit.
     TooLarge(&'static str),
     BadOperation,
+    /// A session or record number is out of range.
+    OutOfRange(&'static str),
     Io(io::Error),
 }
 
@@ -211,6 +263,7 @@ impl fmt::Display for JournalError {
             Self::TooMany => write!(f, "too many journal records still need restoring"),
             Self::TooLarge(what) => write!(f, "the journal {what} is too large"),
             Self::BadOperation => write!(f, "the operation name is not valid"),
+            Self::OutOfRange(what) => write!(f, "the journal {what} is out of range"),
             Self::Io(err) => write!(f, "the journal could not be saved: {err}"),
         }
     }
@@ -341,7 +394,7 @@ impl Journal {
     /// must not be made.
     pub fn begin(&mut self, new: NewRecord) -> Result<u64, JournalError> {
         let file = self.file()?;
-        if !valid_operation(&new.operation) {
+        if !valid_name(&new.operation) {
             return Err(JournalError::BadOperation);
         }
         for (what, value) in [
@@ -349,23 +402,28 @@ impl Journal {
             ("original state", &new.original),
             ("desired state", &new.desired),
         ] {
-            let size = serde_json::to_string(value).map_or(usize::MAX, |s| s.len());
-            if size > MAX_STATE_BYTES {
+            if !state_fits(value) {
                 return Err(JournalError::TooLarge(what));
             }
         }
         if self.incomplete().count() >= MAX_INCOMPLETE {
             return Err(JournalError::TooMany);
         }
+        if new.session_id > MAX_ID {
+            return Err(JournalError::OutOfRange("session number"));
+        }
 
         let mut next = self.contents.clone();
         let id = next.next_record_id;
-        next.next_record_id += 1;
+        if id >= MAX_ID {
+            return Err(JournalError::OutOfRange("record number"));
+        }
+        next.next_record_id = id + 1;
         next.last_session_id = next.last_session_id.max(new.session_id);
         next.records.push(Record {
             id,
             session_id: new.session_id,
-            module: new.module,
+            module: Module::Known(new.module),
             operation: new.operation,
             target: new.target,
             original: new.original,
@@ -431,7 +489,8 @@ impl Journal {
         }
         let at = now();
         record.status = to;
-        record.error = error;
+        // `ErrorInfo`'s fields are public, so the length is enforced here.
+        record.error = error.map(|e| ErrorInfo::new(e.code, e.detail));
         match to {
             Status::Applied => record.applied_at = Some(at),
             Status::Restored | Status::NotApplied | Status::NotRestorable => {
@@ -463,7 +522,7 @@ impl Journal {
             };
             let Some(restorer) = restorers.iter().find(|r| r.handles(&record)) else {
                 log_warn!(
-                    "journal record {id} ({:?} {}) cannot be restored by this version",
+                    "journal record {id} ({} {}) cannot be restored by this version",
                     record.module,
                     record.operation
                 );
@@ -485,7 +544,7 @@ impl Journal {
                 }
             };
             log_info!(
-                "journal record {id} (session {}, {:?} {}): {outcome}",
+                "journal record {id} (session {}, {} {}): {outcome}",
                 record.session_id,
                 record.module,
                 record.operation
@@ -500,12 +559,17 @@ impl Journal {
     }
 }
 
-fn valid_operation(name: &str) -> bool {
+/// An operation or module name: short, lowercase, digits and underscores.
+fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn state_fits(value: &Value) -> bool {
+    serde_json::to_string(value).is_ok_and(|s| s.len() <= MAX_STATE_BYTES)
 }
 
 fn now() -> u64 {
@@ -533,12 +597,16 @@ fn prune(contents: &mut Contents) {
 }
 
 fn load(file: &Path) -> Result<Contents, String> {
-    let meta = match fs::metadata(file) {
-        Ok(meta) => meta,
+    match fs::symlink_metadata(file) {
+        Ok(_) => {}
         // No journal yet: nothing has ever been recorded.
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Contents::empty()),
         Err(err) => return Err(format!("it cannot be read: {err}")),
-    };
+    }
+    // The folder is secured, but a file that was already in it keeps its
+    // owner, who could read and change it.
+    data_dir::check_file(file)?;
+    let meta = fs::metadata(file).map_err(|err| format!("it cannot be read: {err}"))?;
     if meta.len() > MAX_FILE_BYTES {
         return Err("the file is too large".into());
     }
@@ -580,9 +648,32 @@ fn validate(contents: &Contents) -> Result<(), String> {
                 record.id
             ));
         }
-        if !valid_operation(&record.operation) {
+        if !valid_name(&record.operation) {
             return Err(format!("record {} has an invalid operation", record.id));
         }
+        if let Module::Unknown(name) = &record.module
+            && !valid_name(name)
+        {
+            return Err(format!("record {} has an invalid module", record.id));
+        }
+        // The same limits as when recording, so a journal that loads can
+        // always be saved again.
+        if ![&record.target, &record.original, &record.desired]
+            .into_iter()
+            .all(state_fits)
+        {
+            return Err(format!("record {} is over the size limit", record.id));
+        }
+        if record
+            .error
+            .as_ref()
+            .is_some_and(|e| e.detail.chars().count() > MAX_TEXT_CHARS)
+        {
+            return Err(format!("record {} has too long an error text", record.id));
+        }
+    }
+    if contents.next_record_id > MAX_ID || contents.last_session_id > MAX_ID {
+        return Err("its record or session numbers are out of range".into());
     }
     if contents.records.len() > MAX_INCOMPLETE + KEEP_FINISHED {
         return Err("it has too many records".into());
@@ -593,12 +684,20 @@ fn validate(contents: &Contents) -> Result<(), String> {
 /// Writes `contents` so that a crash at any point leaves either the old file
 /// or the new one, and so that the new one is on disk when this returns.
 fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
-    let text = serde_json::to_vec_pretty(contents).map_err(io::Error::other)?;
+    // Compact, so the limits on each state describe what is written.
+    let text = serde_json::to_vec(contents).map_err(io::Error::other)?;
     if text.len() as u64 > MAX_FILE_BYTES {
         return Err(JournalError::TooLarge("file"));
     }
     let tmp = file.with_extension("json.tmp");
-    let mut out = File::create(&tmp)?;
+    // A leftover or planted temporary file is removed first (a link is
+    // removed, never followed), and the new one must not already exist.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut out = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     out.write_all(&text)?;
     out.sync_all()?;
     drop(out);
@@ -607,19 +706,33 @@ fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
 }
 
 /// Renames `from` over `to`, returning only once the rename is on disk.
+/// Tried again for a moment if another program has `to` open.
 fn replace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
     let (from, to) = (wide(from), wide(to));
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    unsafe {
-        MoveFileExW(
-            PCWSTR(from.as_ptr()),
-            PCWSTR(to.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    let mut attempt = 1;
+    loop {
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let moved = unsafe {
+            MoveFileExW(
+                PCWSTR(from.as_ptr()),
+                PCWSTR(to.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        match moved {
+            Err(err)
+                if attempt < REPLACE_ATTEMPTS
+                    && (err.code() == ERROR_SHARING_VIOLATION.to_hresult()
+                        || err.code() == ERROR_ACCESS_DENIED.to_hresult()) =>
+            {
+                attempt += 1;
+                sleep(REPLACE_BACKOFF);
+            }
+            other => return other.map_err(io::Error::from),
+        }
     }
-    .map_err(io::Error::from)
 }
 
 #[cfg(test)]
@@ -685,7 +798,7 @@ mod tests {
         assert_eq!(reopened.last_session_id(), 3);
         assert_eq!(reopened.incomplete_session(), Some(3));
         let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
-        assert!(text.contains("\"schema_version\": 1"), "{text}");
+        assert!(text.contains("\"schema_version\":1"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -788,6 +901,24 @@ mod tests {
                      "applied_at":null,"finished_at":null,"error":null}]}"#,
                 "newer than the journal",
             ),
+            (
+                "huge_record_number",
+                r#"{"schema_version":1,"last_session_id":0,"next_record_id":18446744073709551615,"records":[]}"#,
+                "out of range",
+            ),
+            (
+                "huge_session_number",
+                r#"{"schema_version":1,"last_session_id":18446744073709551615,"next_record_id":1,"records":[]}"#,
+                "out of range",
+            ),
+            (
+                "bad_module_name",
+                r#"{"schema_version":1,"last_session_id":0,"next_record_id":2,"records":[
+                    {"id":1,"session_id":0,"module":"Bad Name","operation":"x","target":null,
+                     "original":null,"desired":null,"status":"applied","recorded_at":0,
+                     "applied_at":null,"finished_at":null,"error":null}]}"#,
+                "invalid module",
+            ),
         ] {
             let dir = temp_dir(name);
             fs::write(dir.join(FILE_NAME), content).unwrap();
@@ -805,6 +936,137 @@ mod tests {
             );
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_record_of_an_unknown_module_is_kept_not_treated_as_damage() {
+        // As written by a newer version that has a module this one lacks.
+        let dir = temp_dir("unknown-module");
+        let text = r#"{"schema_version":1,"last_session_id":3,"next_record_id":2,"records":[
+            {"id":1,"session_id":3,"module":"future_module","operation":"set_text",
+             "target":null,"original":{"text":"x"},"desired":null,"status":"applied",
+             "recorded_at":0,"applied_at":0,"finished_at":null,"error":null}]}"#;
+        fs::write(dir.join(FILE_NAME), text).unwrap();
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none(), "{:?}", journal.problem());
+        assert_eq!(journal.records()[0].module.known(), None);
+        // Even a restorer that handles the operation must not touch it blindly:
+        // only the module's own restorer may, and none here knows the module.
+        struct ByModule;
+        impl Restorer for ByModule {
+            fn handles(&self, record: &Record) -> bool {
+                record.module.known() == Some(ModuleId::PowerScheme)
+            }
+            fn restore(&self, _: &Record) -> RestoreResult {
+                panic!("must not be called");
+            }
+        }
+        let summary = journal.restore_incomplete(&[&ByModule]);
+        assert_eq!((summary.unknown, summary.remaining), (1, 1));
+        assert_eq!(fs::read_to_string(dir.join(FILE_NAME)).unwrap(), text);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn numbers_at_the_limit_are_refused_without_wrapping() {
+        let dir = temp_dir("numbers");
+        let text = format!(
+            r#"{{"schema_version":1,"last_session_id":{MAX_ID},"next_record_id":{MAX_ID},"records":[]}}"#
+        );
+        fs::write(dir.join(FILE_NAME), &text).unwrap();
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none(), "{:?}", journal.problem());
+        assert!(matches!(
+            journal.begin(new_record(1, "a")),
+            Err(JournalError::OutOfRange("record number"))
+        ));
+        assert!(matches!(
+            journal.begin(new_record(MAX_ID + 1, "a")),
+            Err(JournalError::OutOfRange("session number"))
+        ));
+        assert!(journal.records().is_empty());
+        assert_eq!(fs::read_to_string(dir.join(FILE_NAME)).unwrap(), text);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_journal_at_every_limit_can_still_be_saved_and_updated() {
+        let dir = temp_dir("worst-case");
+        // Control characters are the largest once escaped: 6 bytes each.
+        let heavy = Value::String("\u{1}".repeat((MAX_STATE_BYTES - 2) / 6));
+        assert!(state_fits(&heavy));
+        let error = || {
+            Some(ErrorInfo {
+                code: Some(u32::MAX),
+                detail: "\u{1}".repeat(MAX_TEXT_CHARS),
+            })
+        };
+        let record = |n: usize, status: Status| Record {
+            id: MAX_ID - 1 - n as u64,
+            session_id: MAX_ID,
+            module: Module::Unknown("m".repeat(64)),
+            operation: "o".repeat(64),
+            target: heavy.clone(),
+            original: heavy.clone(),
+            desired: heavy.clone(),
+            status,
+            recorded_at: u64::MAX,
+            applied_at: Some(u64::MAX),
+            finished_at: Some(u64::MAX),
+            error: error(),
+        };
+        let mut records: Vec<Record> = (0..MAX_INCOMPLETE)
+            .map(|n| record(n, Status::RestoreFailed))
+            .collect();
+        records.extend((0..KEEP_FINISHED).map(|n| record(MAX_INCOMPLETE + n, Status::Restored)));
+        let contents = Contents {
+            schema_version: SCHEMA_VERSION,
+            last_session_id: MAX_ID,
+            next_record_id: MAX_ID,
+            records,
+        };
+        let file = dir.join(FILE_NAME);
+        save(&file, &contents).expect("the largest allowed journal must fit");
+        let size = fs::metadata(&file).unwrap().len();
+        assert!(size <= MAX_FILE_BYTES, "{size} > {MAX_FILE_BYTES}");
+
+        // It loads, and the change that records a restore still fits.
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none(), "{:?}", journal.problem());
+        let id = journal.incomplete().next().unwrap().id;
+        journal.mark_restored(id).unwrap();
+        let other = journal.incomplete().next().unwrap().id;
+        journal
+            .mark_restore_failed(other, ErrorInfo::new(Some(1), "\u{1}".repeat(2000)))
+            .unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_is_retried_while_another_program_holds_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("held");
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        // Like a virus scanner: the file is open, and nothing may replace it.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join(FILE_NAME))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        journal
+            .mark_applied(id)
+            .expect("the save should be retried");
+        release.join().unwrap();
+        assert_eq!(
+            Journal::open(Some(&dir)).records()[0].status,
+            Status::Applied
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
