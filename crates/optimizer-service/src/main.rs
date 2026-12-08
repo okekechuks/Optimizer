@@ -8,10 +8,12 @@
 //!                                     Print process and game detection (development, administrator)
 //!   (no arguments)                    Started by the Service Control Manager
 
+mod data_dir;
+mod games;
 mod install;
 mod log;
 mod os_check;
-mod pipe_security;
+mod security;
 mod server;
 mod service_host;
 mod watch;
@@ -58,12 +60,22 @@ fn main() -> ExitCode {
 
 fn run_console() -> Result<(), Box<dyn std::error::Error>> {
     log::init_console();
+    // A separate data folder, so development never touches the installed
+    // service's game list.
+    let data_dir = data_dir::prepare(&data_dir::console_dir())
+        .inspect(|dir| println!("Data folder: {}", dir.display()))
+        .inspect_err(|err| eprintln!("No data folder: {err}"))
+        .ok();
+    let config = server::Config {
+        data_dir,
+        trace_session: "GameOptimizer-ProcessTrace-Dev",
+    };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     println!(
         "Serving on {} (Ctrl+C to stop)",
         optimizer_core::protocol::PIPE_NAME
     );
-    server::run(shutdown_rx, async move {
+    server::run(config, shutdown_rx, async move {
         let _ = tokio::signal::ctrl_c().await;
         let _ = shutdown_tx.send(true);
     })?;

@@ -26,13 +26,18 @@ pub fn mark_hidden(ui: &MainWindow) {
     ui.set_window_shown(false);
 }
 
-fn bring_to_front(ui: &MainWindow) {
+/// The native window handle, once the window exists.
+pub fn hwnd(ui: &MainWindow) -> Option<HWND> {
     let handle = ui.window().window_handle();
-    let Ok(handle) = handle.window_handle() else {
-        return;
-    };
-    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-        let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
+    let handle = handle.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(HWND(win32.hwnd.get() as *mut core::ffi::c_void)),
+        _ => None,
+    }
+}
+
+fn bring_to_front(ui: &MainWindow) {
+    if let Some(hwnd) = hwnd(ui) {
         // Allowed because this process just received the tray input event.
         // Failure only means the window stays behind others.
         let _ = unsafe { SetForegroundWindow(hwnd) };

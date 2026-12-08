@@ -171,6 +171,21 @@ impl ProcessTrace {
                 + u64::from(p.LogBuffersLost),
         )
     }
+
+    /// Stops a session left running under `session_name` by a run that was
+    /// killed, so it does not hold kernel buffers until the next start.
+    /// Returns true if there was one.
+    pub fn stop_leftover(session_name: &str) -> bool {
+        let name: Vec<u16> = session_name.encode_utf16().chain([0]).collect();
+        let mut props = Properties::new(true);
+        control(
+            CONTROLTRACE_HANDLE::default(),
+            PCWSTR(name.as_ptr()),
+            &mut props,
+            EVENT_TRACE_CONTROL_STOP,
+        )
+        .is_ok()
+    }
 }
 
 impl Drop for ProcessTrace {

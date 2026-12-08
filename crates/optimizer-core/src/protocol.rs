@@ -1,20 +1,29 @@
-//! UI <-> service IPC protocol, version 1 (docs/ARCHITECTURE.md §4).
+//! UI <-> service IPC protocol, version 2 (docs/ARCHITECTURE.md §4).
 //!
 //! The UI may only send the fixed commands below. There is no way to pass
 //! paths, command lines or other free-form instructions to the service.
+//! The only text the UI sends is a game's display name and executable
+//! *file name*, both validated by the service before use (ADR-017).
 //! Unknown fields, commands and enum values fail to parse.
+//!
+//! Version 2 added games: `AddGame`/`RemoveGame`, the `Games` message,
+//! and `game` and `issues` in the status.
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Local named pipe. Remote clients are rejected by the server.
 pub const PIPE_NAME: &str = r"\\.\pipe\GameOptimizer.Service.v1";
 
 /// Windows Service name (SCM key).
 pub const SERVICE_NAME: &str = "GameOptimizerSvc";
+
+/// How long a session's game may stay closed before the service restores
+/// the session. Shared so the UI can tell the user.
+pub const GAME_EXIT_GRACE_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,12 +33,21 @@ pub struct Request {
     pub command: Command,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     GetStatus,
     StartSession,
     StopSession,
+    /// Add a game the user picked. `executable` is a file name such as
+    /// `game.exe`, never a path.
+    AddGame {
+        display_name: String,
+        executable: String,
+    },
+    RemoveGame {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,9 +64,14 @@ pub enum ServerMessage {
         protocol_version: u32,
         status: ServiceStatus,
     },
+    /// The configured games. Sent on connect and after every change.
+    Games {
+        protocol_version: u32,
+        games: Vec<GameSummary>,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Accepted,
@@ -57,7 +80,7 @@ pub enum Outcome {
     Rejected(RejectReason),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectReason {
     UnsupportedProtocolVersion,
@@ -66,6 +89,11 @@ pub enum RejectReason {
     Busy,
     /// Windows build below the supported minimum (ADR-012).
     UnsupportedOs,
+    /// The game list cannot be changed (its folder or file is not usable).
+    GamesUnavailable,
+    /// The request was understood but its content is not acceptable; the
+    /// text says why and is shown to the user.
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +105,56 @@ pub struct ServiceStatus {
     pub os_supported: bool,
     /// Per-module results for the current session (empty when idle).
     pub modules: Vec<ModuleReport>,
+    /// The game this session follows, if one is running or has run.
+    /// Defaults (like `issues`) so a version 1 status still parses and the
+    /// UI can report the version mismatch instead of a broken connection.
+    #[serde(default)]
+    pub game: Option<SessionGame>,
+    /// Problems the UI should mention.
+    #[serde(default)]
+    pub issues: Vec<ServiceIssue>,
+}
+
+impl ServiceStatus {
+    pub fn idle(os_supported: bool) -> Self {
+        Self {
+            state: SessionState::Idle,
+            session_id: None,
+            os_supported,
+            modules: Vec::new(),
+            game: None,
+            issues: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGame {
+    pub id: String,
+    pub display_name: String,
+    /// False once the game has exited; the session is restored if it does
+    /// not come back within the grace period.
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceIssue {
+    /// The data folder could not be secured, so there are no logs and no game list.
+    DataFolderUnavailable,
+    /// The game list file exists but could not be read; it is left untouched.
+    GameListUnreadable,
+    /// Process tracing failed, so this session cannot follow its game.
+    DetectionUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GameSummary {
+    pub id: String,
+    pub display_name: String,
+    pub executables: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +208,13 @@ impl ServerMessage {
             status,
         }
     }
+
+    pub fn games(games: Vec<GameSummary>) -> Self {
+        Self::Games {
+            protocol_version: PROTOCOL_VERSION,
+            games,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -141,27 +226,55 @@ mod tests {
         let json = serde_json::to_string(&Request::new(7, Command::StartSession)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":1,"request_id":7,"command":"start_session"}"#
+            r#"{"protocol_version":2,"request_id":7,"command":"start_session"}"#
+        );
+        let add = Command::AddGame {
+            display_name: "Racer".into(),
+            executable: "racer.exe".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&Request::new(8, add)).unwrap(),
+            r#"{"protocol_version":2,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":1,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":2,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":1,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":2,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
+        let json = r#"{"protocol_version":2,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        assert!(serde_json::from_str::<Request>(json).is_err());
+    }
+
+    #[test]
+    fn version_1_status_still_parses_so_the_mismatch_can_be_shown() {
+        let v1 = r#"{"kind":"status","protocol_version":1,"status":{"state":"idle","session_id":null,"os_supported":true,"modules":[]}}"#;
+        let ServerMessage::Status {
+            protocol_version,
+            status,
+        } = serde_json::from_str(v1).unwrap()
+        else {
+            panic!("expected a status");
+        };
+        assert_eq!(protocol_version, 1);
+        assert_eq!(status, ServiceStatus::idle(true));
     }
 
     #[test]
     fn server_messages_round_trip() {
         let messages = [
             ServerMessage::response(3, Outcome::Rejected(RejectReason::Busy)),
+            ServerMessage::response(
+                4,
+                Outcome::Rejected(RejectReason::Invalid("bad name".into())),
+            ),
             ServerMessage::status(ServiceStatus {
                 state: SessionState::AttentionRequired,
                 session_id: Some(4),
@@ -170,7 +283,18 @@ mod tests {
                     module: ModuleId::PowerScheme,
                     outcome: ModuleOutcome::Failed,
                 }],
+                game: Some(SessionGame {
+                    id: "racer".into(),
+                    display_name: "Racer".into(),
+                    running: false,
+                }),
+                issues: vec![ServiceIssue::DetectionUnavailable],
             }),
+            ServerMessage::games(vec![GameSummary {
+                id: "racer".into(),
+                display_name: "Racer".into(),
+                executables: vec!["racer.exe".into()],
+            }]),
         ];
         for message in messages {
             let json = serde_json::to_string(&message).unwrap();

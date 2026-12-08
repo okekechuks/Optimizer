@@ -3336,6 +3336,7 @@ version = "0.1.0"
 dependencies = [
  "game-detection",
  "optimizer-core",
+ "serde_json",
  "tokio",
  "windows 0.101.0",
  "windows-service",

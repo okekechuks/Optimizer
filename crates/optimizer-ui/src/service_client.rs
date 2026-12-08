@@ -2,24 +2,26 @@
 //!
 //! Runs on its own thread with a small Tokio runtime. The UI sends fixed
 //! commands through a channel; everything the window shows about the
-//! session comes from status messages sent by the service. The UI never
-//! decides on its own that an optimisation succeeded.
+//! session and the game list comes from messages sent by the service. The
+//! UI never decides on its own that an optimisation succeeded.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use optimizer_core::frame;
 use optimizer_core::protocol::{
-    Command, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage,
-    ServiceStatus,
+    Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
+    Request, ServerMessage, ServiceIssue, ServiceStatus,
 };
 use optimizer_core::session::SessionState as CoreState;
-use slint::Weak;
+use slint::{ModelRc, VecModel, Weak};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 
-use crate::{MainWindow, SessionState};
+use crate::{GameRow, MainWindow, SessionState};
 
 const ERROR_PIPE_BUSY: i32 = 231;
+const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 pub struct ServiceClient {
@@ -51,17 +53,48 @@ impl ServiceClient {
     }
 }
 
+/// Why a connection ended.
+#[derive(Debug, PartialEq, Eq)]
+enum End {
+    /// The window side has gone away: stop everything.
+    UiClosed,
+    /// The pipe broke or the service stopped.
+    Lost,
+    /// The service speaks a different protocol version.
+    VersionMismatch,
+}
+
+/// Where to show the answer to a request.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Session commands: the Home status text.
+    Home,
+    /// Game list commands: the note under the list in Settings.
+    Games,
+}
+
+impl Answer {
+    fn for_command(command: &Command) -> Self {
+        match command {
+            Command::AddGame { .. } | Command::RemoveGame { .. } => Self::Games,
+            _ => Self::Home,
+        }
+    }
+}
+
 async fn connection_loop(ui: Weak<MainWindow>, mut commands: mpsc::UnboundedReceiver<Command>) {
-    let mut delay = Duration::from_millis(500);
+    let mut delay = FIRST_RETRY_DELAY;
     loop {
+        let mut mismatch = false;
         if let Some(pipe) = connect().await {
-            delay = Duration::from_millis(500);
-            let ui_closed = run_session(&ui, pipe, &mut commands).await;
-            if ui_closed {
-                return;
+            match run_session(&ui, pipe, &mut commands).await {
+                End::UiClosed => return,
+                End::Lost => delay = FIRST_RETRY_DELAY,
+                // Keep backing off: only reinstalling fixes this.
+                End::VersionMismatch => mismatch = true,
             }
         }
-        show_disconnected(&ui);
+        show_disconnected(&ui, mismatch);
 
         // Drop commands that arrived while disconnected, then wait before
         // retrying. Ends if the UI side has gone away.
@@ -124,12 +157,11 @@ fn server_is_trusted(pipe: &NamedPipeClient) -> bool {
     service_pid == Some(server_pid)
 }
 
-/// Returns true if the UI has closed its side (stop everything).
 async fn run_session(
     ui: &Weak<MainWindow>,
     pipe: NamedPipeClient,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-) -> bool {
+) -> End {
     let (mut reader, mut writer) = tokio::io::split(pipe);
     let (message_tx, mut messages) = mpsc::channel::<ServerMessage>(16);
     let reader_task = tokio::spawn(async move {
@@ -141,50 +173,78 @@ async fn run_session(
     });
 
     let mut next_request_id = 1u64;
-    let ui_closed = loop {
+    let mut pending: HashMap<u64, Answer> = HashMap::new();
+    let end = loop {
         tokio::select! {
             message = messages.recv() => {
-                let Some(message) = message else { break false };
-                if !apply_message(ui, message) {
-                    break false;
+                let Some(message) = message else { break End::Lost };
+                if let Err(end) = apply_message(ui, message, &mut pending) {
+                    break end;
                 }
             }
             command = commands.recv() => {
-                let Some(command) = command else { break true };
+                let Some(command) = command else { break End::UiClosed };
+                pending.insert(next_request_id, Answer::for_command(&command));
                 let request = Request::new(next_request_id, command);
                 next_request_id += 1;
                 if frame::write(&mut writer, &request).await.is_err() {
-                    break false;
+                    break End::Lost;
                 }
             }
         }
     };
     reader_task.abort();
-    ui_closed
+    end
 }
 
-/// Returns false if the connection should be dropped.
-fn apply_message(ui: &Weak<MainWindow>, message: ServerMessage) -> bool {
+fn version(protocol_version: u32) -> Result<(), End> {
+    if protocol_version == PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(End::VersionMismatch)
+    }
+}
+
+/// Applies one message; `Err` ends the connection.
+fn apply_message(
+    ui: &Weak<MainWindow>,
+    message: ServerMessage,
+    pending: &mut HashMap<u64, Answer>,
+) -> Result<(), End> {
     match message {
         ServerMessage::Status {
             protocol_version,
             status,
         } => {
-            if protocol_version != PROTOCOL_VERSION {
-                return false;
-            }
+            version(protocol_version)?;
             let _ = ui.upgrade_in_event_loop(move |ui| apply_status(&ui, &status));
         }
-        ServerMessage::Response {
-            outcome: Outcome::Rejected(reason),
-            ..
+        ServerMessage::Games {
+            protocol_version,
+            games,
         } => {
-            let text = rejection_text(reason);
-            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status_detail(text.into()));
+            version(protocol_version)?;
+            let _ = ui.upgrade_in_event_loop(move |ui| apply_games(&ui, &games));
         }
-        ServerMessage::Response { .. } => {}
+        ServerMessage::Response {
+            protocol_version,
+            request_id,
+            outcome,
+        } => {
+            version(protocol_version)?;
+            let answer = pending.remove(&request_id).unwrap_or(Answer::Home);
+            let text = match &outcome {
+                Outcome::Rejected(reason) => rejection_text(reason),
+                Outcome::Accepted | Outcome::NoChange => String::new(),
+            };
+            let _ = ui.upgrade_in_event_loop(move |ui| match answer {
+                Answer::Games => ui.set_games_note(text.into()),
+                Answer::Home if !text.is_empty() => ui.set_status_detail(text.into()),
+                Answer::Home => {}
+            });
+        }
     }
-    true
+    Ok(())
 }
 
 fn ui_state(state: CoreState) -> SessionState {
@@ -197,33 +257,68 @@ fn ui_state(state: CoreState) -> SessionState {
     }
 }
 
-pub fn status_text(status: &ServiceStatus) -> &'static str {
-    match status.state {
+pub fn status_text(status: &ServiceStatus) -> String {
+    let base = match status.state {
         CoreState::Idle if !status.os_supported => {
             "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
         }
         CoreState::Idle => "Your system is ready for optimisation.",
         CoreState::Preparing => "Checking which optimisations can be applied.",
         CoreState::Active if status.modules.is_empty() => {
-            "Session active. No optimisation modules are available in this build yet, so nothing on the system was changed."
+            "No optimisation modules are available in this build yet, so nothing on the system was changed."
         }
         CoreState::Active => "Optimisations are applied.",
         CoreState::Restoring => "Returning settings to their previous values.",
         CoreState::AttentionRequired => {
             "Some changes could not be applied or restored. Select Restore settings to try again."
         }
+    };
+    if status.state != CoreState::Active {
+        return base.to_owned();
+    }
+    let mut text = match &status.game {
+        Some(game) if game.running => format!("Following {}. {base}", game.display_name),
+        Some(game) => format!(
+            "{} has closed. Settings are restored in {GAME_EXIT_GRACE_SECS} seconds unless it starts again.",
+            game.display_name
+        ),
+        None => format!("Session active. {base}"),
+    };
+    if status.issues.contains(&ServiceIssue::DetectionUnavailable) {
+        text.push_str(
+            " Game detection is unavailable, so settings will not be restored automatically when the game closes.",
+        );
+    }
+    text
+}
+
+fn rejection_text(reason: &RejectReason) -> String {
+    match reason {
+        RejectReason::Busy => "Another change is still in progress. Try again in a moment.".into(),
+        RejectReason::UnsupportedOs => {
+            "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
+                .into()
+        }
+        RejectReason::UnsupportedProtocolVersion => {
+            "The service and this app are different versions. Reinstall Game Optimizer.".into()
+        }
+        RejectReason::GamesUnavailable => "The game list is unavailable.".into(),
+        RejectReason::Invalid(text) => text.clone(),
     }
 }
 
-fn rejection_text(reason: RejectReason) -> &'static str {
-    match reason {
-        RejectReason::Busy => "Another change is still in progress. Try again in a moment.",
-        RejectReason::UnsupportedOs => {
-            "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
-        }
-        RejectReason::UnsupportedProtocolVersion => {
-            "The service and this app are different versions. Reinstall Game Optimizer."
-        }
+/// Why the game list cannot be used, if it cannot.
+fn games_problem(issues: &[ServiceIssue]) -> Option<&'static str> {
+    if issues.contains(&ServiceIssue::DataFolderUnavailable) {
+        Some(
+            "The service could not secure its data folder, so the game list is unavailable. Reinstall the service as an administrator.",
+        )
+    } else if issues.contains(&ServiceIssue::GameListUnreadable) {
+        Some(
+            "The game list file could not be read and has been left unchanged. An administrator can fix or delete profiles.json in %ProgramData%\\GameOptimizer.",
+        )
+    } else {
+        None
     }
 }
 
@@ -232,19 +327,42 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     ui.set_os_supported(status.os_supported);
     ui.set_session_state(ui_state(status.state));
     ui.set_status_detail(status_text(status).into());
+    match games_problem(&status.issues) {
+        Some(problem) => {
+            ui.set_games_available(false);
+            ui.set_games_note(problem.into());
+        }
+        None => ui.set_games_available(true),
+    }
     if ui.get_exit_pending() && status.state == CoreState::Idle {
         let _ = slint::quit_event_loop();
     }
 }
 
-fn show_disconnected(ui: &Weak<MainWindow>) {
-    let _ = ui.upgrade_in_event_loop(|ui| {
+fn apply_games(ui: &MainWindow, games: &[GameSummary]) {
+    let rows: Vec<GameRow> = games
+        .iter()
+        .map(|g| GameRow {
+            id: g.id.as_str().into(),
+            name: g.display_name.as_str().into(),
+            executable: g.executables.join(", ").into(),
+        })
+        .collect();
+    ui.set_games(ModelRc::new(VecModel::from(rows)));
+}
+
+fn show_disconnected(ui: &Weak<MainWindow>, version_mismatch: bool) {
+    let detail = if version_mismatch {
+        rejection_text(&RejectReason::UnsupportedProtocolVersion)
+    } else {
+        "The Game Optimizer service is not running, so optimisation is unavailable. Install or start the service."
+            .to_owned()
+    };
+    let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_service_connected(false);
         ui.set_session_state(SessionState::Idle);
-        ui.set_status_detail(
-            "The Game Optimizer service is not running, so optimisation is unavailable. Install or start the service."
-                .into(),
-        );
+        ui.set_status_detail(detail.into());
+        ui.set_games(ModelRc::default());
         // Nothing more can be restored from here; the service owns the
         // session and restores it itself when it stops.
         if ui.get_exit_pending() {
@@ -256,20 +374,41 @@ fn show_disconnected(ui: &Weak<MainWindow>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use optimizer_core::protocol::SessionGame;
 
     fn status(state: CoreState, os_supported: bool) -> ServiceStatus {
         ServiceStatus {
             state,
-            session_id: None,
-            os_supported,
-            modules: Vec::new(),
+            ..ServiceStatus::idle(os_supported)
         }
+    }
+
+    fn game(running: bool) -> Option<SessionGame> {
+        Some(SessionGame {
+            id: "racer".into(),
+            display_name: "Racer".into(),
+            running,
+        })
     }
 
     #[test]
     fn active_without_modules_says_nothing_changed() {
         let text = status_text(&status(CoreState::Active, true));
+        assert!(text.starts_with("Session active."));
         assert!(text.contains("nothing on the system was changed"));
+    }
+
+    #[test]
+    fn active_text_follows_the_game() {
+        let mut s = status(CoreState::Active, true);
+        s.game = game(true);
+        assert!(status_text(&s).starts_with("Following Racer."));
+        s.game = game(false);
+        assert!(
+            status_text(&s).starts_with("Racer has closed. Settings are restored in 30 seconds")
+        );
+        s.issues = vec![ServiceIssue::DetectionUnavailable];
+        assert!(status_text(&s).contains("Game detection is unavailable"));
     }
 
     #[test]
@@ -278,6 +417,30 @@ mod tests {
         assert_eq!(
             status_text(&status(CoreState::Idle, true)),
             "Your system is ready for optimisation."
+        );
+    }
+
+    #[test]
+    fn game_list_problems_are_explained() {
+        assert!(games_problem(&[]).is_none());
+        assert!(games_problem(&[ServiceIssue::DetectionUnavailable]).is_none());
+        assert!(
+            games_problem(&[ServiceIssue::GameListUnreadable])
+                .unwrap()
+                .contains("profiles.json")
+        );
+    }
+
+    #[test]
+    fn a_different_protocol_version_ends_the_connection() {
+        let mut pending = HashMap::new();
+        let message = ServerMessage::Status {
+            protocol_version: 1,
+            status: ServiceStatus::idle(true),
+        };
+        assert_eq!(
+            apply_message(&Weak::default(), message, &mut pending),
+            Err(End::VersionMismatch)
         );
     }
 

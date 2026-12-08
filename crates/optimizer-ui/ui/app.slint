@@ -4,7 +4,7 @@
 // The UI only presents state; session state and status text are set by Rust
 // from service-reported results (see docs/ARCHITECTURE.md §3.8).
 
-import { CheckBox, Palette } from "std-widgets.slint";
+import { CheckBox, ListView, Palette } from "std-widgets.slint";
 
 export enum ThemeMode { Light, Dark, System }
 
@@ -24,6 +24,13 @@ export struct SystemStats {
     cpu: MetricView,
     gpu: MetricView,
     ram: MetricView,
+}
+
+// One entry of the service's game list.
+export struct GameRow {
+    id: string,
+    name: string,
+    executable: string,
 }
 
 component TelemetryCard inherits Rectangle {
@@ -259,6 +266,14 @@ export component MainWindow inherits Window {
     // True while the window is shown; telemetry sampling only runs then.
     in property <bool> window-shown: false;
 
+    // Game list (owned by the service; changed only through its commands)
+    in property <[GameRow]> games;
+    in property <bool> games-available: true;
+    // Why the list is unavailable, or why the last change was refused.
+    in property <string> games-note: "";
+    // Set from optimizer_core::protocol::GAME_EXIT_GRACE_SECS.
+    in property <int> game-exit-grace: 30;
+
     // Individual optimisation toggles (UI only: not yet wired to the service).
     // Toggles that conflict with the safety policy (ADR-011) default to off.
     in-out property <bool> net-isolate-game: false;
@@ -283,6 +298,8 @@ export component MainWindow inherits Window {
     callback sample-telemetry();
     callback startup-setting-changed(bool);
     callback theme-setting-changed(ThemeMode);
+    callback add-game-requested();
+    callback remove-game-requested(string);
 
     // Derived session presentation
     property <bool> is-active: root.session-state == SessionState.Active;
@@ -659,7 +676,7 @@ export component MainWindow inherits Window {
             }
         }
 
-        // 3. SETTINGS VIEW (Minimalist 2-Option Screen)
+        // 3. SETTINGS VIEW: general options on the left, the game list on the right
         if root.show-settings : Rectangle {
             border-radius: 12px;
             background: root.bg-card;
@@ -668,8 +685,7 @@ export component MainWindow inherits Window {
 
             VerticalLayout {
                 padding: 24px;
-                spacing: 24px;
-                alignment: start;
+                spacing: 18px;
 
                 Text {
                     text: "Settings";
@@ -678,82 +694,205 @@ export component MainWindow inherits Window {
                     color: root.text-primary;
                 }
 
-                // Option 1: Appearance / Theme Selector
-                VerticalLayout {
-                    spacing: 10px;
-                    Text {
-                        text: "Appearance";
-                        font-size: 14px;
-                        font-weight: 600;
-                        color: root.text-primary;
-                    }
-                    Text {
-                        text: "Choose the application's visual theme.";
-                        font-size: 12px;
-                        color: root.text-secondary;
-                    }
+                HorizontalLayout {
+                    spacing: 24px;
 
-                    HorizontalLayout {
+                    VerticalLayout {
                         width: 300px;
-                        height: 36px;
-                        spacing: 8px;
+                        spacing: 20px;
+                        alignment: start;
 
-                        for item in [
-                            { label: "Light", mode: ThemeMode.Light },
-                            { label: "Dark", mode: ThemeMode.Dark },
-                            { label: "System", mode: ThemeMode.System },
-                        ] : Pressable {
-                            label: item.label + " theme";
-                            ring-color: root.text-primary;
-                            accessible-checkable: true;
-                            accessible-checked: root.theme-mode == item.mode;
-                            activated => {
-                                root.theme-mode = item.mode;
-                                root.theme-setting-changed(item.mode);
+                        // Option 1: Appearance / Theme Selector
+                        VerticalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: "Appearance";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: root.text-primary;
                             }
-                            Rectangle {
-                                border-radius: 8px;
-                                background: root.theme-mode == item.mode ? root.accent-primary : root.bg-card-alt;
-                                border-width: 1px;
-                                border-color: root.theme-mode == item.mode ? root.accent-primary : root.border-subtle;
-                                Text {
-                                    text: item.label;
-                                    font-size: 12px;
-                                    font-weight: 600;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    color: root.theme-mode == item.mode ? #ffffff : root.text-primary;
+                            Text {
+                                text: "Choose the application's visual theme.";
+                                font-size: 12px;
+                                color: root.text-secondary;
+                            }
+
+                            HorizontalLayout {
+                                width: 300px;
+                                height: 36px;
+                                spacing: 8px;
+
+                                for item in [
+                                    { label: "Light", mode: ThemeMode.Light },
+                                    { label: "Dark", mode: ThemeMode.Dark },
+                                    { label: "System", mode: ThemeMode.System },
+                                ] : Pressable {
+                                    label: item.label + " theme";
+                                    ring-color: root.text-primary;
+                                    accessible-checkable: true;
+                                    accessible-checked: root.theme-mode == item.mode;
+                                    activated => {
+                                        root.theme-mode = item.mode;
+                                        root.theme-setting-changed(item.mode);
+                                    }
+                                    Rectangle {
+                                        border-radius: 8px;
+                                        background: root.theme-mode == item.mode ? root.accent-primary : root.bg-card-alt;
+                                        border-width: 1px;
+                                        border-color: root.theme-mode == item.mode ? root.accent-primary : root.border-subtle;
+                                        Text {
+                                            text: item.label;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            color: root.theme-mode == item.mode ? #ffffff : root.text-primary;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
 
-                Rectangle { height: 1px; background: root.border-subtle; }
+                        Rectangle { height: 1px; background: root.border-subtle; }
 
-                // Option 2: Launch on Startup Checkbox
-                VerticalLayout {
-                    spacing: 6px;
-                    CheckBox {
-                        text: "Launch on startup";
-                        checked <=> root.launch-on-startup;
-                        toggled => {
-                            root.startup-setting-changed(self.checked);
+                        // Option 2: Launch on Startup Checkbox
+                        VerticalLayout {
+                            spacing: 6px;
+                            CheckBox {
+                                text: "Launch on startup";
+                                checked <=> root.launch-on-startup;
+                                toggled => {
+                                    root.startup-setting-changed(self.checked);
+                                }
+                            }
+                            Text {
+                                text: "Automatically start in the system tray when Windows starts.";
+                                font-size: 12px;
+                                color: root.text-secondary;
+                            }
+                        }
+
+                        // Errors from either setting (startup entry or theme save).
+                        if root.settings-error != "" : Text {
+                            text: root.settings-error;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: root.attention-amber;
                         }
                     }
-                    Text {
-                        text: "Automatically start in the system tray when Windows starts.";
-                        font-size: 12px;
-                        color: root.text-secondary;
-                    }
-                }
 
-                // Errors from either setting (startup entry or theme save).
-                if root.settings-error != "" : Text {
-                    text: root.settings-error;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    color: root.attention-amber;
+                    Rectangle { width: 1px; background: root.border-subtle; }
+
+                    // Option 3: Game list (kept by the service)
+                    VerticalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            alignment: space-between;
+                            Text {
+                                text: "Games";
+                                font-size: 14px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                color: root.text-primary;
+                            }
+                            Pressable {
+                                width: 100px;
+                                height: 30px;
+                                label: "Add game";
+                                ring-color: root.text-primary;
+                                enabled: root.service-connected && root.games-available;
+                                activated => { root.add-game-requested(); }
+                                Rectangle {
+                                    border-radius: 8px;
+                                    background: root.accent-primary;
+                                    opacity: parent.enabled ? 1.0 : 0.5;
+                                    Text {
+                                        text: "Add game…";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: #ffffff;
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: "A session follows the game you start from this list, and restores your settings when the game has been closed for " + root.game-exit-grace + " seconds.";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: root.text-secondary;
+                        }
+
+                        if root.games.length == 0 : Text {
+                            text: !root.service-connected ? "The game list is shown when the service is running."
+                                : "No games yet. Select Add game and choose the game's .exe file.";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: root.text-secondary;
+                        }
+                        if root.games.length > 0 : ListView {
+                            height: 170px;
+                            for game in root.games : Rectangle {
+                                height: 42px;
+                                HorizontalLayout {
+                                    padding-right: 12px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Text {
+                                            text: game.name;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            overflow: elide;
+                                            color: root.text-primary;
+                                        }
+                                        Text {
+                                            text: game.executable;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                            color: root.text-secondary;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Pressable {
+                                            width: 70px;
+                                            height: 26px;
+                                            label: "Remove " + game.name;
+                                            ring-color: root.text-primary;
+                                            enabled: root.service-connected && root.games-available;
+                                            activated => { root.remove-game-requested(game.id); }
+                                            Rectangle {
+                                                border-radius: 8px;
+                                                background: root.bg-card-alt;
+                                                border-width: 1px;
+                                                border-color: root.border-subtle;
+                                                opacity: parent.enabled ? 1.0 : 0.5;
+                                                Text {
+                                                    text: "Remove";
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                    color: root.text-primary;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.games-note != "" : Text {
+                            text: root.games-note;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            color: root.attention-amber;
+                        }
+                    }
                 }
             }
         }

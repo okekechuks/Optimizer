@@ -142,6 +142,42 @@ impl fmt::Display for ProfileError {
 
 impl std::error::Error for ProfileError {}
 
+impl ProfileError {
+    /// The problem alone, without the profile id, for showing to a user.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Invalid { reason, .. } => reason.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// A profile id from a display name: lowercase letters and digits with
+/// single dashes, made unique with a numeric suffix.
+fn unique_id(display_name: &str, existing: &[GameProfile]) -> String {
+    let mut base = String::new();
+    for c in display_name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            base.push(c);
+        } else if !base.is_empty() && !base.ends_with('-') {
+            base.push('-');
+        }
+    }
+    base.truncate(48);
+    let base = match base.trim_end_matches('-') {
+        "" => "game",
+        trimmed => trimmed,
+    };
+    let taken = |id: &str| existing.iter().any(|p| p.id == id);
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|id| !taken(id))
+        .expect("fewer profiles than integers")
+}
+
 /// A running game and its running dependencies.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GameMatch<'a> {
@@ -207,6 +243,54 @@ impl ProfileSet {
 
     pub fn is_empty(&self) -> bool {
         self.profiles.is_empty()
+    }
+
+    /// The on-disk form of this set.
+    pub fn to_file(&self) -> ProfileFile {
+        ProfileFile {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            profiles: self.profiles.clone(),
+        }
+    }
+
+    /// A copy with one more game, validated as a whole. Returns the new set
+    /// and the id given to the game (derived from its display name).
+    pub fn with_game(
+        &self,
+        display_name: &str,
+        executable: &str,
+    ) -> Result<(Self, String), ProfileError> {
+        let (display_name, executable) = (display_name.trim(), executable.trim());
+        if let Some(&index) = self.games.get(&executable.to_lowercase()) {
+            return Err(ProfileError::Invalid {
+                profile: None,
+                reason: format!(
+                    "'{executable}' is already in the game list as '{}'",
+                    self.profiles[index].display_name
+                ),
+            });
+        }
+        let id = unique_id(display_name, &self.profiles);
+        let mut file = self.to_file();
+        file.profiles.push(GameProfile {
+            id: id.clone(),
+            display_name: display_name.to_owned(),
+            executables: vec![executable.to_owned()],
+            dependencies: Vec::new(),
+        });
+        Ok((Self::from_file(file)?, id))
+    }
+
+    /// A copy without the game `id`, or `None` if there is no such game.
+    pub fn without(&self, id: &str) -> Option<Self> {
+        let mut file = self.to_file();
+        let before = file.profiles.len();
+        file.profiles.retain(|p| p.id != id);
+        if file.profiles.len() == before {
+            return None;
+        }
+        // Removing a profile cannot make a valid set invalid.
+        Self::from_file(file).ok()
     }
 
     /// Games with at least one running process, in profile order.
@@ -506,6 +590,49 @@ mod tests {
                 (40, DependencyRole::AntiCheat)
             ]
         );
+    }
+
+    #[test]
+    fn adding_games_validates_and_makes_unique_ids() {
+        let set = ProfileSet::default();
+        let (set, id) = set
+            .with_game("  Space Shooter: Remastered! ", "Shooter.exe")
+            .unwrap();
+        assert_eq!(id, "space-shooter-remastered");
+        let (set, id2) = set
+            .with_game("Space Shooter: Remastered", "Shooter2.exe")
+            .unwrap();
+        assert_eq!(id2, "space-shooter-remastered-2");
+        let (set, id3) = set.with_game("日本語", "jp.exe").unwrap();
+        assert_eq!(id3, "game");
+        assert_eq!(set.profiles().len(), 3);
+
+        let dup = set.with_game("Again", "SHOOTER.EXE").unwrap_err();
+        assert!(
+            dup.reason().contains("already in the game list as"),
+            "{dup}"
+        );
+        let host = set.with_game("Bad", "svchost.exe").unwrap_err();
+        assert!(
+            host.reason().starts_with("'svchost.exe' is a shared"),
+            "{host}"
+        );
+        assert!(set.with_game("Path", r"C:\x\y.exe").is_err());
+        assert!(set.with_game(" ", "ok.exe").is_err());
+
+        let file = set.to_file();
+        let reloaded = ProfileSet::from_json(&serde_json::to_string(&file).unwrap()).unwrap();
+        assert_eq!(reloaded.profiles(), set.profiles());
+    }
+
+    #[test]
+    fn removing_games() {
+        let set = ProfileSet::from_json(SAMPLE).unwrap();
+        assert!(set.without("nope").is_none());
+        let smaller = set.without("racer").unwrap();
+        assert_eq!(smaller.profiles().len(), 1);
+        // The removed game's executable can be added again.
+        assert!(smaller.with_game("Racer", "racer.exe").is_ok());
     }
 
     #[test]

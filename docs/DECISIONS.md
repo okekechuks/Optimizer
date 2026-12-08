@@ -169,7 +169,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-016 — Process identity, detection sources and game profile matching
 
-- **Status:** Selected direction (GO-020 to GO-023); profile storage and editing still open
+- **Status:** Selected direction (GO-020 to GO-023); profile storage and editing decided in ADR-017
 - **Date:** 8 December 2026
 - **Context:** Game detection supplies session context (ADR-013). It must not mistake a reused PID for an earlier process, must recover when ETW loses events, and must not trust processes as game dependencies just because of their name or parentage (ARCHITECTURE §3.3, OPTIMIZATION_SAFETY §2.2).
 - **Decision:**
@@ -182,4 +182,32 @@ Record decisions here before implementation hardens them into code. Each entry s
   - Matching is by executable file name, case-insensitively. Shared Windows hosts (`svchost.exe`, `explorer.exe`, script hosts and similar) and this product's own executables cannot be listed.
   - Only listed executables count as dependencies. A child process of the game is not trusted as one.
 - **Measured:** Events arrive 1.0 to 2.7 s after a process starts or exits (1 s flush timer). That is acceptable for session context. A millisecond flush timer could reduce it at the cost of more wake-ups.
-- **Open:** Where the service reads profiles from, who may write that file, and how users add a game. Any user-writable location would let a standard user change what the SYSTEM service trusts, so the file needs an ACL like the service binary's, or edits must go through the pipe with validation.
+- **Resolved later:** Where the service reads profiles from, who may write that file, and how users add a game were open here. ADR-017 decides them.
+
+## ADR-017 — Game list storage, editing and session game-following
+
+- **Status:** Decided (8 December 2026)
+- **Date:** 8 December 2026
+- **Context:** ADR-016 left open where the service reads profiles from and how users add games. The SYSTEM service trusts that file, so a standard user must not be able to write it. ADR-013 keeps starting manual. This ADR decides what a running session does with game context.
+- **Decision:**
+  - **Data folder.** `%ProgramData%\GameOptimizer` holds `profiles.json` and `logs\service.log`.
+    - The installer secures the folder, and the service secures it again at every start. It gets a protected DACL: SYSTEM, Administrators and OWNER RIGHTS have full control, Users have read and execute, and nothing is inherited.
+    - The folder is refused if it is a reparse point, is not a directory, or is owned by anyone other than SYSTEM, Administrators, TrustedInstaller or the service's own account. This stops a standard user from creating the folder or a junction before install to redirect the service's writes. When the folder is refused, the service runs without a game list or log file and reports the problem in its status.
+  - **Writing the game list.** Only the service writes `profiles.json`.
+    - The UI adds a game by letting the user pick its `.exe`. It sends only the file name and a display name (the file stem) through the pipe (`add_game`, `remove_game`).
+    - The service checks the new list with the same rules as a loaded file (ADR-016), then saves it atomically: it writes a temporary file and renames it.
+    - A rejection comes back with a reason, which the UI shows under the list.
+  - **Unreadable game list.** An unreadable or invalid `profiles.json` is left as it is, never overwritten. The game list stays unavailable until the file is fixed, and the status reports it.
+  - **Tracing.** Process tracing runs only during a session, not while idle. If tracing cannot start, the session still runs without game context, and the status says so.
+  - **Following a game.** A session follows one game: the newest running game from the list when the session starts, or else the first one that starts afterwards. It never switches to another game. The status reports the game's name and whether it is running.
+  - **Restore on exit.** When the followed game has been gone for 30 seconds (`GAME_EXIT_GRACE_SECS`), the service restores the session as if Stop had been pressed. If the game starts again within that time, the countdown is cancelled. Starting a session is still manual (ADR-013).
+  - **Console mode.** The console instance (`run`) uses `%LOCALAPPDATA%\GameOptimizer\service-dev` and its own trace session name, so it never touches the installed service's files or trace.
+  - **Protocol.** Protocol version 2 adds these commands, a `games` message, and the status fields `game` and `issues`. A UI that receives a message with another protocol version says that the app and the service are different versions, instead of showing the service as stopped.
+- **Measured in the installed service** (privileges stripped to SeChangeNotifyPrivilege):
+  - A listed game was seen about 2.9 s after it started, and its exit about 1.8 s after it ended.
+  - The session was restored 30 s after the exit was seen.
+  - A standard user could not create files or folders in the data folder but could read the log.
+- **Consequences:**
+  - Adding a game needs no admin prompt, but any interactive user can change the game list. This is the same trust level as Start and Stop (ADR-015).
+  - Editing dependencies, renaming games and the foreground-window signal (GO-024) are later work.
+  - The 30 s grace period is a constant. It can become a setting if users ask.

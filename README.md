@@ -1,7 +1,7 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 in progress (process tracking and game profiles built, not yet attached to sessions). No optimisation modules yet, so a session changes nothing on the system.  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 in progress: sessions follow a game from the user's game list and restore 30 s after it closes; foreground context (GO-024) is still to do. No optimisation modules yet, so a session changes nothing on the system.  
 **Last updated:** 8 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
@@ -101,6 +101,8 @@ target\debug\game-optimizer-service.exe watch [profiles.json]
 
 Release UI builds only connect to the installed service, not to a console instance (ADR-015).
 
+The installed service keeps the game list (`profiles.json`) and its log in `%ProgramData%\GameOptimizer`. Only SYSTEM and Administrators can write there (ADR-017). The console instance uses `%LOCALAPPDATA%\GameOptimizer\service-dev` instead. A console instance needs an administrator terminal for game detection; without one, sessions still run, just without game context.
+
 ## Repository layout
 
 ```text
@@ -111,6 +113,7 @@ crates/optimizer-ui/       UI and tray host (Slint)
   ui/app.slint             Main window layout from the approved draft
   src/main.rs              Wiring: settings, telemetry, service client, tray
   src/service_client.rs    Pipe client; shows only service-reported state
+  src/file_dialog.rs       Windows file picker for Settings → Add game
   src/telemetry.rs         CPU usage and RAM (real); temperatures and GPU pending
   src/tray.rs              Notification-area icon and Open/Exit menu
   src/startup.rs           Per-user Run key (--minimized)

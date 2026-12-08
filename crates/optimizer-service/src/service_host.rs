@@ -12,7 +12,7 @@ use windows_service::service_control_handler::{self, ServiceControlHandlerResult
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::log::{self, log_error, log_info};
-use crate::server;
+use crate::{data_dir, server};
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -21,9 +21,22 @@ pub fn run_dispatcher() -> windows_service::Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
+/// ETW session name of the installed service.
+const TRACE_SESSION: &str = "GameOptimizer-ProcessTrace";
+
 fn service_main(_arguments: Vec<OsString>) {
-    log::init_file();
-    if let Err(err) = run_service() {
+    let data_dir = data_dir::prepare(&data_dir::service_dir());
+    log::init_file(data_dir.as_deref().ok());
+    if let Err(err) = &data_dir {
+        // Only reaches the log if a later fix makes one available; the
+        // status reports DataFolderUnavailable to the UI either way.
+        log_error!("data folder unavailable: {err}");
+    }
+    let config = server::Config {
+        data_dir: data_dir.ok(),
+        trace_session: TRACE_SESSION,
+    };
+    if let Err(err) = run_service(config) {
         log_error!("service failed: {err}");
     }
 }
@@ -40,7 +53,7 @@ fn status(state: ServiceState, accept: ServiceControlAccept, exit_code: u32) -> 
     }
 }
 
-fn run_service() -> Result<(), Box<dyn Error>> {
+fn run_service(config: server::Config) -> Result<(), Box<dyn Error>> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     // Stop and pre-shutdown both restore the active session, then exit.
@@ -62,7 +75,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         0,
     ))?;
 
-    let result = server::run(shutdown_rx, async {});
+    let result = server::run(config, shutdown_rx, async {});
     let exit_code = if result.is_ok() { 0 } else { 1 };
     log_info!("service stopped (exit code {exit_code})");
 

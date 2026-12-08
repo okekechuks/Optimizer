@@ -83,7 +83,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ## M2 — Game and process awareness
 
 ### GO-020 — Implement ETW process event collector
-- **Status:** Implemented (`game-detection::sys::ProcessTrace`, ADR-016). Tested elevated: start and stop events carry (PID, creation time, parent, session, NT image path). Events arrive 1.0 to 2.7 s after the process starts or exits. A session left by a killed run is replaced. An external `logman stop` is reported as the trace ending. Without admin it fails cleanly with access denied and leaves no session. Not yet run inside the installed service (stripped privileges).
+- **Status:** Implemented (`game-detection::sys::ProcessTrace`, ADR-016). Tested elevated: start and stop events carry (PID, creation time, parent, session, NT image path). Events arrive 1.0 to 2.7 s after the process starts or exits. A session left by a killed run is replaced. An external `logman stop` is reported as the trace ending. Without admin it fails cleanly with access denied and leaves no session. Also works in the installed service with only SeChangeNotifyPrivilege. There a listed game was seen about 2.9 s after it started, and its exit about 1.8 s after it ended. Tracing runs only during a session (ADR-017).
 - Subscribe to process start/stop events and handle session shutdown.
 - **Acceptance:** events include a validated process identity; ETW failure is reported cleanly.
 
@@ -98,7 +98,11 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** a reused PID cannot inherit the previous process's optimisation state.
 
 ### GO-023 — Implement game profile model
-- **Status:** Model, validation and matching implemented (`profile`, ADR-016), with unit tests and an elevated `watch` test. Open: where the service loads profiles from, the file ACL, and how users add games.
+- **Status:** Implemented.
+  - Model, validation and matching: `profile` (ADR-016), with unit tests and an elevated `watch` test.
+  - Storage: `profiles.json` in the service's secured data folder, `%ProgramData%\GameOptimizer` (ADR-017).
+  - Editing: Settings → **Add game…** opens the Windows file picker; the service validates and saves the game. Tested through the release UI: add, duplicate refused with the reason shown, and remove.
+  - Not yet: editing dependencies and renaming games in the UI.
 - Store game executable identity and optional launcher/anti-cheat/dependency associations.
 - **Acceptance:** profiles are versioned and validated; unknown dependencies are not automatically trusted.
 
@@ -107,7 +111,10 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** foreground context does not replace ETW lifecycle tracking and handles access failures.
 
 ### GO-025 — Implement manual Start Optimisation request flow
-- **Status:** Start and Stop flow end to end through the service. Game context (GO-020 to GO-024) is not attached yet.
+- **Status:**
+  - Start and Stop work end to end through the service.
+  - A session follows a game from the game list, and Home shows which one. The session restores itself 30 s after the game closes (ADR-017).
+  - Foreground context (GO-024) is not attached yet.
 - Connect home-page button to service session creation.
 - **Acceptance:** user action produces service-confirmed Preparing/Active/Failure states.
 

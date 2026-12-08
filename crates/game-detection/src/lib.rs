@@ -6,17 +6,21 @@
 //!   and rebuilt from a snapshot at startup and after event loss.
 //! - [`profile`]: versioned, validated game profiles and matching against
 //!   the tracker.
+//! - [`follower`]: which game a session follows, and when it has been gone
+//!   long enough to restore.
 //! - [`sys`]: the Windows sources: the process snapshot and the
 //!   Microsoft-Windows-Kernel-Process ETW consumer.
 //!
 //! Detection supplies session context only. It never starts an optimisation
 //! session by itself (ADR-013).
 
+pub mod follower;
 pub mod identity;
 pub mod profile;
 pub mod sys;
 pub mod tracker;
 
+pub use follower::{FollowUpdate, FollowedGame, GameFollower};
 pub use identity::{ProcessInfo, ProcessKey};
 pub use profile::{DependencyRole, GameMatch, ProfileError, ProfileSet};
 pub use tracker::{Change, ProcessTracker};

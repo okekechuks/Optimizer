@@ -1,30 +1,57 @@
-//! Named-pipe IPC server and session ownership.
+//! Named-pipe IPC server, session ownership and game following.
 //!
 //! The service is the only place session state lives. Each connected UI
-//! gets the current status on connect and after every change, and may send
-//! the fixed commands in `optimizer_core::protocol`.
+//! gets the current status and game list on connect and after every
+//! change, and may send the fixed commands in `optimizer_core::protocol`.
+//!
+//! While a session runs, process tracing follows its game (ADR-017). When
+//! the game has been closed for `GAME_EXIT_GRACE`, the session is restored
+//! (TESTING_RELEASE §4: "Game exits unexpectedly"). Detection never starts
+//! a session (ADR-013).
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
+use game_detection::sys::{self, ProcessTrace, TraceEvent};
+use game_detection::{FollowedGame, GameFollower, ProcessTracker};
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
-    Command, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage,
-    ServiceStatus,
+    Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
+    Request, ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
 };
 use optimizer_core::session::{SessionMachine, StartDecision, StopDecision};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::games::GameStore;
 use crate::log::{log_error, log_info, log_warn};
 use crate::os_check;
-use crate::pipe_security::PipeSecurity;
+use crate::security::{PIPE_SDDL, SecurityDescriptor};
+
+/// How long a session's game may be gone before the session is restored.
+/// Covers games that restart themselves or hand over between executables.
+const GAME_EXIT_GRACE: Duration = Duration::from_secs(GAME_EXIT_GRACE_SECS);
+/// How often ETW's lost-event counters are checked during a session.
+const LOST_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+pub struct Config {
+    /// The secured data folder (`data_dir::prepare`), if one is usable.
+    pub data_dir: Option<PathBuf>,
+    /// ETW session name. The installed service and the console mode use
+    /// different names, because starting a trace replaces any running
+    /// session with the same name.
+    pub trace_session: &'static str,
+}
 
 /// Run the server until `shutdown` becomes true, then restore any active
 /// session. `side_task` is spawned alongside (console mode uses it to turn
 /// Ctrl+C into a shutdown).
 pub fn run(
+    config: Config,
     shutdown: watch::Receiver<bool>,
     side_task: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
@@ -33,93 +60,359 @@ pub fn run(
         .build()?;
     runtime.block_on(async move {
         tokio::spawn(side_task);
-        serve(shutdown).await
+        serve(config, shutdown).await
     })
 }
 
 struct Shared {
-    machine: Mutex<SessionMachine>,
+    core: Mutex<Core>,
+    games: Mutex<GameStore>,
     os_supported: bool,
+    /// `None` turns process tracing off (unit tests).
+    trace_session: Option<&'static str>,
     status_tx: watch::Sender<ServiceStatus>,
+    games_tx: watch::Sender<Vec<GameSummary>>,
+}
+
+struct Core {
+    machine: SessionMachine,
+    game: Option<SessionGame>,
+    issues: BTreeSet<ServiceIssue>,
+    /// Process tracing for the current session, while it works.
+    tracing: Option<Tracing>,
+}
+
+struct Tracing {
+    /// Dropping it stops the ETW session.
+    trace: ProcessTrace,
+    /// Dropping it ends the session's follow task.
+    _cancel: oneshot::Sender<()>,
+}
+
+/// What the follow task needs, handed over when a session starts.
+struct Follow {
+    tracker: ProcessTracker,
+    events: mpsc::UnboundedReceiver<TraceEvent>,
+    cancel: oneshot::Receiver<()>,
+}
+
+/// Locks a mutex even if a panic poisoned it: a panic while holding a lock
+/// must not wedge the service.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn session_game(game: &FollowedGame) -> SessionGame {
+    SessionGame {
+        id: game.id.clone(),
+        display_name: game.display_name.clone(),
+        running: game.running,
+    }
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, SessionMachine> {
-        // A panic while holding the lock must not wedge the service.
-        self.machine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn new(
+        os_supported: bool,
+        trace_session: Option<&'static str>,
+        games: GameStore,
+        issues: BTreeSet<ServiceIssue>,
+    ) -> Self {
+        let core = Core {
+            machine: SessionMachine::new(),
+            game: None,
+            issues,
+            tracing: None,
+        };
+        let (status_tx, _) = watch::channel(ServiceStatus::idle(os_supported));
+        let (games_tx, _) = watch::channel(games.summaries());
+        let shared = Self {
+            core: Mutex::new(core),
+            games: Mutex::new(games),
+            os_supported,
+            trace_session,
+            status_tx,
+            games_tx,
+        };
+        shared.publish(&shared.lock());
+        shared
     }
 
-    fn snapshot(&self, machine: &SessionMachine) -> ServiceStatus {
+    fn lock(&self) -> MutexGuard<'_, Core> {
+        lock(&self.core)
+    }
+
+    fn status(&self, core: &Core) -> ServiceStatus {
         ServiceStatus {
-            state: machine.state(),
-            session_id: machine.session_id(),
+            state: core.machine.state(),
+            session_id: core.machine.session_id(),
             os_supported: self.os_supported,
             // No optimisation modules exist yet (M3/M4).
             modules: Vec::new(),
+            game: core.game.clone(),
+            issues: core.issues.iter().copied().collect(),
         }
     }
 
-    fn publish(&self, machine: &SessionMachine) {
-        self.status_tx.send_replace(self.snapshot(machine));
+    fn publish(&self, core: &Core) {
+        self.status_tx.send_replace(self.status(core));
     }
 
-    fn handle(&self, request: &Request) -> Outcome {
+    fn handle(self: &Arc<Self>, request: &Request) -> Outcome {
         if request.protocol_version != PROTOCOL_VERSION {
             return Outcome::Rejected(RejectReason::UnsupportedProtocolVersion);
         }
-        match request.command {
+        match &request.command {
             Command::GetStatus => Outcome::Accepted,
             Command::StartSession => self.start(),
-            Command::StopSession => self.stop(),
+            Command::StopSession => self.stop(None, "requested"),
+            Command::AddGame {
+                display_name,
+                executable,
+            } => self.add_game(display_name, executable),
+            Command::RemoveGame { id } => self.remove_game(id),
         }
     }
 
-    fn start(&self) -> Outcome {
+    fn start(self: &Arc<Self>) -> Outcome {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
         }
-        let mut machine = self.lock();
-        match machine.begin_start() {
-            StartDecision::Begin { session_id } => {
-                log_info!("session {session_id}: preparing");
-                self.publish(&machine);
-                // Modules will be applied here, each recorded in the recovery
-                // journal first (GO-030/GO-031). None exist yet.
-                let all_applied = true;
-                if machine.finish_start(all_applied).is_ok() {
-                    log_info!("session {session_id}: {:?}", machine.state());
-                }
-                self.publish(&machine);
-                Outcome::Accepted
-            }
-            StartDecision::AlreadyActive => Outcome::NoChange,
-            StartDecision::Busy => Outcome::Rejected(RejectReason::Busy),
+        let mut core = self.lock();
+        let session_id = match core.machine.begin_start() {
+            StartDecision::Begin { session_id } => session_id,
+            StartDecision::AlreadyActive => return Outcome::NoChange,
+            StartDecision::Busy => return Outcome::Rejected(RejectReason::Busy),
+        };
+        log_info!("session {session_id}: preparing");
+        self.publish(&core);
+
+        let mut follower = GameFollower::new(GAME_EXIT_GRACE);
+        let follow = self.start_tracing(&mut core);
+        if let Some(follow) = &follow {
+            follower.update(
+                lock(&self.games).profiles(),
+                &follow.tracker,
+                Instant::now(),
+            );
+            core.game = follower.game().map(session_game);
         }
+
+        // Modules will be applied here, each recorded in the recovery
+        // journal first (GO-030/GO-031). None exist yet.
+        let all_applied = true;
+        if core.machine.finish_start(all_applied).is_ok() {
+            let game = core
+                .game
+                .as_ref()
+                .map_or("no game yet", |g| g.display_name.as_str());
+            log_info!(
+                "session {session_id}: {:?}, following {game}",
+                core.machine.state()
+            );
+        }
+        self.publish(&core);
+        drop(core);
+
+        if let Some(follow) = follow {
+            tokio::spawn(follow_game(self.clone(), session_id, follower, follow));
+        }
+        Outcome::Accepted
     }
 
-    fn stop(&self) -> Outcome {
-        let mut machine = self.lock();
-        match machine.begin_stop() {
+    /// Starts ETW and takes the first snapshot. On failure the session
+    /// still runs, without following its game.
+    fn start_tracing(&self, core: &mut Core) -> Option<Follow> {
+        let name = self.trace_session?;
+        let (tx, events) = mpsc::unbounded_channel();
+        let started = ProcessTrace::start(name, move |event| {
+            let _ = tx.send(event);
+        })
+        .map_err(|e| e.to_string())
+        .and_then(|trace| Ok((trace, sys::snapshot().map_err(|e| e.to_string())?)));
+        let (trace, snapshot) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                log_warn!("game detection unavailable for this session: {err}");
+                core.issues.insert(ServiceIssue::DetectionUnavailable);
+                return None;
+            }
+        };
+        let mut tracker = ProcessTracker::new();
+        tracker.reconcile(snapshot);
+        let (cancel_tx, cancel) = oneshot::channel();
+        core.tracing = Some(Tracing {
+            trace,
+            _cancel: cancel_tx,
+        });
+        Some(Follow {
+            tracker,
+            events,
+            cancel,
+        })
+    }
+
+    /// Restores the session. With `expected`, only if that session is
+    /// still the current one (a follow task acting on an older session
+    /// must not stop a newer one).
+    fn stop(&self, expected: Option<u64>, why: &str) -> Outcome {
+        let mut core = self.lock();
+        if expected.is_some() && core.machine.session_id() != expected {
+            return Outcome::NoChange;
+        }
+        match core.machine.begin_stop() {
             StopDecision::Begin { session_id } => {
-                log_info!("session {session_id}: restoring");
-                self.publish(&machine);
+                log_info!("session {session_id}: restoring ({why})");
+                self.publish(&core);
                 // Modules will be restored here from the journal. None exist yet.
                 let all_restored = true;
-                if machine.finish_stop(all_restored).is_ok() {
-                    log_info!("session {session_id}: {:?}", machine.state());
+                core.tracing = None;
+                core.game = None;
+                core.issues.remove(&ServiceIssue::DetectionUnavailable);
+                if core.machine.finish_stop(all_restored).is_ok() {
+                    log_info!("session {session_id}: {:?}", core.machine.state());
                 }
-                self.publish(&machine);
+                self.publish(&core);
                 Outcome::Accepted
             }
             StopDecision::NothingToStop => Outcome::NoChange,
             StopDecision::Busy => Outcome::Rejected(RejectReason::Busy),
         }
     }
+
+    fn set_game(&self, session_id: u64, game: Option<SessionGame>) {
+        let mut core = self.lock();
+        if core.machine.session_id() == Some(session_id) {
+            core.game = game;
+            self.publish(&core);
+        }
+    }
+
+    fn tracing_failed(&self, session_id: u64, why: &str) {
+        let mut core = self.lock();
+        if core.machine.session_id() == Some(session_id) {
+            log_warn!("session {session_id}: game detection stopped: {why}");
+            core.tracing = None;
+            core.issues.insert(ServiceIssue::DetectionUnavailable);
+            self.publish(&core);
+        }
+    }
+
+    fn lost_count(&self) -> Option<u64> {
+        self.lock().tracing.as_ref()?.trace.lost_count()
+    }
+
+    fn add_game(&self, display_name: &str, executable: &str) -> Outcome {
+        let mut games = lock(&self.games);
+        match games.add(display_name, executable) {
+            Ok(id) => {
+                // Logged only after validation, so the text is safe to log.
+                log_info!("game added: {id} ({})", executable.trim());
+                self.games_tx.send_replace(games.summaries());
+                Outcome::Accepted
+            }
+            Err(reason) => Outcome::Rejected(reason),
+        }
+    }
+
+    fn remove_game(&self, id: &str) -> Outcome {
+        let mut games = lock(&self.games);
+        match games.remove(id) {
+            Ok(true) => {
+                log_info!("game removed: {id}");
+                self.games_tx.send_replace(games.summaries());
+                Outcome::Accepted
+            }
+            Ok(false) => Outcome::NoChange,
+            Err(reason) => Outcome::Rejected(reason),
+        }
+    }
 }
 
-fn create_instance(security: &mut PipeSecurity, first: bool) -> io::Result<NamedPipeServer> {
+/// Keeps the session's process view current and restores the session once
+/// its game has been gone for the grace period.
+async fn follow_game(
+    shared: Arc<Shared>,
+    session_id: u64,
+    mut follower: GameFollower,
+    follow: Follow,
+) {
+    let Follow {
+        mut tracker,
+        mut events,
+        mut cancel,
+    } = follow;
+    let mut lost = shared.lost_count().unwrap_or(0);
+    let mut lost_check = tokio::time::interval(LOST_CHECK_INTERVAL);
+    lost_check.tick().await; // the first tick is immediate
+
+    loop {
+        let deadline = follower.restore_deadline();
+        tokio::select! {
+            _ = &mut cancel => return,
+            _ = sleep_until(deadline) => {}
+            _ = lost_check.tick() => {
+                if let Some(now) = shared.lost_count() && now > lost {
+                    lost = now;
+                    resync(&mut tracker, session_id, "ETW counters report lost events");
+                }
+            }
+            event = events.recv() => match event {
+                Some(TraceEvent::Started(info)) => {
+                    tracker.apply_start(info);
+                }
+                Some(TraceEvent::Stopped { key, image }) => {
+                    tracker.apply_stop(key, &image);
+                }
+                Some(TraceEvent::Lost) => resync(&mut tracker, session_id, "ETW reported lost events"),
+                Some(TraceEvent::Ended(code)) => {
+                    let why = if code == 0 {
+                        "the trace was stopped by another program".to_owned()
+                    } else {
+                        io::Error::from_raw_os_error(code as i32).to_string()
+                    };
+                    shared.tracing_failed(session_id, &why);
+                    return;
+                }
+                None => {
+                    shared.tracing_failed(session_id, "no more events");
+                    return;
+                }
+            }
+        }
+
+        let update = follower.update(lock(&shared.games).profiles(), &tracker, Instant::now());
+        if update.changed {
+            shared.set_game(session_id, follower.game().map(session_game));
+        }
+        if update.restore_due {
+            let name = follower.game().map_or("", |g| g.display_name.as_str());
+            let why = format!("{name} closed for {} s", GAME_EXIT_GRACE.as_secs());
+            shared.stop(Some(session_id), &why);
+            return;
+        }
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
+    match sys::snapshot() {
+        Ok(snapshot) => {
+            let changes = tracker.reconcile(snapshot).len();
+            log_warn!("session {session_id}: {why}; rebuilt process list ({changes} changes)");
+        }
+        Err(err) => log_warn!("session {session_id}: {why}; snapshot failed: {err}"),
+    }
+}
+
+fn create_instance(security: &mut SecurityDescriptor, first: bool) -> io::Result<NamedPipeServer> {
     let mut options = ServerOptions::new();
     // `first_pipe_instance` makes startup fail if another process already
     // owns this pipe name, rather than silently sharing it.
@@ -129,25 +422,29 @@ fn create_instance(security: &mut PipeSecurity, first: bool) -> io::Result<Named
     unsafe { options.create_with_security_attributes_raw(PIPE_NAME, security.as_raw()) }
 }
 
-async fn serve(mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
+async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
     let build = os_check::current_build();
     let os_supported = os_check::is_supported(build);
     log_info!("service starting: Windows build {build:?}, supported: {os_supported}");
 
-    let machine = SessionMachine::new();
-    let (status_tx, _) = watch::channel(ServiceStatus {
-        state: machine.state(),
-        session_id: None,
+    if ProcessTrace::stop_leftover(config.trace_session) {
+        log_info!("stopped a process trace left running by a previous instance");
+    }
+    let mut issues = BTreeSet::new();
+    if config.data_dir.is_none() {
+        issues.insert(ServiceIssue::DataFolderUnavailable);
+    }
+    let (games, games_issue) = GameStore::open(config.data_dir.as_deref());
+    issues.extend(games_issue);
+    log_info!("{} games in the game list", games.summaries().len());
+    let shared = Arc::new(Shared::new(
         os_supported,
-        modules: Vec::new(),
-    });
-    let shared = Arc::new(Shared {
-        machine: Mutex::new(machine),
-        os_supported,
-        status_tx,
-    });
+        Some(config.trace_session),
+        games,
+        issues,
+    ));
 
-    let mut security = PipeSecurity::new().map_err(io::Error::other)?;
+    let mut security = SecurityDescriptor::from_sddl(PIPE_SDDL).map_err(io::Error::other)?;
     let mut server = create_instance(&mut security, true).inspect_err(|err| {
         log_error!("cannot create pipe {PIPE_NAME}: {err}");
     })?;
@@ -169,7 +466,7 @@ async fn serve(mut shutdown: watch::Receiver<bool>) -> io::Result<()> {
     }
 
     log_info!("service stopping");
-    if shared.stop() == Outcome::Accepted {
+    if shared.stop(None, "service stopping") == Outcome::Accepted {
         log_info!("active session restored before stopping");
     }
     Ok(())
@@ -204,39 +501,44 @@ async fn handle_client(
     });
 
     let mut status_rx = shared.status_tx.subscribe();
-    let initial = status_rx.borrow_and_update().clone();
-    if frame::write(&mut writer, &ServerMessage::status(initial))
-        .await
-        .is_ok()
-    {
-        loop {
-            tokio::select! {
-                request = request_rx.recv() => {
-                    let Some(request) = request else { break };
-                    let outcome = shared.handle(&request);
-                    let response = ServerMessage::response(request.request_id, outcome);
-                    if frame::write(&mut writer, &response).await.is_err() {
-                        break;
-                    }
-                    if request.command == Command::GetStatus {
-                        let status = status_rx.borrow_and_update().clone();
-                        if frame::write(&mut writer, &ServerMessage::status(status)).await.is_err() {
-                            break;
-                        }
-                    }
+    let mut games_rx = shared.games_tx.subscribe();
+    let initial = [
+        ServerMessage::status(status_rx.borrow_and_update().clone()),
+        ServerMessage::games(games_rx.borrow_and_update().clone()),
+    ];
+    let mut connected = true;
+    for message in &initial {
+        connected = connected && frame::write(&mut writer, message).await.is_ok();
+    }
+    while connected {
+        let message = tokio::select! {
+            request = request_rx.recv() => {
+                let Some(request) = request else { break };
+                let outcome = shared.handle(&request);
+                let response = ServerMessage::response(request.request_id, outcome);
+                if frame::write(&mut writer, &response).await.is_err() {
+                    break;
                 }
-                changed = status_rx.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let status = status_rx.borrow_and_update().clone();
-                    if frame::write(&mut writer, &ServerMessage::status(status)).await.is_err() {
-                        break;
-                    }
+                if request.command != Command::GetStatus {
+                    continue;
                 }
-                _ = shutdown.changed() => break,
+                ServerMessage::status(status_rx.borrow_and_update().clone())
             }
-        }
+            changed = status_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                ServerMessage::status(status_rx.borrow_and_update().clone())
+            }
+            changed = games_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                ServerMessage::games(games_rx.borrow_and_update().clone())
+            }
+            _ = shutdown.changed() => break,
+        };
+        connected = frame::write(&mut writer, &message).await.is_ok();
     }
     reader_task.abort();
 }
@@ -246,18 +548,9 @@ mod tests {
     use super::*;
     use optimizer_core::session::SessionState;
 
-    fn shared(os_supported: bool) -> Shared {
-        let (status_tx, _) = watch::channel(ServiceStatus {
-            state: SessionState::Idle,
-            session_id: None,
-            os_supported,
-            modules: Vec::new(),
-        });
-        Shared {
-            machine: Mutex::new(SessionMachine::new()),
-            os_supported,
-            status_tx,
-        }
+    fn shared(os_supported: bool) -> Arc<Shared> {
+        let (games, _) = GameStore::open(None);
+        Arc::new(Shared::new(os_supported, None, games, BTreeSet::new()))
     }
 
     fn request(command: Command) -> Request {
@@ -277,13 +570,93 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_task_cannot_stop_a_newer_session() {
+        let s = shared(true);
+        s.handle(&request(Command::StartSession));
+        let first = s.lock().machine.session_id().unwrap();
+        s.handle(&request(Command::StopSession));
+        s.handle(&request(Command::StartSession));
+        assert_eq!(s.stop(Some(first), "stale"), Outcome::NoChange);
+        assert_eq!(s.lock().machine.state(), SessionState::Active);
+    }
+
+    #[test]
+    fn game_state_is_cleared_when_the_session_ends() {
+        let s = shared(true);
+        s.handle(&request(Command::StartSession));
+        let id = s.lock().machine.session_id().unwrap();
+        let game = SessionGame {
+            id: "racer".into(),
+            display_name: "Racer".into(),
+            running: true,
+        };
+        s.set_game(id, Some(game.clone()));
+        assert_eq!(s.status_tx.borrow().game, Some(game));
+        s.tracing_failed(id, "test");
+        assert_eq!(
+            s.status_tx.borrow().issues,
+            vec![ServiceIssue::DetectionUnavailable]
+        );
+        s.handle(&request(Command::StopSession));
+        let status = s.status_tx.borrow().clone();
+        assert_eq!((status.game, status.issues), (None, vec![]));
+        // Updates for a finished session are ignored.
+        s.set_game(id, None);
+    }
+
+    #[test]
+    fn games_need_a_data_folder() {
+        let s = shared(true);
+        let add = Command::AddGame {
+            display_name: "Racer".into(),
+            executable: "racer.exe".into(),
+        };
+        assert_eq!(
+            s.handle(&request(add)),
+            Outcome::Rejected(RejectReason::GamesUnavailable)
+        );
+    }
+
+    #[test]
+    fn adding_and_removing_games_publishes_the_list() {
+        let dir = std::env::temp_dir().join(format!("go-server-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (games, _) = GameStore::open(Some(&dir));
+        let s = Arc::new(Shared::new(true, None, games, BTreeSet::new()));
+        let mut rx = s.games_tx.subscribe();
+
+        let add = |name: &str, exe: &str| Command::AddGame {
+            display_name: name.into(),
+            executable: exe.into(),
+        };
+        assert_eq!(
+            s.handle(&request(add("Racer", "racer.exe"))),
+            Outcome::Accepted
+        );
+        assert_eq!(rx.borrow_and_update()[0].id, "racer");
+        let Outcome::Rejected(RejectReason::Invalid(text)) =
+            s.handle(&request(add("Shell", "explorer.exe")))
+        else {
+            panic!("explorer.exe must be refused");
+        };
+        assert!(text.contains("shared Windows host"), "{text}");
+
+        let remove = Command::RemoveGame { id: "racer".into() };
+        assert_eq!(s.handle(&request(remove.clone())), Outcome::Accepted);
+        assert!(rx.borrow_and_update().is_empty());
+        assert_eq!(s.handle(&request(remove)), Outcome::NoChange);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn unsupported_os_refuses_start() {
         let s = shared(false);
         assert_eq!(
             s.handle(&request(Command::StartSession)),
             Outcome::Rejected(RejectReason::UnsupportedOs)
         );
-        assert_eq!(s.lock().state(), SessionState::Idle);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
     }
 
     #[test]
@@ -295,6 +668,6 @@ mod tests {
             s.handle(&req),
             Outcome::Rejected(RejectReason::UnsupportedProtocolVersion)
         );
-        assert_eq!(s.lock().state(), SessionState::Idle);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
     }
 }

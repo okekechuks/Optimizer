@@ -13,6 +13,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use optimizer_core::protocol::SERVICE_NAME;
+
+use crate::data_dir;
 use windows::Win32::System::Services::{
     ChangeServiceConfig2W, SC_HANDLE, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
     SERVICE_REQUIRED_PRIVILEGES_INFOW,
@@ -96,6 +98,10 @@ pub fn install() -> Result<()> {
     };
 
     configure(&service)?;
+    // Create or re-secure the data folder before the service first uses it.
+    let data = data_dir::prepare(&data_dir::service_dir())
+        .map_err(|err| format!("the data folder cannot be used: {err}"))?;
+    println!("Data folder secured: {}", data.display());
     service.start::<&str>(&[])?;
     wait_for(&service, ServiceState::Running)?;
     println!(
@@ -138,7 +144,8 @@ pub fn uninstall() -> Result<()> {
         let _ = fs::remove_dir(&dir); // only succeeds if empty
     }
     println!(
-        "Logs are kept in %ProgramData%\\GameOptimizer\\logs; delete them if no longer needed."
+        "Logs and the game list are kept in {}; delete it if no longer needed.",
+        data_dir::service_dir().display()
     );
     Ok(())
 }

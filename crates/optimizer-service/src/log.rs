@@ -6,7 +6,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,17 +20,13 @@ enum Sink {
 
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
 
-/// Log to %ProgramData%\GameOptimizer\logs\service.log (service mode).
-pub fn init_file() {
-    let dir = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-        .join("GameOptimizer")
-        .join("logs");
-    let sink = match fs::create_dir_all(&dir) {
-        Ok(()) => Sink::File(dir.join("service.log")),
-        Err(_) => Sink::Console,
-    };
+/// Log to `<data_dir>\logs\service.log` (service mode). `data_dir` must
+/// already be secured (`data_dir::prepare`); without one, nothing is kept.
+pub fn init_file(data_dir: Option<&Path>) {
+    let sink = data_dir
+        .map(|dir| dir.join("logs"))
+        .and_then(|logs| fs::create_dir_all(&logs).ok().map(|()| logs))
+        .map_or(Sink::Console, |logs| Sink::File(logs.join("service.log")));
     let _ = SINK.set(Mutex::new(sink));
 }
 

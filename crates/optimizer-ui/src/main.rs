@@ -1,11 +1,12 @@
 //! Game Optimizer UI / tray host.
 //!
 //! Standard-user process. Owns presentation, user preferences and the
-//! notification-area icon only. Session state comes from the Windows
-//! Service over the named pipe; the UI only sends Start/Stop requests.
+//! notification-area icon only. Session state and the game list come from
+//! the Windows Service over the named pipe; the UI only sends requests.
 
 #![windows_subsystem = "windows"]
 
+mod file_dialog;
 mod service_client;
 mod settings;
 mod single_instance;
@@ -17,10 +18,11 @@ mod window;
 
 use std::cell::RefCell;
 use std::error::Error;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use optimizer_core::protocol::Command;
+use optimizer_core::protocol::{Command, GAME_EXIT_GRACE_SECS};
 use slint::{CloseRequestResponse, ComponentHandle};
 
 slint::include_modules!();
@@ -75,6 +77,34 @@ fn main() -> Result<(), Box<dyn Error>> {
             let Some(ui) = ui.upgrade() else { return };
             request_exit(&ui, &client);
         }
+    });
+
+    // Game list: kept by the service. The UI picks the program and sends
+    // only its file name and a display name; the service validates both.
+    ui.set_game_exit_grace(GAME_EXIT_GRACE_SECS as i32);
+    ui.on_add_game_requested({
+        let client = client.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            match file_dialog::pick_executable(window::hwnd(&ui)) {
+                Ok(Some(path)) => match add_game_command(&path) {
+                    Some(command) => {
+                        ui.set_games_note("".into());
+                        client.send(command);
+                    }
+                    None => ui.set_games_note("That file cannot be added as a game.".into()),
+                },
+                Ok(None) => {}
+                Err(err) => {
+                    ui.set_games_note(format!("Could not open the file picker: {err}").into())
+                }
+            }
+        }
+    });
+    ui.on_remove_game_requested({
+        let client = client.clone();
+        move |id| client.send(Command::RemoveGame { id: id.into() })
     });
 
     // Settings
@@ -141,6 +171,17 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+/// The request for a chosen program: its file name, and its file stem as the
+/// display name (renaming can come later).
+fn add_game_command(path: &Path) -> Option<Command> {
+    let executable = path.file_name()?.to_str()?.to_owned();
+    let display_name = path.file_stem()?.to_str()?.to_owned();
+    Some(Command::AddGame {
+        display_name,
+        executable,
+    })
 }
 
 /// Tray Exit: if a session is active, ask the service to restore it and quit
