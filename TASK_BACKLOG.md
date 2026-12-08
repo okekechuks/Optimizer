@@ -126,7 +126,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - Persist original state before every temporary change.
 - **Acceptance:** crash/restart tests recover incomplete records; writes are atomic and schema-versioned.
 - **Status:** Implemented (`optimizer-service::journal`, ADR-019). The journal is a versioned file in a private folder, replaced atomically on every change. Incomplete records are restored at service start, before any session, and again by Stop. A journal that cannot be read is never overwritten and blocks sessions. Tested with unit tests, crash tests that kill a child process at four points of an operation, and on the installed service (recovery, damaged and newer files, session numbering across restarts, folder access as a standard user).
-- **Review:** a six-lens review of the first version found 13 issues, all fixed (compact file with limits that fit together, checked numbers, unknown modules kept, save retry, file owner check, non-blocking Start, uninstall guard, clearer UI messages, protocol 5). The installed service has not been re-tested with these fixes yet.
+- **Review:** a six-lens review of the first version found 13 issues, all fixed (compact file with limits that fit together, checked numbers, unknown modules kept, save retry, file owner check, non-blocking Start, uninstall guard, clearer UI messages, protocol 5). Re-tested on the installed service (ADR-019).
 - **Not yet covered:** no module records into the journal until GO-031. Power loss on real hardware and a real Windows restart with an incomplete record are untested.
 
 ### GO-031 — Implement generic reversible-operation interface
