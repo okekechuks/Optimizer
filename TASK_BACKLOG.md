@@ -114,6 +114,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Status:**
   - Start and Stop work end to end through the service.
   - A session follows a game from the game list, and Home shows which one. The session restores itself 30 s after the game closes (ADR-017).
+  - Tested on the installed service: follow and restore, a returning game cancelling the restore, Stop during the wait, upgrade with an active session, and 20 rapid start/stop cycles.
   - Foreground context (GO-024) is not attached yet.
 - Connect home-page button to service session creation.
 - **Acceptance:** user action produces service-confirmed Preparing/Active/Failure states.

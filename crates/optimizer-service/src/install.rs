@@ -63,6 +63,11 @@ pub fn install() -> Result<()> {
 
     let manager =
         open_manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
+    // Create or re-secure the data folder before anything is registered or
+    // copied, so a folder that cannot be trusted leaves the system as it was.
+    let data = data_dir::prepare(&data_dir::service_dir())
+        .map_err(|err| format!("the data folder cannot be used: {err}"))?;
+    println!("Data folder secured: {}", data.display());
     let access = ServiceAccess::QUERY_STATUS
         | ServiceAccess::START
         | ServiceAccess::STOP
@@ -98,10 +103,6 @@ pub fn install() -> Result<()> {
     };
 
     configure(&service)?;
-    // Create or re-secure the data folder before the service first uses it.
-    let data = data_dir::prepare(&data_dir::service_dir())
-        .map_err(|err| format!("the data folder cannot be used: {err}"))?;
-    println!("Data folder secured: {}", data.display());
     service.start::<&str>(&[])?;
     wait_for(&service, ServiceState::Running)?;
     println!(

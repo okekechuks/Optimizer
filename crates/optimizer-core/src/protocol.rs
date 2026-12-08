@@ -16,6 +16,9 @@ use crate::session::SessionState;
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Local named pipe. Remote clients are rejected by the server.
+/// The `v1` names the pipe, not the protocol: versions are checked per
+/// message (`PROTOCOL_VERSION`), so a UI and service of different versions
+/// still connect and can tell the user to reinstall.
 pub const PIPE_NAME: &str = r"\\.\pipe\GameOptimizer.Service.v1";
 
 /// Windows Service name (SCM key).

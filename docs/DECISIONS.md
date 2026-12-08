@@ -203,10 +203,17 @@ Record decisions here before implementation hardens them into code. Each entry s
   - **Restore on exit.** When the followed game has been gone for 30 seconds (`GAME_EXIT_GRACE_SECS`), the service restores the session as if Stop had been pressed. If the game starts again within that time, the countdown is cancelled. Starting a session is still manual (ADR-013).
   - **Console mode.** The console instance (`run`) uses `%LOCALAPPDATA%\GameOptimizer\service-dev` and its own trace session name, so it never touches the installed service's files or trace.
   - **Protocol.** Protocol version 2 adds these commands, a `games` message, and the status fields `game` and `issues`. A UI that receives a message with another protocol version says that the app and the service are different versions, instead of showing the service as stopped.
+  - **Slow work outside the lock.** Requests run on blocking threads, not on the thread that serves every client. Starting or stopping tracing (and, later, applying or restoring modules) happens without the session lock; meanwhile the state machine answers Busy to other starts and stops. A stopping service refuses new sessions and waits up to 20 s for a change in progress, then restores it.
+  - **Install order.** `install` checks the data folder before it copies or registers anything, so a refused folder leaves an existing install untouched.
 - **Measured in the installed service** (privileges stripped to SeChangeNotifyPrivilege):
   - A listed game was seen about 2.9 s after it started, and its exit about 1.8 s after it ended.
-  - The session was restored 30 s after the exit was seen.
-  - A standard user could not create files or folders in the data folder but could read the log.
+  - The session was restored 30 s after the exit was seen, while another listed game kept running (no switching).
+  - A game that started again 12 s after closing cancelled the restore. Stop during the 30 s wait restored at once and nothing fired later.
+  - A session started with no game running picked the game up when it started.
+  - 20 start/stop cycles with a game running: 43 ms average round trip, no false detection warnings. A second client received every state change.
+  - Upgrading a running install restored its active session before the binary was replaced.
+  - `install` refused a data folder owned by Users and a junction, and left the running service and its binary unchanged.
+  - A standard user could not create files or folders in the data folder, or write `profiles.json`, but could read the log.
 - **Consequences:**
   - Adding a game needs no admin prompt, but any interactive user can change the game list. This is the same trust level as Start and Stop (ADR-015).
   - Editing dependencies, renaming games and the foreground-window signal (GO-024) are later work.

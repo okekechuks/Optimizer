@@ -23,7 +23,7 @@ use optimizer_core::protocol::{
     Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
     Request, ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
 };
-use optimizer_core::session::{SessionMachine, StartDecision, StopDecision};
+use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -37,6 +37,9 @@ use crate::security::{PIPE_SDDL, SecurityDescriptor};
 const GAME_EXIT_GRACE: Duration = Duration::from_secs(GAME_EXIT_GRACE_SECS);
 /// How often ETW's lost-event counters are checked during a session.
 const LOST_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How long shutdown waits for a start or stop in progress to finish.
+/// Within the 30 s pre-shutdown timeout set by the installer.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
 
 pub struct Config {
     /// The secured data folder (`data_dir::prepare`), if one is usable.
@@ -80,6 +83,8 @@ struct Core {
     issues: BTreeSet<ServiceIssue>,
     /// Process tracing for the current session, while it works.
     tracing: Option<Tracing>,
+    /// The service is stopping: no new session may start.
+    closing: bool,
 }
 
 struct Tracing {
@@ -104,6 +109,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+impl Core {
+    /// Whether a follow task for `session_id` may still report. Not once
+    /// the session is restoring: stopping the trace closes the event
+    /// channel, which must not be reported as a detection failure.
+    fn follows(&self, session_id: u64) -> bool {
+        self.machine.session_id() == Some(session_id)
+            && matches!(
+                self.machine.state(),
+                SessionState::Active | SessionState::AttentionRequired
+            )
+    }
+}
+
 fn session_game(game: &FollowedGame) -> SessionGame {
     SessionGame {
         id: game.id.clone(),
@@ -124,6 +142,7 @@ impl Shared {
             game: None,
             issues,
             tracing: None,
+            closing: false,
         };
         let (status_tx, _) = watch::channel(ServiceStatus::idle(os_supported));
         let (games_tx, _) = watch::channel(games.summaries());
@@ -179,29 +198,51 @@ impl Shared {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
         }
-        let mut core = self.lock();
-        let session_id = match core.machine.begin_start() {
-            StartDecision::Begin { session_id } => session_id,
-            StartDecision::AlreadyActive => return Outcome::NoChange,
-            StartDecision::Busy => return Outcome::Rejected(RejectReason::Busy),
+        let session_id = {
+            let mut core = self.lock();
+            if core.closing {
+                return Outcome::Rejected(RejectReason::Busy);
+            }
+            let session_id = match core.machine.begin_start() {
+                StartDecision::Begin { session_id } => session_id,
+                StartDecision::AlreadyActive => return Outcome::NoChange,
+                StartDecision::Busy => return Outcome::Rejected(RejectReason::Busy),
+            };
+            log_info!("session {session_id}: preparing");
+            self.publish(&core);
+            session_id
         };
-        log_info!("session {session_id}: preparing");
-        self.publish(&core);
 
+        // Slow work runs without the lock, so status updates and other
+        // clients keep moving. While Preparing, the state machine answers
+        // Busy to any other start or stop.
+        let started = self.start_tracing();
         let mut follower = GameFollower::new(GAME_EXIT_GRACE);
-        let follow = self.start_tracing(&mut core);
-        if let Some(follow) = &follow {
+        if let Ok(Some((_, follow))) = &started {
             follower.update(
                 lock(&self.games).profiles(),
                 &follow.tracker,
                 Instant::now(),
             );
-            core.game = follower.game().map(session_game);
         }
-
         // Modules will be applied here, each recorded in the recovery
         // journal first (GO-030/GO-031). None exist yet.
         let all_applied = true;
+
+        let mut core = self.lock();
+        core.game = follower.game().map(session_game);
+        let follow = match started {
+            Ok(Some((tracing, follow))) => {
+                core.tracing = Some(tracing);
+                Some(follow)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                log_warn!("game detection unavailable for this session: {err}");
+                core.issues.insert(ServiceIssue::DetectionUnavailable);
+                None
+            }
+        };
         if core.machine.finish_start(all_applied).is_ok() {
             let game = core
                 .game
@@ -221,82 +262,98 @@ impl Shared {
         Outcome::Accepted
     }
 
-    /// Starts ETW and takes the first snapshot. On failure the session
-    /// still runs, without following its game.
-    fn start_tracing(&self, core: &mut Core) -> Option<Follow> {
-        let name = self.trace_session?;
+    /// Starts ETW and takes the first snapshot. `Ok(None)` when tracing is
+    /// turned off (unit tests). On `Err` the session still runs, without
+    /// following its game.
+    fn start_tracing(&self) -> Result<Option<(Tracing, Follow)>, String> {
+        let Some(name) = self.trace_session else {
+            return Ok(None);
+        };
         let (tx, events) = mpsc::unbounded_channel();
-        let started = ProcessTrace::start(name, move |event| {
+        let trace = ProcessTrace::start(name, move |event| {
             let _ = tx.send(event);
         })
-        .map_err(|e| e.to_string())
-        .and_then(|trace| Ok((trace, sys::snapshot().map_err(|e| e.to_string())?)));
-        let (trace, snapshot) = match started {
-            Ok(started) => started,
-            Err(err) => {
-                log_warn!("game detection unavailable for this session: {err}");
-                core.issues.insert(ServiceIssue::DetectionUnavailable);
-                return None;
-            }
-        };
+        .map_err(|e| e.to_string())?;
+        let snapshot = sys::snapshot().map_err(|e| e.to_string())?;
         let mut tracker = ProcessTracker::new();
         tracker.reconcile(snapshot);
         let (cancel_tx, cancel) = oneshot::channel();
-        core.tracing = Some(Tracing {
+        let tracing = Tracing {
             trace,
             _cancel: cancel_tx,
-        });
-        Some(Follow {
+        };
+        let follow = Follow {
             tracker,
             events,
             cancel,
-        })
+        };
+        Ok(Some((tracing, follow)))
     }
 
     /// Restores the session. With `expected`, only if that session is
     /// still the current one (a follow task acting on an older session
     /// must not stop a newer one).
     fn stop(&self, expected: Option<u64>, why: &str) -> Outcome {
-        let mut core = self.lock();
-        if expected.is_some() && core.machine.session_id() != expected {
-            return Outcome::NoChange;
-        }
-        match core.machine.begin_stop() {
-            StopDecision::Begin { session_id } => {
-                log_info!("session {session_id}: restoring ({why})");
-                self.publish(&core);
-                // Modules will be restored here from the journal. None exist yet.
-                let all_restored = true;
-                core.tracing = None;
-                core.game = None;
-                core.issues.remove(&ServiceIssue::DetectionUnavailable);
-                if core.machine.finish_stop(all_restored).is_ok() {
-                    log_info!("session {session_id}: {:?}", core.machine.state());
-                }
-                self.publish(&core);
-                Outcome::Accepted
+        let (session_id, tracing) = {
+            let mut core = self.lock();
+            if expected.is_some() && core.machine.session_id() != expected {
+                return Outcome::NoChange;
             }
-            StopDecision::NothingToStop => Outcome::NoChange,
-            StopDecision::Busy => Outcome::Rejected(RejectReason::Busy),
+            match core.machine.begin_stop() {
+                StopDecision::Begin { session_id } => {
+                    log_info!("session {session_id}: restoring ({why})");
+                    self.publish(&core);
+                    (session_id, core.tracing.take())
+                }
+                StopDecision::NothingToStop => return Outcome::NoChange,
+                StopDecision::Busy => return Outcome::Rejected(RejectReason::Busy),
+            }
+        };
+
+        // Slow work runs without the lock. While Restoring, the state
+        // machine answers Busy to any other start or stop, so the trace is
+        // fully stopped before a new session can start one with the same
+        // name. Dropping it also ends the follow task.
+        drop(tracing);
+        // Modules will be restored here from the journal. None exist yet.
+        let all_restored = true;
+
+        let mut core = self.lock();
+        core.game = None;
+        core.issues.remove(&ServiceIssue::DetectionUnavailable);
+        if core.machine.finish_stop(all_restored).is_ok() {
+            log_info!("session {session_id}: {:?}", core.machine.state());
         }
+        self.publish(&core);
+        Outcome::Accepted
+    }
+
+    /// Refuses new sessions from now on (service stopping).
+    fn close(&self) {
+        self.lock().closing = true;
     }
 
     fn set_game(&self, session_id: u64, game: Option<SessionGame>) {
         let mut core = self.lock();
-        if core.machine.session_id() == Some(session_id) {
+        if core.follows(session_id) {
             core.game = game;
             self.publish(&core);
         }
     }
 
     fn tracing_failed(&self, session_id: u64, why: &str) {
-        let mut core = self.lock();
-        if core.machine.session_id() == Some(session_id) {
+        let tracing = {
+            let mut core = self.lock();
+            if !core.follows(session_id) {
+                return;
+            }
             log_warn!("session {session_id}: game detection stopped: {why}");
-            core.tracing = None;
             core.issues.insert(ServiceIssue::DetectionUnavailable);
             self.publish(&core);
-        }
+            core.tracing.take()
+        };
+        // Stopped outside the lock.
+        drop(tracing);
     }
 
     fn lost_count(&self) -> Option<u64> {
@@ -350,6 +407,9 @@ async fn follow_game(
     loop {
         let deadline = follower.restore_deadline();
         tokio::select! {
+            // Cancellation first: when the session stops, the event channel
+            // closes at the same moment.
+            biased;
             _ = &mut cancel => return,
             _ = sleep_until(deadline) => {}
             _ = lost_check.tick() => {
@@ -389,7 +449,9 @@ async fn follow_game(
         if update.restore_due {
             let name = follower.game().map_or("", |g| g.display_name.as_str());
             let why = format!("{name} closed for {} s", GAME_EXIT_GRACE.as_secs());
-            shared.stop(Some(session_id), &why);
+            // Restoring blocks (ETW stop, later the modules), so it runs
+            // off the runtime thread.
+            let _ = tokio::task::spawn_blocking(move || shared.stop(Some(session_id), &why)).await;
             return;
         }
     }
@@ -466,8 +528,25 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
     }
 
     log_info!("service stopping");
-    if shared.stop(None, "service stopping") == Outcome::Accepted {
-        log_info!("active session restored before stopping");
+    shared.close();
+    // A start or stop may still be running on a blocking thread; wait for
+    // it so the session it leaves behind is restored too.
+    let deadline = Instant::now() + SHUTDOWN_WAIT;
+    loop {
+        match shared.stop(None, "service stopping") {
+            Outcome::Accepted => {
+                log_info!("active session restored before stopping");
+                break;
+            }
+            Outcome::Rejected(RejectReason::Busy) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Outcome::Rejected(RejectReason::Busy) => {
+                log_error!("a session change did not finish before shutdown");
+                break;
+            }
+            _ => break,
+        }
     }
     Ok(())
 }
@@ -514,7 +593,19 @@ async fn handle_client(
         let message = tokio::select! {
             request = request_rx.recv() => {
                 let Some(request) = request else { break };
-                let outcome = shared.handle(&request);
+                // Requests can block (ETW, file writes, later the modules),
+                // so they run off the runtime thread that serves every client.
+                let handled = {
+                    let (shared, request) = (shared.clone(), request.clone());
+                    tokio::task::spawn_blocking(move || shared.handle(&request)).await
+                };
+                let outcome = match handled {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        log_error!("request handler failed: {err}");
+                        break;
+                    }
+                };
                 let response = ServerMessage::response(request.request_id, outcome);
                 if frame::write(&mut writer, &response).await.is_err() {
                     break;
@@ -546,7 +637,6 @@ async fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use optimizer_core::session::SessionState;
 
     fn shared(os_supported: bool) -> Arc<Shared> {
         let (games, _) = GameStore::open(None);
@@ -577,6 +667,56 @@ mod tests {
         s.handle(&request(Command::StopSession));
         s.handle(&request(Command::StartSession));
         assert_eq!(s.stop(Some(first), "stale"), Outcome::NoChange);
+        assert_eq!(s.lock().machine.state(), SessionState::Active);
+    }
+
+    #[test]
+    fn a_session_being_restored_ignores_its_follow_task() {
+        let s = shared(true);
+        s.handle(&request(Command::StartSession));
+        let id = s.lock().machine.session_id().unwrap();
+        // As during stop(), between taking the trace and finishing.
+        let _ = s.lock().machine.begin_stop();
+        s.tracing_failed(id, "event channel closed");
+        s.set_game(
+            id,
+            Some(SessionGame {
+                id: "racer".into(),
+                display_name: "Racer".into(),
+                running: true,
+            }),
+        );
+        let core = s.lock();
+        assert!(core.issues.is_empty());
+        assert!(core.game.is_none());
+    }
+
+    #[test]
+    fn no_session_starts_once_the_service_is_closing() {
+        let s = shared(true);
+        s.close();
+        assert_eq!(
+            s.handle(&request(Command::StartSession)),
+            Outcome::Rejected(RejectReason::Busy)
+        );
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn requests_run_off_the_runtime_thread_and_can_spawn_tasks() {
+        // Mirrors handle_client: start runs in spawn_blocking and must still
+        // be able to reach the runtime (follow tasks are spawned from there).
+        let s = shared(true);
+        let outcome = {
+            let s = s.clone();
+            tokio::task::spawn_blocking(move || {
+                tokio::spawn(async {});
+                s.handle(&request(Command::StartSession))
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(outcome, Outcome::Accepted);
         assert_eq!(s.lock().machine.state(), SessionState::Active);
     }
 
