@@ -6,6 +6,8 @@
 
 Every optimisation must have a demonstrated purpose, a safe target, a saved pre-change state, an inverse operation, and a test proving restoration. A speculative tweak is not justified merely because it is common in online “FPS boost” guides.
 
+Some prohibited items have been reopened for review (ADR-011). A reopened item stays prohibited in code until its review is approved and recorded in docs/DECISIONS.md.
+
 ## 2. Network policy
 
 ### 2.1 Modes

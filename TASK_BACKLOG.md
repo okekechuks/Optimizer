@@ -8,6 +8,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ## M0 — Product decisions and repository setup
 
 ### GO-001 — Confirm v1 platform and minimum Windows version
+- **Status:** Done (ADR-012, docs/SUPPORT_MATRIX.md).
 - Record the minimum Windows version and architecture(s) supported.
 - **Acceptance:** support matrix is documented and CI/test machines match it.
 - **Dependency:** none.
@@ -20,15 +21,18 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Dependency:** UI draft from product owner.
 
 ### GO-003 — Resolve open product decisions
+- **Status:** Done (ADR-010, ADR-011, ADR-013).
 - Decide startup visibility, game auto-activation, first-release network mode, and Exit-while-active behaviour.
 - **Acceptance:** decisions recorded in `docs/DECISIONS.md`.
 - **Dependency:** GO-001, GO-002.
 
 ### GO-004 — Create repository and documentation baseline
+- **Status:** Done. README, docs/, CONTRIBUTING.md, issue templates and a licence placeholder (ADR-014) are in place.
 - Add root README, docs, task backlog, licence decision placeholder, contribution notes, and issue templates.
 - **Acceptance:** a new contributor can understand the product and development workflow from the repository.
 
 ### GO-005 — Establish Rust toolchain and CI
+- **Status:** Done locally: toolchain pinned and `.github/workflows/ci.yml` added. The workflow has not run yet, because the repository has no GitHub remote.
 - Pin Rust 2024 toolchain; add format, lint, test, and Windows build checks.
 - **Acceptance:** CI runs `cargo fmt --check`, Clippy, unit tests, and a Windows target build.
 
@@ -128,6 +132,11 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - Read current scheme, select approved alternative, and restore exact prior scheme.
 - **Acceptance:** scheme restoration works after normal stop and service restart; AC/battery context is considered.
 
+### GO-038 — Safety review: standby purge, Ultimate Performance plan, disk sleep
+- Reopened by ADR-011. For each item, document what changes, the measured benefit, risks (battery, thermals, stability), the saved state and the restore path, then decide go or no-go.
+- **Acceptance:** written decision per item in docs/DECISIONS.md; no code path enabled before approval.
+- **Dependency:** GO-030, GO-031, GO-036.
+
 ### GO-037 — Add active-session Stop/Restore UI control
 - Add a visible action while optimisation is active.
 - **Acceptance:** Stop initiates service restoration and UI remains in Restoring until confirmation.
@@ -167,8 +176,13 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** conflicts are detected/reported; the app does not disable another firewall.
 
 ### GO-048 — Strict Allowlist feasibility and safety review
+- Also covers the "Game-only internet isolation" toggle (ADR-011).
 - Evaluate shared service hosts, DNS/DHCP, launchers, anti-cheat, and failure modes.
 - **Acceptance:** written go/no-go decision; no strict mode ships without passing the review.
+
+### GO-049 — Safety review: Nagle and adapter power toggles
+- Reopened by ADR-011. Prefer per-application or per-session scope over global changes. Measure latency and throughput effects and document restoration, then decide go or no-go.
+- **Acceptance:** written decision in docs/DECISIONS.md; no code path enabled before approval.
 
 ## M5 — Monitoring and hardware
 

@@ -16,6 +16,7 @@ This documentation pack is the working source of truth for the Game Optimizer pr
 5. Use [`TASK_BACKLOG.md`](TASK_BACKLOG.md) as the ordered implementation plan.
 6. Use [`docs/TESTING_RELEASE.md`](docs/TESTING_RELEASE.md) for verification and packaging requirements.
 7. Check [`docs/DECISIONS.md`](docs/DECISIONS.md) before treating an open design question as settled.
+8. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before writing code, and [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) for supported Windows versions.
 
 ## Product in one paragraph
 
@@ -55,14 +56,17 @@ This is the selected engineering direction from the prior design discussion. Ind
 - Reversible system changes, a durable recovery journal, and WFP dynamic sessions.
 - Conservative defaults; never use Realtime process priority or broad undocumented Windows tweaks.
 
-### Still open for explicit product approval
+### Decided on 8 December 2026
 
-- Minimum supported Windows version (Windows 11-first is a proposal, not a confirmed support promise).
-- Which draft optimisation toggles survive the safety policy (ADR-011), plus final iconography.
-- Whether game detection only identifies games or can automatically start optimisation. The main button remains the confirmed manual entry point.
-- Exact optimisation sub-options exposed to users.
-- Whether the first release includes strict allowlist/Console Mode or ships with blocklist mode only.
-- Whether optional NVIDIA/AMD vendor telemetry or controls are included in the first release.
+- Windows 11 24H2 or later, x64 only (ADR-012, docs/SUPPORT_MATRIX.md).
+- Manual start only. Blocklist network mode by default. RAM temperature only from a reliable sensor. Vendor GPU APIs decided by evaluation (ADR-013).
+- All nine draft toggles stay. Six of them are reopened for safety review and stay inactive until approved (ADR-011).
+
+### Still open
+
+- Licence (ADR-014).
+- Final iconography.
+- Service memory/CPU budget, to be set after the service prototype is measured.
 
 Do not silently resolve these questions in code. Record an agreed answer in `docs/DECISIONS.md` first.
 

@@ -1,0 +1,7 @@
+# Store text with LF in the repository and check it out with LF, so the
+# same bytes are seen on every machine and in CI.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.pdf binary

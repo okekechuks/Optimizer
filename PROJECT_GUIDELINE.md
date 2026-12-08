@@ -78,6 +78,8 @@ The preferred performance outcomes are:
 
 These can only be reconsidered through a documented technical review with evidence, a safety analysis, and an explicit decision.
 
+**Under review (ADR-011):** Global Nagle changes, adapter power changes, standby-list purging, generic disk power changes, and the Ultimate Performance power plan were reopened on 8 December 2026. They remain prohibited in code until reviews GO-038 and GO-049 are approved.
+
 ## 4. Interface and user-visible behaviour
 
 ### 4.1 Home page

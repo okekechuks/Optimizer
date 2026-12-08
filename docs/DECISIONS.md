@@ -61,17 +61,17 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-008 — Open decisions
 
-- **Status:** Pending
+- **Status:** Mostly resolved (8 December 2026); item 10 partly open
 - **Date:** 7 December 2026
 - **Questions:**
-  1. Minimum supported Windows version and architecture.
+  1. ~~Minimum supported Windows version and architecture.~~ Resolved by ADR-012.
   2. ~~Exact final UI layout after visual draft review.~~ Resolved by ADR-010.
-  3. Whether game detection can automatically start optimisation or only supplies context for the manual button.
+  3. ~~Whether game detection can automatically start optimisation.~~ Resolved by ADR-013: manual start only in v1.
   4. ~~Whether app startup should open the main window or start silently in the tray.~~ Resolved by ADR-010: start silently in the tray.
-  5. Exact optimisation toggles and per-category granularity. Draft toggles supplied; see ADR-011 for the ones that conflict with the safety policy.
-  6. Whether v1 ships only Blocklist Mode or also includes Strict Allowlist / Console Mode.
-  7. Whether RAM temperature is displayed when exposed by hardware sensors, or omitted from the initial UI.
-  8. Whether NVIDIA/AMD optional telemetry or graphics preference control ships in v1.
+  5. ~~Exact optimisation toggles and per-category granularity.~~ Resolved by ADR-010 (nine toggles) and ADR-011 (policy reopened for six of them, each gated by a review).
+  6. ~~Whether v1 ships only Blocklist Mode or also Strict Allowlist.~~ Resolved by ADR-013: Blocklist by default; strict mode only if GO-048 passes.
+  7. ~~Whether RAM temperature is displayed.~~ Resolved by ADR-013: only when a reliable sensor exists.
+  8. ~~Whether NVIDIA/AMD optional telemetry ships in v1.~~ Resolved by ADR-013: decided by the GO-057 evaluation; not assumed for v1.
   9. ~~What the tray Exit action does if a game session is active.~~ Resolved by ADR-010: Exit restores active changes, then ends the UI host.
   10. Exact idle/active memory and CPU budgets after a representative prototype is measured. UI host: about 30 MB working set accepted (ADR-009); service budget still open.
 
@@ -100,7 +100,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-011 — Draft toggles that conflict with the safety policy
 
-- **Status:** Pending product decision
+- **Status:** Decided: policy reopened for review (8 December 2026)
 - **Date:** 7 December 2026
 - **Context:** The UI draft includes nine optimisation toggles, all on by default. Several describe changes that PROJECT_GUIDELINE §3.2/§7 and OPTIMIZATION_SAFETY.md prohibit or gate. The toggles are currently shown in the UI only and do nothing. The six that conflict default to off until this is decided; the three allowed ones default to on.
 - **Conflicts:**
@@ -117,4 +117,35 @@ Record decisions here before implementation hardens them into code. Each entry s
   | Throttle idle apps (EcoQoS) | Allowed for narrowly classified targets (GO-034/035). |
   | Force High-Performance GPU | Allowed as a per-game, user-approved graphics preference. |
 
-- **Decision needed:** For each conflicting toggle, choose one: remove it, replace it with a safe equivalent, or reopen the policy through a documented review. The hero text in the active state ("Network isolated, background tasks throttled, hardware locked to peak") is also pending, because the UI must reflect what the service actually applied.
+- **Decision (8 December 2026, product owner):** Reopen the policy. All nine toggles stay in the product.
+- **Conditions:** PROJECT_GUIDELINE §3.2 says a prohibited item can only be reconsidered through a documented technical review with evidence, a safety analysis and an explicit decision. So, for each of the six reopened toggles:
+  - It stays in the UI, defaults to off, and is not wired to the service until its review is approved.
+  - The review must record: what exactly changes in Windows, measured benefit on test hardware, risks (stability, battery and thermals, connectivity, anti-cheat), the saved original state and how it is restored, and a recovery test.
+  - If a review fails, the toggle is removed or replaced with a safe equivalent.
+- **Review tasks:** GO-048 (Game-only internet isolation), GO-049 (Nagle and adapter power), GO-038 (standby purge, Ultimate Performance plan, disk sleep).
+- **Still open:** The hero text in the active state ("Network isolated, background tasks throttled, hardware locked to peak") must describe what the service actually applied, so it will be generated from service results rather than fixed.
+
+## ADR-012 — Supported platform for v1 (GO-001)
+
+- **Status:** Decided
+- **Date:** 8 December 2026
+- **Decision:** Windows 11 version 24H2 or later (build 26100+, which includes 25H2), x64 only. Windows 10, earlier Windows 11 versions, ARM64 and Windows Server are not supported in v1.
+- **Rationale:** Windows 10 has left mainstream support. EcoQoS and current power-throttling behaviour are Windows 11 features. One OS family keeps the test matrix small. The development machine runs 25H2.
+- **Consequences:** The service checks the OS build before starting a session and refuses on unsupported builds with a clear message. CI compiles on the `windows-2025` runner, which uses the same 26100 platform. See docs/SUPPORT_MATRIX.md. Revisit ARM64 after v1.
+
+## ADR-013 — Remaining product defaults (GO-003)
+
+- **Status:** Decided (8 December 2026); these follow the recommendations already in the specification and can be revisited
+- **Decisions:**
+  - **Game auto-activation:** No. In v1, game detection only supplies context (which game, its dependencies). Optimisation starts only from the Start button.
+  - **v1 network mode:** Blocklist mode is the default. Game-only internet isolation (strict mode) ships only if its GO-048 review passes. It is then opt-in, with a warning and a fast restore.
+  - **RAM temperature:** Shown only when a reliable supported sensor exists; otherwise the RAM tile shows used memory and usage only.
+  - **NVIDIA/AMD vendor APIs:** Not assumed for v1. GO-057 decides after licensing and compatibility review.
+  - **Startup presentation and Exit during a session:** Already decided in ADR-010 (start in tray; Exit restores first).
+
+## ADR-014 — Licence
+
+- **Status:** Pending
+- **Date:** 8 December 2026
+- **Context:** GO-004 needs a licence decision placeholder.
+- **Decision:** Until a licence is chosen, the code is proprietary with all rights reserved, and no LICENSE file is added. Choose a licence before publishing the repository or distributing any binary. That choice must also fit the licences of dependencies. Slint is available under GPLv3, a royalty-free licence for desktop applications, or a paid commercial licence, so the Slint licence terms must be checked against the chosen distribution model.
