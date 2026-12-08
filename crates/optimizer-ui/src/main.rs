@@ -26,8 +26,9 @@ slint::include_modules!();
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A second launch (e.g. from the Start menu while running in the tray)
-    // exits quietly instead of creating a duplicate tray icon.
-    let Some(_instance) = single_instance::acquire() else {
+    // shows this instance's window and exits instead of creating a
+    // duplicate tray icon.
+    let Some(mut instance) = single_instance::acquire() else {
         return Ok(());
     };
 
@@ -119,6 +120,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let _tray = tray::install(ui.as_weak())?;
+
+    instance.listen_for_show_requests({
+        let ui = ui.as_weak();
+        move || {
+            let _ = ui.upgrade_in_event_loop(|ui| {
+                let _ = window::show(&ui);
+            });
+        }
+    });
 
     if !start_minimized {
         window::show(&ui)?;

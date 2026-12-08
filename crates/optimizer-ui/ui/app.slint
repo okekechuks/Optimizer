@@ -91,6 +91,47 @@ component TelemetryCard inherits Rectangle {
     }
 }
 
+// Clickable surface that is also keyboard-accessible: reachable with
+// Tab / Shift+Tab, activated with Space or Enter, exposed to screen readers,
+// and drawn with a focus ring while focused (UI_SPEC §7).
+component Pressable inherits FocusScope {
+    in property <string> label;
+    in property <length> radius: 8px;
+    in property <color> ring-color;
+    callback activated();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.activated(); }
+
+    key-pressed(event) => {
+        if (event.text == " " || event.text == Key.Return) {
+            root.activated();
+            return accept;
+        }
+        return reject;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.activated(); }
+    }
+
+    @children
+
+    // Focus ring, drawn just outside the control.
+    Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: root.radius + 3px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: root.ring-color;
+    }
+}
+
 component OptionToggle inherits Rectangle {
     in property <string> title;
     in-out property <bool> checked;
@@ -113,10 +154,16 @@ component OptionToggle inherits Rectangle {
         VerticalLayout {
             alignment: center;
             // Pill switch
-            TouchArea {
+            Pressable {
                 width: 36px;
                 height: 20px;
-                clicked => {
+                radius: 10px;
+                label: root.title;
+                ring-color: root.text-main;
+                accessible-role: checkbox;
+                accessible-checkable: true;
+                accessible-checked: root.checked;
+                activated => {
                     root.checked = !root.checked;
                     root.toggled(root.checked);
                 }
@@ -161,9 +208,14 @@ component CategoryCard inherits Rectangle {
         padding: 12px;
         spacing: 8px;
 
-        TouchArea {
+        Pressable {
             height: 36px;
-            clicked => { root.activated(); }
+            radius: 6px;
+            label: root.title;
+            ring-color: root.text-main;
+            accessible-description: root.subtitle;
+            accessible-expanded: root.selected;
+            activated => { root.activated(); }
             VerticalLayout {
                 alignment: center;
                 Text {
@@ -233,6 +285,11 @@ export component MainWindow inherits Window {
     property <bool> is-busy: root.session-state == SessionState.Preparing
         || root.session-state == SessionState.Restoring;
     property <bool> needs-attention: root.session-state == SessionState.Attention;
+    property <string> primary-label: root.session-state == SessionState.Active ? "STOP OPTIMISATION"
+        : root.session-state == SessionState.Preparing ? "PREPARING…"
+        : root.session-state == SessionState.Restoring ? "RESTORING…"
+        : root.session-state == SessionState.Attention ? "RESTORE SETTINGS"
+        : "START OPTIMISATION";
 
     // Dynamic Theme Palette
     property <bool> is-dark: root.theme-mode == ThemeMode.Dark
@@ -317,10 +374,12 @@ export component MainWindow inherits Window {
             }
 
             // Settings Toggle Button
-            TouchArea {
+            Pressable {
                 width: 84px;
                 height: 32px;
-                clicked => { root.show-settings = !root.show-settings; }
+                label: root.show-settings ? "Back to home" : "Settings";
+                ring-color: root.text-primary;
+                activated => { root.show-settings = !root.show-settings; }
                 Rectangle {
                     border-radius: 8px;
                     background: root.bg-card;
@@ -382,11 +441,13 @@ export component MainWindow inherits Window {
                         }
 
                         // Primary Action Button
-                        TouchArea {
+                        Pressable {
                             height: 50px;
+                            radius: 10px;
                             enabled: !root.is-busy;
-                            mouse-cursor: root.is-busy ? MouseCursor.default : MouseCursor.pointer;
-                            clicked => {
+                            label: root.primary-label;
+                            ring-color: root.text-primary;
+                            activated => {
                                 if (root.session-state == SessionState.Idle) {
                                     root.start-requested();
                                 } else {
@@ -400,11 +461,7 @@ export component MainWindow inherits Window {
                                 opacity: root.is-busy ? 0.6 : 1.0;
                                 animate background { duration: 180ms; }
                                 Text {
-                                    text: root.session-state == SessionState.Active ? "STOP OPTIMISATION"
-                                        : root.session-state == SessionState.Preparing ? "PREPARING…"
-                                        : root.session-state == SessionState.Restoring ? "RESTORING…"
-                                        : root.session-state == SessionState.Attention ? "RESTORE SETTINGS"
-                                        : "START OPTIMISATION";
+                                    text: root.primary-label;
                                     font-size: 14px;
                                     font-weight: 700;
                                     letter-spacing: 0.6px;
@@ -636,8 +693,12 @@ export component MainWindow inherits Window {
                             { label: "Light", mode: ThemeMode.Light },
                             { label: "Dark", mode: ThemeMode.Dark },
                             { label: "System", mode: ThemeMode.System },
-                        ] : TouchArea {
-                            clicked => {
+                        ] : Pressable {
+                            label: item.label + " theme";
+                            ring-color: root.text-primary;
+                            accessible-checkable: true;
+                            accessible-checked: root.theme-mode == item.mode;
+                            activated => {
                                 root.theme-mode = item.mode;
                                 root.theme-setting-changed(item.mode);
                             }

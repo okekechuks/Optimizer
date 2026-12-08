@@ -47,7 +47,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** invalid settings are rejected safely; old schema migration is tested.
 
 ### GO-013 — Build UI window shell
-- **Status:** Preview built (`crates/optimizer-ui`). Keyboard focus for custom controls is still missing.
+- **Status:** Preview built (`crates/optimizer-ui`). All custom controls are keyboard-focusable, with a visible focus ring.
 - Implement main window, layout containers, controls, and theme plumbing.
 - **Acceptance:** UI opens, resizes as designed, and does not use Electron/WebView runtime.
 
@@ -225,7 +225,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** setting accurately reflects Windows registration; startup does not begin optimisation.
 
 ### GO-064 — Implement tray startup behaviour
-- **Status:** Implemented. `--minimized` starts in the tray, and a named mutex prevents duplicate instances. A second launch currently exits instead of showing the existing window.
+- **Status:** Implemented. `--minimized` starts in the tray, and a named mutex prevents duplicate instances. A second launch signals the running instance to show and focus its window, then exits.
 - Start visible or silently in tray according to recorded decision.
 - **Acceptance:** repeated login/start does not create duplicate UI instances.
 

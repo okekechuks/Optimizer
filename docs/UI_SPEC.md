@@ -189,6 +189,5 @@ Requirements:
 Locked by the draft: dimensions, navigation, palettes and theme options. Still open:
 
 - Application and tray icon artwork. A green-disc placeholder is used for now.
-- Keyboard focus and focus indication for the custom card, toggle and button controls (§7).
 - Attention Required presentation: how the specific failure and recovery action are shown in the hero card.
 - Final toggle list per category (ADR-011).

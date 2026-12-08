@@ -73,7 +73,7 @@ Record decisions here before implementation hardens them into code. Each entry s
   7. Whether RAM temperature is displayed when exposed by hardware sensors, or omitted from the initial UI.
   8. Whether NVIDIA/AMD optional telemetry or graphics preference control ships in v1.
   9. ~~What the tray Exit action does if a game session is active.~~ Resolved by ADR-010: Exit restores active changes, then ends the UI host.
-  10. Exact idle/active memory and CPU budgets after a representative prototype is measured.
+  10. Exact idle/active memory and CPU budgets after a representative prototype is measured. UI host: about 30 MB working set accepted (ADR-009); service budget still open.
 
 ## ADR-009 — Slint for the desktop UI
 
@@ -82,7 +82,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Context:** The product owner's UI draft ("Game Optimizer — UI Context & Template") specifies Slint + Rust for a compact UI targeting roughly 10–15 MB of RAM. Hand-written Win32 controls would make the themed card layout considerably more work.
 - **Decision:** Build the UI/tray host with Slint (`backend-winit` with the software renderer, no OpenGL context) and the `tray-icon` crate for the notification area. Supersedes ADR-002.
 - **Alternatives considered:** Native Win32 controls (ADR-002); Slint with the FemtoVG/OpenGL renderer (larger memory footprint from the GPU driver).
-- **Consequences:** Still no Chromium/WebView runtime. First measurement of the release build: about 5 MB private memory, about 30 MB working set (mostly shared system DLLs), zero CPU while hidden. Custom controls built from `TouchArea` have no keyboard focus yet; this must be fixed to meet the keyboard-navigation requirement (UI_SPEC §7) before GO-061 is done.
+- **Consequences:** Still no Chromium/WebView runtime. First measurement of the release build: about 5 MB private memory, about 30 MB working set (mostly shared system DLLs), zero CPU while hidden. On 8 December 2026 the product owner accepted the 30 MB working set. Custom controls use a shared focusable `Pressable` component (Tab/Shift+Tab, Space/Enter, focus ring, screen-reader role and label).
 
 ## ADR-010 — UI draft approved (GO-002)
 
