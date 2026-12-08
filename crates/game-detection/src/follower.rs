@@ -3,10 +3,10 @@
 //! The session attaches to the first profiled game it sees running. If
 //! several are running at once, it waits until one of them is in the
 //! foreground and takes that one (ADR-018). It never switches afterwards.
-//! Once that
-//! game has had no running process for the grace period, the session should
-//! be restored. The grace period covers games that restart themselves or
-//! hand over between executables. Foreground context never ends a session.
+//! Once that game has had no running process for the grace period, the
+//! session should be restored. The grace period covers games that restart
+//! themselves or hand over between executables. Foreground context never
+//! ends a session.
 
 use std::time::{Duration, Instant};
 
