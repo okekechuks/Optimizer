@@ -1,0 +1,1028 @@
+//! The recovery journal (GO-030, ADR-019, docs/OPTIMIZATION_SAFETY.md §6).
+//!
+//! Before a module changes anything on the system, it records the original
+//! state here and the record is made durable. Only then may it apply the
+//! change. If the service crashes or Windows restarts in the middle, the next
+//! start finds the incomplete records and restores them before any new
+//! session can begin.
+//!
+//! A record moves through a validated lifecycle:
+//!
+//! ```text
+//! Recorded ──► Applied ──► Restored
+//!    │            │
+//!    │            └──────► RestoreFailed ──► Restored / NotRestorable
+//!    ├──► NotApplied            (apply failed, nothing was changed)
+//!    └──► Restored / RestoreFailed / NotRestorable
+//! ```
+//!
+//! `Recorded` means the original is saved but the change may or may not have
+//! happened (the crash could have come at either point), so recovery treats
+//! it like `Applied`. Restoring must therefore be idempotent and must check
+//! the target first: if it changed in the meantime or no longer exists, the
+//! restorer reports `NotRestorable` rather than guessing (§6.4).
+//!
+//! Every change to the journal is a whole-file atomic replace: write a
+//! temporary file, flush it to disk, then rename it over the old file with
+//! write-through. The file is versioned, bounded in size, and kept in a
+//! private folder that standard users cannot read.
+//!
+//! A journal that exists but cannot be read is never overwritten. It is
+//! reported as unavailable, and no session starts until an administrator
+//! fixes or deletes it, because it may hold the only record of a change.
+
+// Only recovery runs in production until the first module lands (GO-031),
+// which is what calls `begin` and the `mark_*` methods.
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use optimizer_core::protocol::ModuleId;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows::core::PCWSTR;
+
+use crate::log::{log_error, log_info, log_warn};
+
+/// The private folder inside the data folder.
+pub const DIR_NAME: &str = "journal";
+pub const FILE_NAME: &str = "journal.json";
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Larger files are refused when loading and when saving.
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Records that still need restoring. New operations are refused beyond it.
+const MAX_INCOMPLETE: usize = 256;
+/// Finished records kept for diagnostics; older ones are dropped on save.
+const KEEP_FINISHED: usize = 64;
+/// Each of a record's target, original and desired state.
+const MAX_STATE_BYTES: usize = 4 * 1024;
+const MAX_TEXT_CHARS: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// The original state is saved; the change may or may not have happened.
+    Recorded,
+    /// The change was made and verified.
+    Applied,
+    /// The original state was put back and verified.
+    Restored,
+    /// Applying failed and nothing was changed. Nothing to restore.
+    NotApplied,
+    /// Restoring was tried and failed. It is tried again.
+    RestoreFailed,
+    /// Restoring would be unsafe, for example because the target changed or
+    /// no longer exists. Kept for diagnostics; nothing more is done.
+    NotRestorable,
+}
+
+impl Status {
+    /// Still needs restoring.
+    pub fn is_incomplete(self) -> bool {
+        matches!(self, Self::Recorded | Self::Applied | Self::RestoreFailed)
+    }
+}
+
+/// Whether a record may move from `from` to `to`.
+fn allowed(from: Status, to: Status) -> bool {
+    use Status::*;
+    matches!(
+        (from, to),
+        (
+            Recorded,
+            Applied | NotApplied | Restored | RestoreFailed | NotRestorable
+        ) | (Applied, Restored | RestoreFailed | NotRestorable)
+            | (RestoreFailed, Restored | RestoreFailed | NotRestorable)
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorInfo {
+    /// A Windows error code, when there is one.
+    pub code: Option<u32>,
+    pub detail: String,
+}
+
+impl ErrorInfo {
+    pub fn new(code: Option<u32>, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into().chars().take(MAX_TEXT_CHARS).collect(),
+        }
+    }
+}
+
+/// One reversible operation (§6.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    /// Unique in this journal, increasing.
+    pub id: u64,
+    pub session_id: u64,
+    /// The category.
+    pub module: ModuleId,
+    /// The kind of operation, for example `set_priority_class`. The module
+    /// defines the kinds and the shape of the three states below.
+    pub operation: String,
+    /// Identity and validation data for the target, so a restorer can tell
+    /// whether it is still the same target (for a process: PID and creation
+    /// time).
+    pub target: Value,
+    pub original: Value,
+    pub desired: Value,
+    pub status: Status,
+    /// Seconds since the Unix epoch.
+    pub recorded_at: u64,
+    pub applied_at: Option<u64>,
+    /// When the record reached `Restored`, `NotApplied` or `NotRestorable`.
+    pub finished_at: Option<u64>,
+    pub error: Option<ErrorInfo>,
+}
+
+/// What a module hands over before it applies a change.
+#[derive(Clone, Debug)]
+pub struct NewRecord {
+    pub session_id: u64,
+    pub module: ModuleId,
+    pub operation: String,
+    pub target: Value,
+    pub original: Value,
+    pub desired: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Contents {
+    schema_version: u32,
+    /// The highest session ID ever recorded, so IDs are not reused after a
+    /// restart while records of earlier sessions still exist.
+    last_session_id: u64,
+    next_record_id: u64,
+    records: Vec<Record>,
+}
+
+impl Contents {
+    fn empty() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            last_session_id: 0,
+            next_record_id: 1,
+            records: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum JournalError {
+    /// The journal cannot be used; nothing may be applied.
+    Unavailable(String),
+    NotFound(u64),
+    BadTransition {
+        id: u64,
+        from: Status,
+        to: Status,
+    },
+    /// Too many records still need restoring.
+    TooMany,
+    /// A part of the record, or the whole file, is over its size limit.
+    TooLarge(&'static str),
+    BadOperation,
+    Io(io::Error),
+}
+
+impl fmt::Display for JournalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(why) => write!(f, "the recovery journal is unavailable: {why}"),
+            Self::NotFound(id) => write!(f, "no journal record {id}"),
+            Self::BadTransition { id, from, to } => {
+                write!(f, "journal record {id} cannot go from {from:?} to {to:?}")
+            }
+            Self::TooMany => write!(f, "too many journal records still need restoring"),
+            Self::TooLarge(what) => write!(f, "the journal {what} is too large"),
+            Self::BadOperation => write!(f, "the operation name is not valid"),
+            Self::Io(err) => write!(f, "the journal could not be saved: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for JournalError {}
+
+impl From<io::Error> for JournalError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// How a module undoes its operations. One restorer per module, registered
+/// with the service, so recovery after a crash can restore records without
+/// the module that wrote them being active.
+pub trait Restorer: Send + Sync {
+    /// Whether this restorer knows how to undo `record`.
+    fn handles(&self, record: &Record) -> bool;
+
+    /// Puts the original state back and verifies it. Must be safe to call
+    /// again after a partial attempt, and must first check that the target
+    /// is still the one in `record.target`.
+    fn restore(&self, record: &Record) -> RestoreResult;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreResult {
+    Restored,
+    /// Restoring would be unsafe; the reason is recorded.
+    NotRestorable(String),
+    /// Restoring failed; it is tried again later.
+    Failed(ErrorInfo),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreSummary {
+    pub restored: usize,
+    pub not_restorable: usize,
+    pub failed: usize,
+    /// No restorer in this build knows how to undo the record. It stays
+    /// incomplete, for example after a downgrade.
+    pub unknown: usize,
+    /// Restored, but the new status could not be saved. Restoring is
+    /// repeated at the next recovery.
+    pub unsaved: usize,
+    /// Records still incomplete afterwards.
+    pub remaining: usize,
+}
+
+enum Access {
+    Ready(PathBuf),
+    Unavailable(String),
+}
+
+pub struct Journal {
+    access: Access,
+    contents: Contents,
+}
+
+impl Journal {
+    /// Opens the journal in `dir` (a prepared private folder), or reports it
+    /// unavailable if there is no folder or the file cannot be used.
+    pub fn open(dir: Option<&Path>) -> Self {
+        let Some(dir) = dir else {
+            return Self::unavailable("there is no private folder for it".into());
+        };
+        let file = dir.join(FILE_NAME);
+        match load(&file) {
+            Ok(contents) => Self {
+                access: Access::Ready(file),
+                contents,
+            },
+            Err(reason) => {
+                log_error!("recovery journal {} not usable: {reason}", file.display());
+                Self::unavailable(reason)
+            }
+        }
+    }
+
+    fn unavailable(reason: String) -> Self {
+        Self {
+            access: Access::Unavailable(reason),
+            contents: Contents::empty(),
+        }
+    }
+
+    /// Why the journal cannot be used, if it cannot.
+    pub fn problem(&self) -> Option<&str> {
+        match &self.access {
+            Access::Ready(_) => None,
+            Access::Unavailable(reason) => Some(reason),
+        }
+    }
+
+    fn file(&self) -> Result<PathBuf, JournalError> {
+        match &self.access {
+            Access::Ready(file) => Ok(file.clone()),
+            Access::Unavailable(reason) => Err(JournalError::Unavailable(reason.clone())),
+        }
+    }
+
+    pub fn records(&self) -> &[Record] {
+        &self.contents.records
+    }
+
+    /// The highest session ID recorded so far. A new session must use a
+    /// higher one.
+    pub fn last_session_id(&self) -> u64 {
+        self.contents.last_session_id
+    }
+
+    /// Records that still need restoring.
+    pub fn incomplete(&self) -> impl Iterator<Item = &Record> {
+        self.contents
+            .records
+            .iter()
+            .filter(|r| r.status.is_incomplete())
+    }
+
+    /// The newest session that still has records to restore.
+    pub fn incomplete_session(&self) -> Option<u64> {
+        self.incomplete().map(|r| r.session_id).max()
+    }
+
+    /// Saves the original state of a target before it is changed. Returns
+    /// the record's ID once the record is on disk. If this fails, the change
+    /// must not be made.
+    pub fn begin(&mut self, new: NewRecord) -> Result<u64, JournalError> {
+        let file = self.file()?;
+        if !valid_operation(&new.operation) {
+            return Err(JournalError::BadOperation);
+        }
+        for (what, value) in [
+            ("target", &new.target),
+            ("original state", &new.original),
+            ("desired state", &new.desired),
+        ] {
+            let size = serde_json::to_string(value).map_or(usize::MAX, |s| s.len());
+            if size > MAX_STATE_BYTES {
+                return Err(JournalError::TooLarge(what));
+            }
+        }
+        if self.incomplete().count() >= MAX_INCOMPLETE {
+            return Err(JournalError::TooMany);
+        }
+
+        let mut next = self.contents.clone();
+        let id = next.next_record_id;
+        next.next_record_id += 1;
+        next.last_session_id = next.last_session_id.max(new.session_id);
+        next.records.push(Record {
+            id,
+            session_id: new.session_id,
+            module: new.module,
+            operation: new.operation,
+            target: new.target,
+            original: new.original,
+            desired: new.desired,
+            status: Status::Recorded,
+            recorded_at: now(),
+            applied_at: None,
+            finished_at: None,
+            error: None,
+        });
+        self.commit(&file, next)?;
+        Ok(id)
+    }
+
+    /// The change was made and verified.
+    pub fn mark_applied(&mut self, id: u64) -> Result<(), JournalError> {
+        self.transition(id, Status::Applied, None)
+    }
+
+    /// Applying failed and nothing was changed.
+    pub fn mark_not_applied(&mut self, id: u64, error: ErrorInfo) -> Result<(), JournalError> {
+        self.transition(id, Status::NotApplied, Some(error))
+    }
+
+    /// The original state was put back and verified.
+    pub fn mark_restored(&mut self, id: u64) -> Result<(), JournalError> {
+        self.transition(id, Status::Restored, None)
+    }
+
+    /// Restoring was tried and failed; it will be tried again.
+    pub fn mark_restore_failed(&mut self, id: u64, error: ErrorInfo) -> Result<(), JournalError> {
+        self.transition(id, Status::RestoreFailed, Some(error))
+    }
+
+    /// Restoring would be unsafe, so nothing is done.
+    pub fn mark_not_restorable(&mut self, id: u64, reason: &str) -> Result<(), JournalError> {
+        self.transition(
+            id,
+            Status::NotRestorable,
+            Some(ErrorInfo::new(None, reason)),
+        )
+    }
+
+    fn transition(
+        &mut self,
+        id: u64,
+        to: Status,
+        error: Option<ErrorInfo>,
+    ) -> Result<(), JournalError> {
+        let file = self.file()?;
+        let mut next = self.contents.clone();
+        let record = next
+            .records
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or(JournalError::NotFound(id))?;
+        if !allowed(record.status, to) {
+            return Err(JournalError::BadTransition {
+                id,
+                from: record.status,
+                to,
+            });
+        }
+        let at = now();
+        record.status = to;
+        record.error = error;
+        match to {
+            Status::Applied => record.applied_at = Some(at),
+            Status::Restored | Status::NotApplied | Status::NotRestorable => {
+                record.finished_at = Some(at);
+            }
+            Status::Recorded | Status::RestoreFailed => {}
+        }
+        self.commit(&file, next)
+    }
+
+    /// Saves `next` and, only if that worked, makes it the current state, so
+    /// memory never gets ahead of the disk.
+    fn commit(&mut self, file: &Path, mut next: Contents) -> Result<(), JournalError> {
+        prune(&mut next);
+        save(file, &next)?;
+        self.contents = next;
+        Ok(())
+    }
+
+    /// Restores every incomplete record, newest first, with the restorer
+    /// that knows it. Records nobody knows stay incomplete.
+    pub fn restore_incomplete(&mut self, restorers: &[&dyn Restorer]) -> RestoreSummary {
+        let mut summary = RestoreSummary::default();
+        let mut ids: Vec<u64> = self.incomplete().map(|r| r.id).collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        for id in ids {
+            let Some(record) = self.contents.records.iter().find(|r| r.id == id).cloned() else {
+                continue;
+            };
+            let Some(restorer) = restorers.iter().find(|r| r.handles(&record)) else {
+                log_warn!(
+                    "journal record {id} ({:?} {}) cannot be restored by this version",
+                    record.module,
+                    record.operation
+                );
+                summary.unknown += 1;
+                continue;
+            };
+            let (outcome, saved) = match restorer.restore(&record) {
+                RestoreResult::Restored => {
+                    summary.restored += 1;
+                    ("restored", self.mark_restored(id))
+                }
+                RestoreResult::NotRestorable(reason) => {
+                    summary.not_restorable += 1;
+                    ("not restorable", self.mark_not_restorable(id, &reason))
+                }
+                RestoreResult::Failed(error) => {
+                    summary.failed += 1;
+                    ("restore failed", self.mark_restore_failed(id, error))
+                }
+            };
+            log_info!(
+                "journal record {id} (session {}, {:?} {}): {outcome}",
+                record.session_id,
+                record.module,
+                record.operation
+            );
+            if let Err(err) = saved {
+                log_error!("journal record {id}: {err}");
+                summary.unsaved += 1;
+            }
+        }
+        summary.remaining = self.incomplete().count();
+        summary
+    }
+}
+
+fn valid_operation(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Drops the oldest finished records beyond the number kept. Records that
+/// still need restoring are never dropped.
+fn prune(contents: &mut Contents) {
+    let mut finished: Vec<u64> = contents
+        .records
+        .iter()
+        .filter(|r| !r.status.is_incomplete())
+        .map(|r| r.id)
+        .collect();
+    if finished.len() > KEEP_FINISHED {
+        finished.sort_unstable();
+        let oldest_kept = finished[finished.len() - KEEP_FINISHED];
+        contents
+            .records
+            .retain(|r| r.status.is_incomplete() || r.id >= oldest_kept);
+    }
+}
+
+fn load(file: &Path) -> Result<Contents, String> {
+    let meta = match fs::metadata(file) {
+        Ok(meta) => meta,
+        // No journal yet: nothing has ever been recorded.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Contents::empty()),
+        Err(err) => return Err(format!("it cannot be read: {err}")),
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("the file is too large".into());
+    }
+    let text = fs::read_to_string(file).map_err(|err| format!("it cannot be read: {err}"))?;
+    parse(&text)
+}
+
+fn parse(text: &str) -> Result<Contents, String> {
+    // An administrator's editor (Notepad, Windows PowerShell) may have added
+    // a byte order mark, which JSON parsers reject.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let raw: Value =
+        serde_json::from_str(text).map_err(|err| format!("it is not valid JSON: {err}"))?;
+    // Checked before the full parse, so a newer file with more fields is
+    // reported as a newer version, not as damaged.
+    match raw.get("schema_version").and_then(Value::as_u64) {
+        Some(v) if v == u64::from(SCHEMA_VERSION) => {}
+        Some(v) => return Err(format!("it has schema version {v}, not {SCHEMA_VERSION}")),
+        None => return Err("it has no schema version".into()),
+    }
+    let contents: Contents =
+        serde_json::from_value(raw).map_err(|err| format!("it is not valid: {err}"))?;
+    validate(&contents)?;
+    Ok(contents)
+}
+
+fn validate(contents: &Contents) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for record in &contents.records {
+        if !seen.insert(record.id) {
+            return Err(format!("record {} appears twice", record.id));
+        }
+        if record.id >= contents.next_record_id {
+            return Err(format!("record {} is newer than the journal", record.id));
+        }
+        if record.session_id > contents.last_session_id {
+            return Err(format!(
+                "record {} is from a session newer than the journal",
+                record.id
+            ));
+        }
+        if !valid_operation(&record.operation) {
+            return Err(format!("record {} has an invalid operation", record.id));
+        }
+    }
+    if contents.records.len() > MAX_INCOMPLETE + KEEP_FINISHED {
+        return Err("it has too many records".into());
+    }
+    Ok(())
+}
+
+/// Writes `contents` so that a crash at any point leaves either the old file
+/// or the new one, and so that the new one is on disk when this returns.
+fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
+    let text = serde_json::to_vec_pretty(contents).map_err(io::Error::other)?;
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(JournalError::TooLarge("file"));
+    }
+    let tmp = file.with_extension("json.tmp");
+    let mut out = File::create(&tmp)?;
+    out.write_all(&text)?;
+    out.sync_all()?;
+    drop(out);
+    replace(&tmp, file)?;
+    Ok(())
+}
+
+/// Renames `from` over `to`, returning only once the rename is on disk.
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(io::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::process::Command;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("go-journal-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn new_record(session_id: u64, original: &str) -> NewRecord {
+        NewRecord {
+            session_id,
+            module: ModuleId::PowerScheme,
+            operation: "set_text".into(),
+            target: json!({"file": "state.txt"}),
+            original: json!({"text": original}),
+            desired: json!({"text": "changed"}),
+        }
+    }
+
+    /// Stands in for the system: a text file that "applying" overwrites.
+    struct FileRestorer(PathBuf);
+
+    impl Restorer for FileRestorer {
+        fn handles(&self, record: &Record) -> bool {
+            record.operation == "set_text"
+        }
+
+        fn restore(&self, record: &Record) -> RestoreResult {
+            let Some(text) = record.original["text"].as_str() else {
+                return RestoreResult::NotRestorable("no original text".into());
+            };
+            match fs::write(&self.0, text) {
+                Ok(()) => RestoreResult::Restored,
+                Err(err) => RestoreResult::Failed(ErrorInfo::new(
+                    err.raw_os_error().map(|c| c as u32),
+                    err.to_string(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_is_on_disk_when_begin_returns() {
+        let dir = temp_dir("durable");
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none());
+        let id = journal.begin(new_record(3, "original")).unwrap();
+
+        // A second process opening the file sees it.
+        let reopened = Journal::open(Some(&dir));
+        let record = &reopened.records()[0];
+        assert_eq!(record.id, id);
+        assert_eq!(record.status, Status::Recorded);
+        assert_eq!(record.original, json!({"text": "original"}));
+        assert_eq!(reopened.last_session_id(), 3);
+        assert_eq!(reopened.incomplete_session(), Some(3));
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert!(text.contains("\"schema_version\": 1"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lifecycle_is_validated() {
+        let dir = temp_dir("lifecycle");
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        journal.mark_applied(id).unwrap();
+        assert!(journal.records()[0].applied_at.is_some());
+        journal
+            .mark_restore_failed(id, ErrorInfo::new(Some(5), "denied"))
+            .unwrap();
+        assert_eq!(journal.records()[0].error.as_ref().unwrap().code, Some(5));
+        assert!(
+            journal.incomplete().count() == 1,
+            "a failed restore is retried"
+        );
+        journal.mark_restored(id).unwrap();
+        let record = &journal.records()[0];
+        assert!(record.finished_at.is_some() && record.error.is_none());
+        assert!(journal.incomplete().next().is_none());
+
+        // A finished record cannot change again, and unknown IDs are refused.
+        assert!(matches!(
+            journal.mark_applied(id),
+            Err(JournalError::BadTransition { .. })
+        ));
+        assert!(matches!(
+            journal.mark_restored(99),
+            Err(JournalError::NotFound(99))
+        ));
+
+        let failed = journal.begin(new_record(1, "b")).unwrap();
+        journal
+            .mark_not_applied(failed, ErrorInfo::new(None, "refused"))
+            .unwrap();
+        assert!(journal.incomplete().next().is_none());
+        assert!(matches!(
+            journal.mark_restored(failed),
+            Err(JournalError::BadTransition { .. })
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_applied_when_the_record_cannot_be_saved() {
+        let dir = temp_dir("unsavable");
+        let mut journal = Journal::open(Some(&dir));
+        // A directory where the temporary file must go makes every save fail.
+        fs::create_dir(dir.join("journal.json.tmp")).unwrap();
+        assert!(matches!(
+            journal.begin(new_record(1, "a")),
+            Err(JournalError::Io(_))
+        ));
+        assert!(
+            journal.records().is_empty(),
+            "memory must not get ahead of disk"
+        );
+        assert!(!dir.join(FILE_NAME).exists());
+
+        // Once saving works again, the same journal carries on.
+        fs::remove_dir(dir.join("journal.json.tmp")).unwrap();
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        fs::create_dir(dir.join("journal.json.tmp")).unwrap();
+        assert!(journal.mark_applied(id).is_err());
+        assert_eq!(journal.records()[0].status, Status::Recorded);
+        fs::remove_dir(dir.join("journal.json.tmp")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unusable_journal_refuses_everything_and_is_left_alone() {
+        // No folder.
+        let mut none = Journal::open(None);
+        assert!(none.problem().is_some());
+        assert!(matches!(
+            none.begin(new_record(1, "a")),
+            Err(JournalError::Unavailable(_))
+        ));
+
+        for (name, content, expect) in [
+            ("garbage", "{ not json", "not valid JSON"),
+            (
+                "newer",
+                r#"{"schema_version":2,"things":[]}"#,
+                "schema version 2",
+            ),
+            ("noversion", r#"{"records":[]}"#, "no schema version"),
+            (
+                "unknown",
+                r#"{"schema_version":1,"last_session_id":0,"next_record_id":1,"records":[],"extra":1}"#,
+                "not valid",
+            ),
+            (
+                "future_record",
+                r#"{"schema_version":1,"last_session_id":0,"next_record_id":1,"records":[
+                    {"id":5,"session_id":0,"module":"power_scheme","operation":"x","target":null,
+                     "original":null,"desired":null,"status":"applied","recorded_at":0,
+                     "applied_at":null,"finished_at":null,"error":null}]}"#,
+                "newer than the journal",
+            ),
+        ] {
+            let dir = temp_dir(name);
+            fs::write(dir.join(FILE_NAME), content).unwrap();
+            let mut journal = Journal::open(Some(&dir));
+            let problem = journal
+                .problem()
+                .unwrap_or_else(|| panic!("{name} accepted"));
+            assert!(problem.contains(expect), "{name}: {problem}");
+            assert!(journal.begin(new_record(1, "a")).is_err());
+            assert!(journal.restore_incomplete(&[]).remaining == 0);
+            assert_eq!(
+                fs::read_to_string(dir.join(FILE_NAME)).unwrap(),
+                content,
+                "{name}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_hand_edited_file_with_a_byte_order_mark_is_accepted() {
+        let dir = temp_dir("bom");
+        let mut journal = Journal::open(Some(&dir));
+        journal.begin(new_record(3, "a")).unwrap();
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        fs::write(dir.join(FILE_NAME), format!("\u{feff}{text}")).unwrap();
+        let reopened = Journal::open(Some(&dir));
+        assert!(reopened.problem().is_none(), "{:?}", reopened.problem());
+        assert_eq!(reopened.records().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_is_ignored() {
+        let dir = temp_dir("leftover");
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        // As left by a crash after writing the temporary file, before the rename.
+        fs::write(dir.join("journal.json.tmp"), "{ half a fi").unwrap();
+        let mut reopened = Journal::open(Some(&dir));
+        assert!(reopened.problem().is_none());
+        assert_eq!(reopened.records()[0].id, id);
+        reopened.mark_applied(id).unwrap();
+        assert_eq!(
+            Journal::open(Some(&dir)).records()[0].status,
+            Status::Applied
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_and_files_are_bounded() {
+        let dir = temp_dir("bounds");
+        let mut journal = Journal::open(Some(&dir));
+        let mut big = new_record(1, "a");
+        big.original = json!({"text": "x".repeat(MAX_STATE_BYTES)});
+        assert!(matches!(journal.begin(big), Err(JournalError::TooLarge(_))));
+        let mut bad = new_record(1, "a");
+        bad.operation = "Set Priority".into();
+        assert!(matches!(
+            journal.begin(bad),
+            Err(JournalError::BadOperation)
+        ));
+
+        // Finished records are dropped oldest first; incomplete ones never.
+        let keep = journal.begin(new_record(1, "keep")).unwrap();
+        for i in 0..KEEP_FINISHED + 10 {
+            let id = journal.begin(new_record(2, &format!("{i}"))).unwrap();
+            journal.mark_restored(id).unwrap();
+        }
+        let finished = journal
+            .records()
+            .iter()
+            .filter(|r| !r.status.is_incomplete())
+            .count();
+        assert_eq!(finished, KEEP_FINISHED);
+        assert!(
+            journal.records().iter().any(|r| r.id == keep),
+            "incomplete record dropped"
+        );
+        assert_eq!(journal.last_session_id(), 2);
+
+        // Too many records waiting to be restored.
+        let dir2 = temp_dir("bounds2");
+        let mut full = Journal::open(Some(&dir2));
+        for _ in 0..MAX_INCOMPLETE {
+            full.begin(new_record(1, "a")).unwrap();
+        }
+        assert!(matches!(
+            full.begin(new_record(1, "a")),
+            Err(JournalError::TooMany)
+        ));
+        assert!(
+            Journal::open(Some(&dir2)).problem().is_none(),
+            "a full journal must still load"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[test]
+    fn recovery_restores_newest_first_and_keeps_what_it_cannot() {
+        let dir = temp_dir("recovery");
+        let state = dir.join("state.txt");
+        let mut journal = Journal::open(Some(&dir));
+        let first = journal.begin(new_record(4, "first")).unwrap();
+        let second = journal.begin(new_record(4, "second")).unwrap();
+        journal.mark_applied(second).unwrap();
+        let mut other = new_record(4, "other");
+        other.operation = "something_else".into();
+        let unknown = journal.begin(other).unwrap();
+        let mut broken = new_record(4, "x");
+        broken.original = json!({"no_text": true});
+        let unsafe_id = journal.begin(broken).unwrap();
+
+        let restorer = FileRestorer(state.clone());
+        let summary = journal.restore_incomplete(&[&restorer]);
+        assert_eq!(
+            summary,
+            RestoreSummary {
+                restored: 2,
+                not_restorable: 1,
+                failed: 0,
+                unknown: 1,
+                unsaved: 0,
+                remaining: 1,
+            }
+        );
+        let status = |id: u64| {
+            journal
+                .records()
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(first), Status::Restored);
+        assert_eq!(status(second), Status::Restored);
+        assert_eq!(status(unsafe_id), Status::NotRestorable);
+        assert_eq!(
+            status(unknown),
+            Status::Recorded,
+            "an unknown record stays pending"
+        );
+        // Newest first: the oldest record's value is what remains.
+        assert_eq!(fs::read_to_string(&state).unwrap(), "first");
+        assert_eq!(journal.incomplete_session(), Some(4));
+
+        // A restorer that fails leaves the record to be retried.
+        let blocked = FileRestorer(dir.join("missing-dir").join("state.txt"));
+        let mut retry = Journal::open(Some(&dir));
+        let id = retry.begin(new_record(5, "again")).unwrap();
+        let summary = retry.restore_incomplete(&[&blocked]);
+        assert_eq!((summary.failed, summary.remaining), (1, 2));
+        assert_eq!(
+            retry.records().iter().find(|r| r.id == id).unwrap().status,
+            Status::RestoreFailed
+        );
+        let summary = retry.restore_incomplete(&[&restorer]);
+        assert_eq!(summary.restored, 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs as a child process of `crashes_at_every_step_are_recovered`:
+    /// does a journalled change and kills itself at the chosen point.
+    #[test]
+    fn crash_child() {
+        let Ok(point) = std::env::var("GO_JOURNAL_CRASH") else {
+            return;
+        };
+        let dir = PathBuf::from(std::env::var("GO_JOURNAL_DIR").unwrap());
+        let state = dir.join("state.txt");
+        let mut journal = Journal::open(Some(&dir));
+        let original = fs::read_to_string(&state).unwrap();
+
+        let id = journal.begin(new_record(7, &original)).unwrap();
+        if point == "after_record" {
+            std::process::abort();
+        }
+        fs::write(&state, "changed").unwrap();
+        if point == "after_apply" {
+            std::process::abort();
+        }
+        journal.mark_applied(id).unwrap();
+        if point == "after_mark" {
+            std::process::abort();
+        }
+        // Restoring starts, and the process dies before it is recorded.
+        fs::write(&state, &original).unwrap();
+        if point == "during_restore" {
+            std::process::abort();
+        }
+    }
+
+    #[test]
+    fn crashes_at_every_step_are_recovered() {
+        for (point, status_after_crash) in [
+            ("after_record", Status::Recorded),
+            ("after_apply", Status::Recorded),
+            ("after_mark", Status::Applied),
+            ("during_restore", Status::Applied),
+        ] {
+            let dir = temp_dir(point);
+            let state = dir.join("state.txt");
+            fs::write(&state, "original").unwrap();
+
+            let exit = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "journal::tests::crash_child", "--test-threads=1"])
+                .env("GO_JOURNAL_CRASH", point)
+                .env("GO_JOURNAL_DIR", &dir)
+                .output()
+                .unwrap();
+            assert!(!exit.status.success(), "{point}: the child must die");
+
+            // The service starts again.
+            let mut journal = Journal::open(Some(&dir));
+            assert!(journal.problem().is_none(), "{point}");
+            assert_eq!(journal.records().len(), 1, "{point}");
+            assert_eq!(journal.records()[0].status, status_after_crash, "{point}");
+            assert_eq!(journal.incomplete_session(), Some(7), "{point}");
+            assert_eq!(
+                journal.last_session_id(),
+                7,
+                "{point}: IDs must not be reused"
+            );
+
+            let summary = journal.restore_incomplete(&[&FileRestorer(state.clone())]);
+            assert_eq!((summary.restored, summary.remaining), (1, 0), "{point}");
+            assert_eq!(fs::read_to_string(&state).unwrap(), "original", "{point}");
+            assert_eq!(journal.records()[0].status, Status::Restored, "{point}");
+            assert!(
+                Journal::open(Some(&dir)).incomplete().next().is_none(),
+                "{point}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}

@@ -31,7 +31,7 @@ use windows::Win32::Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPAR
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::security::{DATA_DIR_SDDL, SecurityDescriptor};
+use crate::security::{DATA_DIR_SDDL, PRIVATE_DIR_SDDL, SecurityDescriptor};
 
 const SYSTEM_SID: &str = "S-1-5-18";
 const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
@@ -59,12 +59,22 @@ pub fn console_dir() -> PathBuf {
 /// Creates or re-secures `dir` and returns it, or explains why it cannot
 /// be trusted.
 pub fn prepare(dir: &Path) -> Result<PathBuf, String> {
+    prepare_with(dir, DATA_DIR_SDDL)
+}
+
+/// Like [`prepare`] for a folder inside the data folder that standard users
+/// may not even read (the recovery journal).
+pub fn prepare_private(dir: &Path) -> Result<PathBuf, String> {
+    prepare_with(dir, PRIVATE_DIR_SDDL)
+}
+
+fn prepare_with(dir: &Path, sddl: &str) -> Result<PathBuf, String> {
     let shown = dir.display();
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let descriptor = SecurityDescriptor::from_sddl(DATA_DIR_SDDL).map_err(|e| e.to_string())?;
+    let descriptor = SecurityDescriptor::from_sddl(sddl).map_err(|e| e.to_string())?;
     let wide = wide(dir);
     // SAFETY: NUL-terminated path; the attributes outlive the call.
     match unsafe { CreateDirectoryW(PCWSTR(wide.as_ptr()), Some(descriptor.attributes())) } {
@@ -231,6 +241,25 @@ mod tests {
             "nothing inherited from the parent: {text}"
         );
         assert!(!text.contains("WD,AD"), "users cannot add files: {text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_private_folder_has_no_access_for_users() {
+        let dir = temp("private");
+        assert_eq!(prepare_private(&dir).unwrap(), dir);
+        prepare_private(&dir).unwrap();
+        let out = std::process::Command::new("icacls")
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("BUILTIN\\Users"),
+            "users have access: {text}"
+        );
+        assert!(!text.contains("(I)"), "nothing inherited: {text}");
+        assert!(text.contains("Administrators"), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

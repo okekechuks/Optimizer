@@ -125,6 +125,8 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-030 — Implement durable recovery journal
 - Persist original state before every temporary change.
 - **Acceptance:** crash/restart tests recover incomplete records; writes are atomic and schema-versioned.
+- **Status:** Implemented (`optimizer-service::journal`, ADR-019). The journal is a versioned file in a private folder, replaced atomically on every change. Incomplete records are restored at service start, before any session, and again by Stop. A journal that cannot be read is never overwritten and blocks sessions. Tested with unit tests, crash tests that kill a child process at four points of an operation, and on the installed service (recovery, damaged and newer files, session numbering across restarts, folder access as a standard user).
+- **Not yet covered:** no module records into the journal until GO-031. Power loss on real hardware and a real Windows restart with an incomplete record are untested.
 
 ### GO-031 — Implement generic reversible-operation interface
 - Define prepare/apply/verify/restore/result contract for modules.

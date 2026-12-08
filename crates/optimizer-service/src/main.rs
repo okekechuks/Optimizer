@@ -11,6 +11,7 @@
 mod data_dir;
 mod games;
 mod install;
+mod journal;
 mod log;
 mod os_check;
 mod security;

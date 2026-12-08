@@ -239,3 +239,27 @@ Record decisions here before implementation hardens them into code. Each entry s
   - Any interactive user's UI can report the foreground, but only for processes in their own Windows session. This is the same trust level as Start and Stop (ADR-015).
   - Without a running UI there is no foreground context, so a session with several running games waits until all but one have exited.
   - A console game's window belongs to the console host, so it is never reported as the game. Games are GUI programs in practice.
+
+## ADR-019 — Recovery journal
+
+- **Status:** Decided (8 December 2026); GO-030
+- **Date:** 8 December 2026
+- **Context:** OPTIMIZATION_SAFETY §6 requires that the original state is durably recorded before any temporary change, and recovered after a crash or restart. No module changes the system yet, so this ADR fixes the journal and the recovery rules before the first module (GO-031) relies on them.
+- **Decision:**
+  - **Where.** `%ProgramData%\GameOptimizer\journal\journal.json`, in a private subfolder. Its DACL is protected and allows only SYSTEM, Administrators and the owner. Standard users cannot list or read it, unlike the rest of the data folder, because it records what the service changed. It is secured and checked like the data folder (ADR-017).
+  - **Records.** Each record has an ID, the session ID, the module (category) and operation kind, the target identity and validation data, the original and desired state, a status, apply and finish times, and an error (Windows code and detail). The module defines the shape of the three states as JSON; each is limited to 4 KiB.
+  - **Lifecycle.** `Recorded` (original saved, change may or may not have happened), `Applied`, `Restored`, `NotApplied` (apply failed, nothing changed), `RestoreFailed` (retried) and `NotRestorable` (target changed or gone; recorded, not guessed). Transitions are validated and finished records cannot change. Recovery treats `Recorded` like `Applied`, so restorers must be idempotent and check the target first.
+  - **Durability.** Every change rewrites the whole file: write a temporary file, flush it, rename it over the old one with write-through. The new state is in memory only after it is on disk, so a failed save means the change is not made. Leftover temporary files are ignored.
+  - **Bounds and versioning.** Schema version 1, files over 4 MiB refused, at most 256 records waiting to be restored, and the newest 64 finished records kept. A byte order mark added by an editor is accepted.
+  - **Unusable journal.** A journal that exists but cannot be read (damaged, newer schema, too large, no folder) is never overwritten. The service reports `JournalUnavailable` and refuses to start sessions, because it may hold the only record of a change. An administrator fixes or deletes the file. A missing journal is an empty one.
+  - **Recovery at start.** Before the pipe is served, every incomplete record is restored, newest first, by the restorer that knows its module and operation. Each module registers one restorer, so recovery works without the module being active. If any record remains (a failure, or a record this version has no restorer for, as after a downgrade), the service starts in AttentionRequired for that session, refuses new sessions, and Restore retries. Stop and the service shutdown also restore everything the journal lists, not only the current session.
+  - **Session numbers.** The journal keeps the highest session ID, and a restarted service continues above it, so IDs are not reused while records of earlier sessions exist.
+  - **Protocol.** Version 4 adds the `JournalUnavailable` issue and rejection.
+- **Tested:**
+  - Unit: lifecycle rules, durability across a reopen, a failed save not advancing memory, damaged and newer files left untouched, bounds and pruning, restore order, retry and unknown records.
+  - Crash tests: a child process is killed at four points (after the record, after the change, after the mark, during the restore). A restarted journal finds the record, restores the system and marks it `Restored`.
+  - Installed service: an applied record from session 41 gave AttentionRequired for session 41, refused Start, kept the record through Restore and a service stop, and left the file unchanged. A finished record continued numbering at 42. Damaged and newer-schema files were left untouched and blocked sessions. Deleting the file restored normal operation. A standard user could not list, read, write or create files in the journal folder.
+- **Consequences:**
+  - A broken journal blocks Start entirely. That is stricter than needed while no module exists, and intended: modules must not run without it.
+  - Power loss between the rename and the disk is covered by write-through, but has not been tested on hardware.
+  - GO-031 builds the module interface on `Journal::begin` and the restorer trait, so a module cannot apply without a durable record.

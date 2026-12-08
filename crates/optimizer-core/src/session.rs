@@ -63,6 +63,23 @@ impl SessionMachine {
         }
     }
 
+    /// The machine of a service that has just started. `last_session_id` is
+    /// the highest session ID the recovery journal has seen, so IDs are not
+    /// reused. `unrestored` is a session whose changes recovery could not
+    /// fully undo: it starts in AttentionRequired, and Stop retries.
+    pub fn after_restart(last_session_id: u64, unrestored: Option<u64>) -> Self {
+        let highest = last_session_id.max(unrestored.unwrap_or(0));
+        Self {
+            state: if unrestored.is_some() {
+                SessionState::AttentionRequired
+            } else {
+                SessionState::Idle
+            },
+            session_id: unrestored,
+            next_id: highest + 1,
+        }
+    }
+
     pub fn state(&self) -> SessionState {
         self.state
     }
@@ -212,6 +229,24 @@ mod tests {
             panic!()
         };
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_restarted_machine_continues_the_session_numbers() {
+        let mut m = SessionMachine::after_restart(7, None);
+        assert_eq!(m.state(), SessionState::Idle);
+        assert_eq!(m.begin_start(), StartDecision::Begin { session_id: 8 });
+    }
+
+    #[test]
+    fn unrestored_changes_need_attention_before_a_new_session() {
+        let mut m = SessionMachine::after_restart(9, Some(9));
+        assert_eq!(m.state(), SessionState::AttentionRequired);
+        assert_eq!(m.session_id(), Some(9));
+        assert_eq!(m.begin_start(), StartDecision::Busy);
+        assert_eq!(m.begin_stop(), StopDecision::Begin { session_id: 9 });
+        m.finish_stop(true).unwrap();
+        assert_eq!(m.begin_start(), StartDecision::Begin { session_id: 10 });
     }
 
     #[test]

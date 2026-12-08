@@ -1,7 +1,7 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. No optimisation modules yet, so a session changes nothing on the system.  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 started: a recovery journal restores unfinished changes after a crash or restart (GO-030). No optimisation modules yet, so a session changes nothing on the system.  
 **Last updated:** 8 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
@@ -101,7 +101,7 @@ target\debug\game-optimizer-service.exe watch [profiles.json]
 
 Release UI builds only connect to the installed service, not to a console instance (ADR-015).
 
-The installed service keeps the game list (`profiles.json`) and its log in `%ProgramData%\GameOptimizer`. Only SYSTEM and Administrators can write there (ADR-017). The console instance uses `%LOCALAPPDATA%\GameOptimizer\service-dev` instead. A console instance needs an administrator terminal for game detection; without one, sessions still run, just without game context.
+The installed service keeps the game list (`profiles.json`) and its log in `%ProgramData%\GameOptimizer`. Only SYSTEM and Administrators can write there (ADR-017). The recovery journal lives in its `journal` subfolder, which standard users cannot read (ADR-019). The console instance uses `%LOCALAPPDATA%\GameOptimizer\service-dev` instead. A console instance needs an administrator terminal for game detection; without one, sessions still run, just without game context.
 
 ## Repository layout
 

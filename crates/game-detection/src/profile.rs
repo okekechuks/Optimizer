@@ -200,6 +200,9 @@ pub struct ProfileSet {
 
 impl ProfileSet {
     pub fn from_json(text: &str) -> Result<Self, ProfileError> {
+        // Editors such as Notepad and Windows PowerShell add a byte order
+        // mark to UTF-8 files; JSON parsers reject it.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let file: ProfileFile =
             serde_json::from_str(text).map_err(|e| ProfileError::Parse(e.to_string()))?;
         Self::from_file(file)
@@ -623,6 +626,12 @@ mod tests {
         let file = set.to_file();
         let reloaded = ProfileSet::from_json(&serde_json::to_string(&file).unwrap()).unwrap();
         assert_eq!(reloaded.profiles(), set.profiles());
+    }
+
+    #[test]
+    fn a_byte_order_mark_from_an_editor_is_accepted() {
+        let with_mark = format!("\u{feff}{}", r#"{"schema_version":1,"profiles":[]}"#);
+        assert!(ProfileSet::from_json(&with_mark).unwrap().is_empty());
     }
 
     #[test]

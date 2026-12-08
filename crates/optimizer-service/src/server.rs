@@ -29,7 +29,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
 
+use crate::data_dir;
 use crate::games::GameStore;
+use crate::journal::{self, Journal, Restorer};
 use crate::log::{log_error, log_info, log_warn};
 use crate::os_check;
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
@@ -72,6 +74,12 @@ pub fn run(
 struct Shared {
     core: Mutex<Core>,
     games: Mutex<GameStore>,
+    /// Lock order: `core`, then `games`; `journal` is never held while taking
+    /// either (modules will be called with it, GO-031).
+    journal: Mutex<Journal>,
+    /// One per module, so recovery can undo what a module recorded even when
+    /// that module is not active (ADR-019). None exist yet.
+    restorers: Vec<Box<dyn Restorer>>,
     os_supported: bool,
     /// `None` turns process tracing off (unit tests).
     trace_session: Option<&'static str>,
@@ -154,10 +162,38 @@ impl Shared {
         os_supported: bool,
         trace_session: Option<&'static str>,
         games: GameStore,
-        issues: BTreeSet<ServiceIssue>,
+        mut journal: Journal,
+        restorers: Vec<Box<dyn Restorer>>,
+        mut issues: BTreeSet<ServiceIssue>,
     ) -> Self {
+        // Recovery comes before anything else: changes left by a crashed or
+        // interrupted session are undone before a new session can start.
+        if journal.problem().is_some() {
+            issues.insert(ServiceIssue::JournalUnavailable);
+        }
+        let summary = {
+            let refs: Vec<&dyn Restorer> = restorers.iter().map(|r| r.as_ref()).collect();
+            journal.restore_incomplete(&refs)
+        };
+        let unrestored = (summary.remaining > 0)
+            .then(|| journal.incomplete_session())
+            .flatten();
+        match unrestored {
+            Some(session) => log_error!(
+                "recovery left {} change(s) of session {session} unrestored; \
+                 Restore will try again",
+                summary.remaining
+            ),
+            None if summary.restored > 0 => {
+                log_info!(
+                    "recovery restored {} change(s) from earlier runs",
+                    summary.restored
+                );
+            }
+            None => {}
+        }
         let core = Core {
-            machine: SessionMachine::new(),
+            machine: SessionMachine::after_restart(journal.last_session_id(), unrestored),
             game: None,
             choosing_game: false,
             issues,
@@ -169,6 +205,8 @@ impl Shared {
         let shared = Self {
             core: Mutex::new(core),
             games: Mutex::new(games),
+            journal: Mutex::new(journal),
+            restorers,
             os_supported,
             trace_session,
             status_tx,
@@ -258,6 +296,11 @@ impl Shared {
     fn start(self: &Arc<Self>) -> Outcome {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
+        }
+        // Nothing may be changed without a durable record of the original
+        // state (OPTIMIZATION_SAFETY §6.1), so no journal means no session.
+        if lock(&self.journal).problem().is_some() {
+            return Outcome::Rejected(RejectReason::JournalUnavailable);
         }
         let session_id = {
             let mut core = self.lock();
@@ -381,8 +424,9 @@ impl Shared {
         // fully stopped before a new session can start one with the same
         // name. Dropping it also ends the follow task.
         drop(tracing);
-        // Modules will be restored here from the journal. None exist yet.
-        let all_restored = true;
+        // Everything the journal still lists is restored, not only this
+        // session's records: recovery after a crash may have left older ones.
+        let all_restored = self.restore_from_journal();
 
         let mut core = self.lock();
         core.game = None;
@@ -398,6 +442,21 @@ impl Shared {
     /// Refuses new sessions from now on (service stopping).
     fn close(&self) {
         self.lock().closing = true;
+    }
+
+    /// Restores every incomplete journal record. True if none are left.
+    fn restore_from_journal(&self) -> bool {
+        let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
+        let summary = lock(&self.journal).restore_incomplete(&refs);
+        if summary.remaining > 0 {
+            log_error!(
+                "{} change(s) could not be restored ({} failed, {} unknown to this version)",
+                summary.remaining,
+                summary.failed,
+                summary.unknown
+            );
+        }
+        summary.remaining == 0
     }
 
     fn set_game(&self, session_id: u64, game: Option<SessionGame>, choosing: bool) {
@@ -570,6 +629,12 @@ fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
     }
 }
 
+/// The restorers of every module that records changes in the journal. Each
+/// module adds its own here when it lands (GO-031 onwards).
+fn restorers() -> Vec<Box<dyn Restorer>> {
+    Vec::new()
+}
+
 fn create_instance(security: &mut SecurityDescriptor, first: bool) -> io::Result<NamedPipeServer> {
     let mut options = ServerOptions::new();
     // `first_pipe_instance` makes startup fail if another process already
@@ -595,10 +660,18 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
     let (games, games_issue) = GameStore::open(config.data_dir.as_deref());
     issues.extend(games_issue);
     log_info!("{} games in the game list", games.summaries().len());
+    let journal_dir = config.data_dir.as_deref().and_then(|dir| {
+        data_dir::prepare_private(&dir.join(journal::DIR_NAME))
+            .inspect_err(|err| log_error!("recovery journal folder unusable: {err}"))
+            .ok()
+    });
+    let journal = Journal::open(journal_dir.as_deref());
     let shared = Arc::new(Shared::new(
         os_supported,
         Some(config.trace_session),
         games,
+        journal,
+        restorers(),
         issues,
     ));
 
@@ -751,6 +824,10 @@ async fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::{ErrorInfo, NewRecord, Record, RestoreResult};
+    use optimizer_core::protocol::ModuleId;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const CLIENT: Client = Client {
         id: 1,
@@ -785,9 +862,193 @@ mod tests {
         assert_eq!(s.lock().machine.state(), SessionState::Active);
     }
 
+    /// A usable journal that has never recorded anything: its folder does not
+    /// exist, which `Journal::open` treats as an empty journal.
+    fn empty_journal() -> Journal {
+        Journal::open(Some(Path::new(r"C:\go-server-test-no-such-folder")))
+    }
+
     fn shared(os_supported: bool) -> Arc<Shared> {
         let (games, _) = GameStore::open(None);
-        Arc::new(Shared::new(os_supported, None, games, BTreeSet::new()))
+        Arc::new(Shared::new(
+            os_supported,
+            None,
+            games,
+            empty_journal(),
+            Vec::new(),
+            BTreeSet::new(),
+        ))
+    }
+
+    fn shared_with(journal: Journal, restorers: Vec<Box<dyn Restorer>>) -> Arc<Shared> {
+        let (games, _) = GameStore::open(None);
+        Arc::new(Shared::new(
+            true,
+            None,
+            games,
+            journal,
+            restorers,
+            BTreeSet::new(),
+        ))
+    }
+
+    fn journal_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("go-server-journal-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn change(session_id: u64) -> NewRecord {
+        NewRecord {
+            session_id,
+            module: ModuleId::PowerScheme,
+            operation: "set_text".into(),
+            target: serde_json::json!({}),
+            original: serde_json::json!({"text": "original"}),
+            desired: serde_json::json!({"text": "changed"}),
+        }
+    }
+
+    /// Restores when `works` is true, and fails like a busy target otherwise.
+    struct Flaky(Arc<AtomicBool>);
+
+    impl Restorer for Flaky {
+        fn handles(&self, record: &Record) -> bool {
+            record.operation == "set_text"
+        }
+
+        fn restore(&self, _record: &Record) -> RestoreResult {
+            if self.0.load(Ordering::SeqCst) {
+                RestoreResult::Restored
+            } else {
+                RestoreResult::Failed(ErrorInfo::new(Some(32), "in use"))
+            }
+        }
+    }
+
+    #[test]
+    fn no_session_starts_without_a_usable_journal() {
+        let (games, _) = GameStore::open(None);
+        let s = Arc::new(Shared::new(
+            true,
+            None,
+            games,
+            Journal::open(None),
+            Vec::new(),
+            BTreeSet::new(),
+        ));
+        assert_eq!(
+            s.status_tx.borrow().issues,
+            vec![ServiceIssue::JournalUnavailable]
+        );
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::Rejected(RejectReason::JournalUnavailable)
+        );
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+    }
+
+    #[test]
+    fn session_numbers_continue_after_a_restart() {
+        let dir = journal_dir("numbers");
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal.begin(change(7)).unwrap();
+        journal.mark_applied(id).unwrap();
+        journal.mark_restored(id).unwrap();
+
+        let s = shared_with(Journal::open(Some(&dir)), Vec::new());
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(s.lock().machine.session_id(), Some(8));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn changes_left_by_a_crash_are_restored_before_the_service_serves() {
+        let dir = journal_dir("recovered");
+        let mut journal = Journal::open(Some(&dir));
+        journal.begin(change(4)).unwrap();
+
+        let works = Arc::new(AtomicBool::new(true));
+        let s = shared_with(Journal::open(Some(&dir)), vec![Box::new(Flaky(works))]);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        assert_eq!(
+            lock(&s.journal).records()[0].status,
+            crate::journal::Status::Restored
+        );
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(s.lock().machine.session_id(), Some(5));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_recovery_needs_attention_and_stop_retries_it() {
+        let dir = journal_dir("retry");
+        let mut journal = Journal::open(Some(&dir));
+        journal.begin(change(9)).unwrap();
+
+        let works = Arc::new(AtomicBool::new(false));
+        let s = shared_with(
+            Journal::open(Some(&dir)),
+            vec![Box::new(Flaky(works.clone()))],
+        );
+        // Not restorable yet: the service starts, but asks for attention and
+        // refuses a new session.
+        assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+        assert_eq!(s.lock().machine.session_id(), Some(9));
+        assert_eq!(s.status_tx.borrow().state, SessionState::AttentionRequired);
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::Rejected(RejectReason::Busy)
+        );
+
+        // Restore while it still fails: stays in AttentionRequired.
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+
+        // The target is free now: Restore succeeds and sessions can start,
+        // with a number above the old one.
+        works.store(true, Ordering::SeqCst);
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(s.lock().machine.session_id(), Some(10));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_this_version_cannot_restore_is_kept_and_reported() {
+        let dir = journal_dir("unknown");
+        let mut journal = Journal::open(Some(&dir));
+        journal.begin(change(2)).unwrap();
+
+        let s = shared_with(Journal::open(Some(&dir)), Vec::new());
+        assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+        s.handle_test(&request(Command::StopSession));
+        assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+        assert_eq!(
+            lock(&s.journal).incomplete().count(),
+            1,
+            "the record is not dropped"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn request(command: Command) -> Request {
@@ -925,7 +1186,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (games, _) = GameStore::open(Some(&dir));
-        let s = Arc::new(Shared::new(true, None, games, BTreeSet::new()));
+        let s = Arc::new(Shared::new(
+            true,
+            None,
+            games,
+            empty_journal(),
+            Vec::new(),
+            BTreeSet::new(),
+        ));
         let mut rx = s.games_tx.subscribe();
 
         let add = |name: &str, exe: &str| Command::AddGame {

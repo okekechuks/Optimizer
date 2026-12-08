@@ -271,6 +271,9 @@ pub fn status_text(status: &ServiceStatus) -> String {
         CoreState::Idle if !status.os_supported => {
             "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
         }
+        CoreState::Idle if status.issues.contains(&ServiceIssue::JournalUnavailable) => {
+            journal_problem()
+        }
         CoreState::Idle => "Your system is ready for optimisation.",
         CoreState::Preparing => "Checking which optimisations can be applied.",
         CoreState::Active if status.modules.is_empty() => {
@@ -313,8 +316,13 @@ fn rejection_text(reason: &RejectReason) -> String {
             "The service and this app are different versions. Reinstall Game Optimizer.".into()
         }
         RejectReason::GamesUnavailable => "The game list is unavailable.".into(),
+        RejectReason::JournalUnavailable => journal_problem().into(),
         RejectReason::Invalid(text) => text.clone(),
     }
+}
+
+fn journal_problem() -> &'static str {
+    "Optimisation is unavailable because the recovery journal cannot be used. An administrator can check the journal folder in %ProgramData%\\GameOptimizer."
 }
 
 /// Why the game list cannot be used, if it cannot.
@@ -430,6 +438,14 @@ mod tests {
         assert!(status_text(&choosing).starts_with("Several games from your list are running."));
         s.issues = vec![ServiceIssue::DetectionUnavailable];
         assert!(status_text(&s).contains("Game detection is unavailable"));
+    }
+
+    #[test]
+    fn an_unusable_journal_is_explained_when_idle() {
+        let mut s = status(CoreState::Idle, true);
+        s.issues = vec![ServiceIssue::JournalUnavailable];
+        assert!(status_text(&s).contains("recovery journal"));
+        assert!(rejection_text(&RejectReason::JournalUnavailable).contains("recovery journal"));
     }
 
     #[test]

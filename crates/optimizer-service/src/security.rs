@@ -31,6 +31,11 @@ pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b
 pub const DATA_DIR_SDDL: &str =
     "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;0x1200a9;;;BU)";
 
+/// A private subfolder (the recovery journal): like the data folder but
+/// without access for Users, because it holds the original state of what the
+/// service changed.
+pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+
 pub struct SecurityDescriptor {
     descriptor: PSECURITY_DESCRIPTOR,
     attributes: SECURITY_ATTRIBUTES,
@@ -96,7 +101,7 @@ mod tests {
 
     #[test]
     fn descriptors_parse_and_have_a_dacl() {
-        for sddl in [PIPE_SDDL, DATA_DIR_SDDL] {
+        for sddl in [PIPE_SDDL, DATA_DIR_SDDL, PRIVATE_DIR_SDDL] {
             let sd = SecurityDescriptor::from_sddl(sddl).unwrap();
             assert!(!sd.dacl().unwrap().is_null(), "{sddl}");
         }
