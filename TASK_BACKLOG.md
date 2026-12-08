@@ -61,12 +61,12 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** repeated hide/restore works; tray icon is cleaned up on exit; hiding does not stop the service.
 
 ### GO-015 — Implement Windows Service skeleton
-- **Status:** Implemented (`crates/optimizer-service`, ADR-015): `install`, `uninstall` and `run` commands, plus SCM Stop and Pre-shutdown handling. Console mode is tested; install under the real SCM is pending an elevated test run.
+- **Status:** Implemented (`crates/optimizer-service`, ADR-015): `install`, `uninstall` and `run` commands, plus SCM Stop and Pre-shutdown handling. Verified on 8 December 2026 under the real SCM: install, config (LocalSystem, only `SeChangeNotifyPrivilege`, service SID, delayed auto-start, crash restart), and Stop with an active session restoring it in about 0.3 s. Not yet tested: Windows shutdown/Pre-shutdown, crash-restart, upgrade over a running install.
 - Add install/start/stop handling and service status reporting.
 - **Acceptance:** service starts/stops correctly and handles SCM shutdown callbacks.
 
 ### GO-016 — Implement secure Named Pipe IPC
-- **Status:** Implemented. Restrictive ACL, remote clients rejected, first-instance check, versioned typed messages (`optimizer-core::protocol`), 64 KiB frame limit and request IDs. Tested that an oversized frame drops only that client.
+- **Status:** Implemented. Restrictive ACL, remote clients rejected, first-instance check, versioned typed messages (`optimizer-core::protocol`), 64 KiB frame limit and request IDs. Verified against the installed service: a standard user can read/write the pipe but cannot create a competing instance (access denied), and the release UI accepts the real service's process. Not yet tested: the release UI rejecting an impostor pipe server.
 - Add ACLs, typed messages, protocol versioning, bounded frames, request IDs, and validation.
 - **Acceptance:** authorised UI can connect; unauthorised clients and malformed commands are rejected.
 
