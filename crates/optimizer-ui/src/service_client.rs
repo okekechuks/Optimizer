@@ -274,7 +274,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         // Without a data folder there is no journal folder either; the data
         // folder is what an administrator has to fix.
         CoreState::Idle if status.issues.contains(&ServiceIssue::DataFolderUnavailable) => {
-            "Optimisation is unavailable because the service could not secure its data folder. Reinstall the service as an administrator."
+            "Optimisation is unavailable because the service could not secure its data folder, so changes made by an earlier session may not have been restored. An administrator should fix the owner of %ProgramData%\\GameOptimizer and reinstall the service. Do not delete the folder: its journal subfolder holds the original settings."
         }
         CoreState::Idle if status.issues.contains(&ServiceIssue::JournalUnavailable) => {
             journal_problem()
@@ -289,7 +289,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         CoreState::AttentionRequired
             if status.issues.contains(&ServiceIssue::UnrestorableChanges) =>
         {
-            "Changes made by another version of Game Optimizer are still in effect, and this version cannot undo them. Restoring will not help. Install the version that made them, or ask an administrator to check the recovery journal in %ProgramData%\\GameOptimizer\\journal."
+            "Changes made by another version of Game Optimizer are still in effect, and this version cannot undo them. Install the version that made them, or ask an administrator to check the recovery journal in %ProgramData%\\GameOptimizer\\journal."
         }
         CoreState::AttentionRequired => {
             "Some changes could not be applied or restored. Select Restore settings to try again."
@@ -356,6 +356,7 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     ui.set_service_connected(true);
     ui.set_os_supported(status.os_supported);
     ui.set_session_state(ui_state(status.state));
+    ui.set_restore_blocked(status.issues.contains(&ServiceIssue::UnrestorableChanges));
     // Foreground context only while the service follows a game (ADR-018).
     let following = matches!(
         status.state,
@@ -472,10 +473,10 @@ mod tests {
             ServiceIssue::JournalUnavailable,
         ];
         let text = status_text(&s);
-        assert!(
-            text.contains("data folder") && !text.contains("journal"),
-            "{text}"
-        );
+        assert!(text.contains("data folder"), "{text}");
+        assert!(!text.contains("journal cannot be used"), "{text}");
+        // Deleting the folder would delete the record of the original state.
+        assert!(text.contains("Do not delete") && text.contains("may not have been restored"));
     }
 
     #[test]

@@ -178,8 +178,8 @@ pub enum ServiceIssue {
     /// The recovery journal cannot be used, so no session can start: nothing
     /// may be changed without a durable record of the original state.
     JournalUnavailable,
-    /// The journal lists changes that this version cannot undo (they were
-    /// made by another version). Restore cannot help; the version that made
+    /// Every change the journal still lists is one this version cannot undo
+    /// (made by another version). Restore cannot help; the version that made
     /// them, or an administrator, must deal with them.
     UnrestorableChanges,
 }

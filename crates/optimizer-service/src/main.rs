@@ -15,6 +15,7 @@ mod games;
 mod install;
 mod journal;
 mod log;
+mod operation;
 mod os_check;
 mod security;
 mod server;

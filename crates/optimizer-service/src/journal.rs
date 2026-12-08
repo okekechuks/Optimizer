@@ -520,7 +520,14 @@ impl Journal {
             let Some(record) = self.contents.records.iter().find(|r| r.id == id).cloned() else {
                 continue;
             };
-            let Some(restorer) = restorers.iter().find(|r| r.handles(&record)) else {
+            // A module this version does not know is never handed to a
+            // restorer, even one with an operation of the same name: its
+            // states may mean something else.
+            let restorer = record
+                .module
+                .known()
+                .and_then(|_| restorers.iter().find(|r| r.handles(&record)));
+            let Some(restorer) = restorer else {
                 log_warn!(
                     "journal record {id} ({} {}) cannot be restored by this version",
                     record.module,
@@ -672,7 +679,9 @@ fn validate(contents: &Contents) -> Result<(), String> {
             return Err(format!("record {} has too long an error text", record.id));
         }
     }
-    if contents.next_record_id > MAX_ID || contents.last_session_id > MAX_ID {
+    // Below the limit, so the next session number (one more) can still be
+    // recorded.
+    if contents.next_record_id > MAX_ID || contents.last_session_id >= MAX_ID {
         return Err("its record or session numbers are out of range".into());
     }
     if contents.records.len() > MAX_INCOMPLETE + KEEP_FINISHED {
@@ -710,6 +719,7 @@ fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
 fn replace(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let target = to;
     let (from, to) = (wide(from), wide(to));
     let mut attempt = 1;
     loop {
@@ -722,10 +732,13 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
             )
         };
         match moved {
+            // Access denied is also what a read-only file gives, which no
+            // amount of waiting fixes, so that is not retried.
             Err(err)
                 if attempt < REPLACE_ATTEMPTS
                     && (err.code() == ERROR_SHARING_VIOLATION.to_hresult()
-                        || err.code() == ERROR_ACCESS_DENIED.to_hresult()) =>
+                        || (err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                            && !read_only(target))) =>
             {
                 attempt += 1;
                 sleep(REPLACE_BACKOFF);
@@ -733,6 +746,10 @@ fn replace(from: &Path, to: &Path) -> io::Result<()> {
             other => return other.map_err(io::Error::from),
         }
     }
+}
+
+fn read_only(file: &Path) -> bool {
+    fs::metadata(file).is_ok_and(|m| m.permissions().readonly())
 }
 
 #[cfg(test)]
@@ -950,18 +967,19 @@ mod tests {
         let mut journal = Journal::open(Some(&dir));
         assert!(journal.problem().is_none(), "{:?}", journal.problem());
         assert_eq!(journal.records()[0].module.known(), None);
-        // Even a restorer that handles the operation must not touch it blindly:
-        // only the module's own restorer may, and none here knows the module.
-        struct ByModule;
-        impl Restorer for ByModule {
+        // A careless restorer that matches the operation name alone must
+        // still never see it: the journal keeps unknown modules from all
+        // restorers.
+        struct ByOperation;
+        impl Restorer for ByOperation {
             fn handles(&self, record: &Record) -> bool {
-                record.module.known() == Some(ModuleId::PowerScheme)
+                record.operation == "set_text"
             }
             fn restore(&self, _: &Record) -> RestoreResult {
                 panic!("must not be called");
             }
         }
-        let summary = journal.restore_incomplete(&[&ByModule]);
+        let summary = journal.restore_incomplete(&[&ByOperation]);
         assert_eq!((summary.unknown, summary.remaining), (1, 1));
         assert_eq!(fs::read_to_string(dir.join(FILE_NAME)).unwrap(), text);
         fs::remove_dir_all(&dir).unwrap();
@@ -970,8 +988,18 @@ mod tests {
     #[test]
     fn numbers_at_the_limit_are_refused_without_wrapping() {
         let dir = temp_dir("numbers");
+        // A session number at the limit could never be followed by another,
+        // so it is refused on load; one below it loads.
+        let at_limit = format!(
+            r#"{{"schema_version":1,"last_session_id":{MAX_ID},"next_record_id":1,"records":[]}}"#
+        );
+        fs::write(dir.join(FILE_NAME), &at_limit).unwrap();
+        let refused = Journal::open(Some(&dir));
+        assert!(refused.problem().unwrap().contains("out of range"));
+
+        let last = MAX_ID - 1;
         let text = format!(
-            r#"{{"schema_version":1,"last_session_id":{MAX_ID},"next_record_id":{MAX_ID},"records":[]}}"#
+            r#"{{"schema_version":1,"last_session_id":{last},"next_record_id":{MAX_ID},"records":[]}}"#
         );
         fs::write(dir.join(FILE_NAME), &text).unwrap();
         let mut journal = Journal::open(Some(&dir));
@@ -1003,7 +1031,7 @@ mod tests {
         };
         let record = |n: usize, status: Status| Record {
             id: MAX_ID - 1 - n as u64,
-            session_id: MAX_ID,
+            session_id: MAX_ID - 1,
             module: Module::Unknown("m".repeat(64)),
             operation: "o".repeat(64),
             target: heavy.clone(),
@@ -1021,7 +1049,7 @@ mod tests {
         records.extend((0..KEEP_FINISHED).map(|n| record(MAX_INCOMPLETE + n, Status::Restored)));
         let contents = Contents {
             schema_version: SCHEMA_VERSION,
-            last_session_id: MAX_ID,
+            last_session_id: MAX_ID - 1,
             next_record_id: MAX_ID,
             records,
         };
@@ -1055,7 +1083,8 @@ mod tests {
             .open(dir.join(FILE_NAME))
             .unwrap();
         let release = std::thread::spawn(move || {
-            sleep(Duration::from_millis(300));
+            // Well inside the retry budget, so a slow machine does not fail it.
+            sleep(Duration::from_millis(150));
             drop(held);
         });
         journal
@@ -1066,6 +1095,27 @@ mod tests {
             Journal::open(Some(&dir)).records()[0].status,
             Status::Applied
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_journal_fails_at_once_instead_of_being_retried() {
+        let dir = temp_dir("read-only");
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        let file = dir.join(FILE_NAME);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions.clone()).unwrap();
+
+        let started = std::time::Instant::now();
+        assert!(journal.mark_applied(id).is_err());
+        let took = started.elapsed();
+        assert!(took < REPLACE_BACKOFF * 4, "retried for {took:?}");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

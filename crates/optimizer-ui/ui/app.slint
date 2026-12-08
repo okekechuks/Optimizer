@@ -253,6 +253,9 @@ export component MainWindow inherits Window {
     in property <string> status-detail: "Connecting to the Game Optimizer service…";
     in property <bool> service-connected: false;
     in property <bool> os-supported: true;
+    // Every change left needs another version or an administrator, so the
+    // Restore button would do nothing.
+    in property <bool> restore-blocked: false;
     // Set while tray Exit waits for the service to restore the session.
     in-out property <bool> exit-pending: false;
 
@@ -308,7 +311,8 @@ export component MainWindow inherits Window {
     property <bool> needs-attention: root.session-state == SessionState.Attention;
     // The primary button only works when the service can act on it.
     property <bool> can-act: root.service-connected && !root.is-busy && !root.exit-pending
-        && (root.os-supported || root.session-state != SessionState.Idle);
+        && (root.os-supported || root.session-state != SessionState.Idle)
+        && !(root.needs-attention && root.restore-blocked);
     property <string> primary-label: root.session-state == SessionState.Active ? "STOP OPTIMISATION"
         : root.session-state == SessionState.Preparing ? "PREPARING…"
         : root.session-state == SessionState.Restoring ? "RESTORING…"

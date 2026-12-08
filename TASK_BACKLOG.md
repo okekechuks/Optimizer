@@ -132,6 +132,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-031 — Implement generic reversible-operation interface
 - Define prepare/apply/verify/restore/result contract for modules.
 - **Acceptance:** modules cannot apply changes without a durable recovery record.
+- **Status:** Implemented (`optimizer-service::operation`, ADR-020). Modules implement `read` and `write` per kind of change; `apply` and `OperationRestorer` drive the lifecycle. `write` needs a `Recorded` proof that only exists once the record is on disk. 12 unit tests with a fake target, including a check inside every write that the record is already on disk. No real module yet (GO-033).
 
 ### GO-032 — Implement protected-process classification
 - Add protected categories and reasons for skip decisions.

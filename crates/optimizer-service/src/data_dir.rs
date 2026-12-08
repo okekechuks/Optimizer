@@ -97,7 +97,9 @@ fn prepare_with(dir: &Path, sddl: &str) -> Result<PathBuf, String> {
     if !is_trusted_owner(&owner, &me) {
         return Err(format!(
             "{shown} is owned by {owner}, not by SYSTEM or Administrators; refusing to use it. \
-             An administrator should delete the folder and restart the service."
+             An administrator should make Administrators its owner \
+             (icacls \"{shown}\" /setowner *S-1-5-32-544) and restart the service. \
+             Do not delete it: a journal subfolder holds the original state of changes."
         ));
     }
 
@@ -141,7 +143,9 @@ pub fn check_file(file: &Path) -> Result<(), String> {
     let me = current_user_sid().map_err(|e| format!("cannot read this process's account: {e}"))?;
     if !is_trusted_owner(&owner, &me) {
         return Err(format!(
-            "{shown} is owned by {owner}, not by SYSTEM or Administrators; refusing to use it"
+            "{shown} is owned by {owner}, not by SYSTEM or Administrators; refusing to use it. \
+             If an administrator edited it, make Administrators its owner \
+             (icacls \"{shown}\" /setowner *S-1-5-32-544) and restart the service"
         ));
     }
     Ok(())

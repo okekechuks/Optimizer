@@ -181,7 +181,7 @@ impl Shared {
             let refs: Vec<&dyn Restorer> = restorers.iter().map(|r| r.as_ref()).collect();
             journal.restore_incomplete(&refs)
         };
-        if summary.unknown > 0 {
+        if only_unrestorable_left(&summary) {
             issues.insert(ServiceIssue::UnrestorableChanges);
         }
         let unrestored = (summary.remaining > 0)
@@ -442,7 +442,7 @@ impl Shared {
         core.game = None;
         core.choosing_game = false;
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
-        if summary.unknown > 0 {
+        if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
         } else {
             core.issues.remove(&ServiceIssue::UnrestorableChanges);
@@ -645,8 +645,16 @@ fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
     }
 }
 
-/// The restorers of every module that records changes in the journal. Each
-/// module adds its own here when it lands (GO-031 onwards).
+/// Everything left is a record no restorer here knows, so retrying cannot
+/// help. With a failure among them, Restore may still undo some.
+fn only_unrestorable_left(summary: &RestoreSummary) -> bool {
+    summary.unknown > 0 && summary.unknown == summary.remaining
+}
+
+/// The restorers of every operation a module can perform, one
+/// `operation::OperationRestorer` each, so recovery can undo any record
+/// without the module being active (ADR-020). Each module adds its own here
+/// when it lands (GO-033 onwards).
 fn restorers() -> Vec<Box<dyn Restorer>> {
     Vec::new()
 }
@@ -1088,6 +1096,11 @@ mod tests {
         let dir = journal_dir("retryable");
         let mut journal = Journal::open(Some(&dir));
         journal.begin(change(3)).unwrap();
+        // Alongside one that nobody here can undo: a retry still helps the
+        // first, so the UI must keep offering it.
+        let mut unknown = change(3);
+        unknown.operation = "unknown_here".into();
+        journal.begin(unknown).unwrap();
         let works = Arc::new(AtomicBool::new(false));
         let s = shared_with(Journal::open(Some(&dir)), vec![Box::new(Flaky(works))]);
         assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);

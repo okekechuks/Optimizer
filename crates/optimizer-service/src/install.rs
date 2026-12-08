@@ -91,6 +91,15 @@ pub fn install() -> Result<()> {
         Ok(service) => {
             println!("Updating the installed service...");
             stop_and_wait(&service)?;
+            // Not refused: the new version may well restore them at its
+            // start. But an older one may not know how (ADR-019).
+            if let Some(left) = unrestored_changes(&data.join(journal::DIR_NAME)) {
+                println!(
+                    "Note: {}. The new version restores them when it starts if it can; \
+                     if it cannot, it reports them and the version that made them is needed.",
+                    left.describe()
+                );
+            }
             copy_binary(&source, &dir, &target)?;
             service.change_config(&info)?;
             service
@@ -113,21 +122,41 @@ pub fn install() -> Result<()> {
     Ok(())
 }
 
+/// Why the recovery journal does not show a clean system.
+#[derive(Debug)]
+enum Left {
+    /// Records still to restore, described.
+    Changes(String),
+    /// It cannot be read, so it is not known.
+    Unreadable(String),
+}
+
+impl Left {
+    fn describe(&self) -> String {
+        match self {
+            Self::Changes(text) => text.clone(),
+            Self::Unreadable(problem) => format!(
+                "the recovery journal cannot be read ({problem}), so it is not known whether changes remain"
+            ),
+        }
+    }
+}
+
 /// What the recovery journal still lists after the service has stopped.
 /// `None` when nothing is left to restore.
-fn unrestored_changes(journal_dir: &Path) -> Option<String> {
+fn unrestored_changes(journal_dir: &Path) -> Option<Left> {
     let journal = Journal::open(Some(journal_dir));
     if let Some(problem) = journal.problem() {
-        return Some(format!(
-            "the recovery journal cannot be read ({problem}), so it is not known whether changes remain"
-        ));
+        return Some(Left::Unreadable(problem.to_owned()));
     }
     let count = journal.incomplete().count();
     (count > 0).then(|| {
         let session = journal
             .incomplete_session()
             .map_or(String::new(), |s| format!(" of session {s}"));
-        format!("{count} change(s){session} are still in the recovery journal")
+        Left::Changes(format!(
+            "{count} change(s){session} are still in the recovery journal"
+        ))
     })
 }
 
@@ -145,6 +174,7 @@ pub fn uninstall(force: bool) -> Result<()> {
         }
         Err(err) => return Err(err.into()),
     };
+    let was_running = service.query_status()?.current_state != ServiceState::Stopped;
     // Stopping restores any active session before removal.
     stop_and_wait(&service)?;
     // The service is what restores changes, so it must not be removed while
@@ -153,11 +183,15 @@ pub fn uninstall(force: bool) -> Result<()> {
     let journal_dir = data_dir::service_dir().join(journal::DIR_NAME);
     if let Some(left) = unrestored_changes(&journal_dir) {
         if !force {
-            // Running again, it retries the restore at every start.
-            let restarted = service.start::<&str>(&[]).is_ok();
+            // Running again, it retries the restore at every start. Only if
+            // it was running, and only if there is something it could retry.
+            let restarted = was_running
+                && matches!(left, Left::Changes(_))
+                && service.start::<&str>(&[]).is_ok();
             return Err(format!(
-                "not removed: {left}. Removing the service would leave them in place.{} \
+                "not removed: {}. Removing the service would leave them in place.{} \
                  Check {} and try again, or run uninstall --force to remove it anyway.",
+                left.describe(),
                 if restarted {
                     " The service was started again so that it retries the restore."
                 } else {
@@ -168,7 +202,8 @@ pub fn uninstall(force: bool) -> Result<()> {
             .into());
         }
         println!(
-            "Warning: {left}. Removing anyway (--force). Keep {}: it holds the original state of those changes.",
+            "Warning: {}. Removing anyway (--force). Keep {}: it holds the original state of those changes.",
+            left.describe(),
             journal_dir.display()
         );
     }
@@ -314,7 +349,11 @@ mod tests {
             })
             .unwrap();
         let left = unrestored_changes(&dir).expect("an unfinished record must be reported");
-        assert!(left.contains("1 change(s) of session 6"), "{left}");
+        assert!(matches!(left, Left::Changes(_)), "{left:?}");
+        assert!(
+            left.describe().contains("1 change(s) of session 6"),
+            "{left:?}"
+        );
 
         journal.mark_restored(id).unwrap();
         assert!(unrestored_changes(&dir).is_none());
@@ -322,7 +361,8 @@ mod tests {
         // An unreadable journal could hide changes, so it is not "clean".
         fs::write(dir.join(journal::FILE_NAME), "{ damaged").unwrap();
         let left = unrestored_changes(&dir).unwrap();
-        assert!(left.contains("cannot be read"), "{left}");
+        assert!(matches!(left, Left::Unreadable(_)), "{left:?}");
+        assert!(left.describe().contains("cannot be read"), "{left:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
