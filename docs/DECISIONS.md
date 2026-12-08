@@ -302,3 +302,22 @@ Record decisions here before implementation hardens them into code. Each entry s
   - The lists are maintained by hand. A new anti-cheat, launcher or peripheral service that is not listed is still protected when it runs from a Windows or vendor folder, uses an audio session, or is started by a game, but not otherwise. Users can add games and their dependencies in the profile file.
   - Running as the service (SYSTEM) will read more facts than the unelevated live test did, so fewer processes will be `Unverified` there. Not yet run as the service.
   - Facts are read per classification. A caller that classifies many processes should do so once per session start and again before each change, not cache across minutes.
+
+## ADR-022 — Process priority prototype
+
+- **Status:** Decided (8 December 2026); GO-033
+- **Date:** 8 December 2026
+- **Context:** The first module that changes another program's behaviour. OPTIMIZATION_SAFETY allows lowering the priority of a verified nonessential task, forbids Realtime, and requires the previous state to be recorded and restored. The backlog asks for narrowly scoped, explicitly approved targets only.
+- **Decision:**
+  - **One change, one direction.** The module sets Below Normal on a process that is at Normal. A process at any other class (Idle, Above Normal, High) had its priority set on purpose, by the user or the program, and is skipped. Idle is not used: it can starve a process completely. Raising a game to High is a separate decision, to be made after controlled tests (OPTIMIZATION_SAFETY §4).
+  - **Realtime is impossible, at every layer.** `PriorityClass` has five values and no Realtime. A journal record that names it cannot be read, so it is never restored. A process found at Realtime is reported as not one this module manages: applying skips it, restoring leaves it. The Windows constant appears once, to refuse it.
+  - **Two gates before anything is read or written.** The executable must be on an explicit approved list (by file name), and `process-engine` must not protect it (ADR-021). Either failing gives a skip with the reason, logged, and nothing is recorded.
+  - **Identity.** The target is the process ID and creation time. Every read and write opens the process and checks the creation time on that handle, so a reused ID is never touched, and checks it has not exited.
+  - **Lifecycle.** `lower_priority` calls `operation::apply` (ADR-020): original recorded, then set, then read back. `ProcessPriority` is registered with recovery in `server::restorers()`, so Stop, shutdown and the start-up recovery undo it even when the module is not active.
+  - **Restore does not guess.** If the process has ended, was changed by something else, or is now at Realtime, the record becomes `NotRestorable` with the reason and the process is left as it is.
+- **Not decided here:** which processes are approved (GO-035), and when `lower_priority` is called (Start and Stop wiring, GO-035 and GO-037). I/O priority and memory priority are separate changes and are not part of this module.
+- **Tested:** 8 tests on real child processes (copies of ping outside the Windows folder): lower, verify and restore; recovery after the service dies; a changed or ended process left alone; Above Normal, High and Idle left alone; unapproved, protected, this product and unidentified processes refused; a reused ID and a missing process never touched; Realtime unrepresentable, unparseable and refused.
+- **Consequences:**
+  - A program that sets its own priority later is not fought over: restore sees a class that is neither the original nor the one set, and leaves it.
+  - `ModuleId::ProcessPriority` is added without raising the protocol version, because nothing reports modules to the UI yet. The version must be raised when the service first sends module reports.
+  - Not yet run as the service (SYSTEM) on another user's process. The tests use processes of the same user.

@@ -49,8 +49,10 @@ impl Recorded {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpError {
-    /// The target does not exist, or is no longer the one that was recorded
-    /// (for a process: same PID, different creation time).
+    /// The target does not exist, is no longer the one that was recorded
+    /// (for a process: same PID, different creation time), or is in a state
+    /// this operation never touches (for a process: a priority class it does
+    /// not manage). Applying skips it; restoring leaves it as it is.
     Gone(String),
     /// Reading or writing failed.
     Failed(ErrorInfo),

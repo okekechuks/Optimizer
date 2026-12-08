@@ -17,6 +17,7 @@ mod journal;
 mod log;
 mod operation;
 mod os_check;
+mod priority;
 mod security;
 mod server;
 mod service_host;

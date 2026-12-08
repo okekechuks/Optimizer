@@ -33,7 +33,9 @@ use crate::data_dir;
 use crate::games::GameStore;
 use crate::journal::{self, Journal, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
+use crate::operation::OperationRestorer;
 use crate::os_check;
+use crate::priority::ProcessPriority;
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
 
 /// How long a session's game may be gone before the session is restored.
@@ -82,8 +84,8 @@ struct Shared {
     /// check it without waiting for a restore that holds the lock. An
     /// unusable journal is only looked at again when the service restarts.
     journal_usable: bool,
-    /// One per module, so recovery can undo what a module recorded even when
-    /// that module is not active (ADR-019). None exist yet.
+    /// One per module operation, so recovery can undo what a module recorded
+    /// even when that module is not active (ADR-019).
     restorers: Vec<Box<dyn Restorer>>,
     os_supported: bool,
     /// `None` turns process tracing off (unit tests).
@@ -654,9 +656,9 @@ fn only_unrestorable_left(summary: &RestoreSummary) -> bool {
 /// The restorers of every operation a module can perform, one
 /// `operation::OperationRestorer` each, so recovery can undo any record
 /// without the module being active (ADR-020). Each module adds its own here
-/// when it lands (GO-033 onwards).
+/// when it lands.
 fn restorers() -> Vec<Box<dyn Restorer>> {
-    Vec::new()
+    vec![Box::new(OperationRestorer(ProcessPriority))]
 }
 
 fn create_instance(security: &mut SecurityDescriptor, first: bool) -> io::Result<NamedPipeServer> {

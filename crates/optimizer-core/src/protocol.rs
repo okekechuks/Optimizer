@@ -199,12 +199,14 @@ pub struct ModuleReport {
     pub outcome: ModuleOutcome,
 }
 
-/// Optimisation modules. None are implemented yet; IDs are added here as
-/// each module lands so the UI can only ever show known modules.
+/// Optimisation modules. IDs are added here as each module lands so the UI
+/// can only ever show known modules. The service does not report modules to
+/// the UI yet; the protocol version is raised when it first does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModuleId {
     NetworkBlocklist,
+    ProcessPriority,
     ProcessEcoqos,
     PowerScheme,
 }

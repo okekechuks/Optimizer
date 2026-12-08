@@ -3336,6 +3336,7 @@ version = "0.1.0"
 dependencies = [
  "game-detection",
  "optimizer-core",
+ "process-engine",
  "serde",
  "serde_json",
  "tokio",
