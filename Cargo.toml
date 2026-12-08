@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/optimizer-ui"]
+members = ["crates/optimizer-core", "crates/optimizer-service", "crates/optimizer-ui"]
 
 [workspace.package]
 version = "0.1.0"

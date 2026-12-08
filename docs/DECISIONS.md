@@ -149,3 +149,20 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Date:** 8 December 2026
 - **Context:** GO-004 needs a licence decision placeholder.
 - **Decision:** Until a licence is chosen, the code is proprietary with all rights reserved, and no LICENSE file is added. Choose a licence before publishing the repository or distributing any binary. That choice must also fit the licences of dependencies. Slint is available under GPLv3, a royalty-free licence for desktop applications, or a paid commercial licence, so the Slint licence terms must be checked against the chosen distribution model.
+
+## ADR-015 — Service identity, start type and IPC trust
+
+- **Status:** Selected direction (GO-015/GO-016); revisit when M3/M4 features add privilege needs
+- **Date:** 8 December 2026
+- **Context:** PROJECT_GUIDELINE §6.3 says not to default to LocalSystem without proving it is needed. The planned features need administrator-level access: WFP filter management, the kernel-process ETW provider, changing other users' process QoS and priority, and switching the system power scheme. LocalService and NetworkService cannot do these.
+- **Decision:**
+  - Run as LocalSystem, but strip every privilege except those listed in `REQUIRED_PRIVILEGES` (`crates/optimizer-service/src/install.rs`). Today that is only `SeChangeNotifyPrivilege`. Each feature that needs another privilege adds it with a reason.
+  - Give the service its own unrestricted service SID (`NT SERVICE\GameOptimizerSvc`) for use in ACLs.
+  - Start type: automatic (delayed start). The service is idle until a UI connects.
+  - Restart after a crash (5 s, twice, then stop; the count resets after 24 h).
+  - Accept Stop and Pre-shutdown, with a 30 s pre-shutdown timeout. Both restore the active session before exiting.
+  - Install the binary to `%ProgramFiles%\GameOptimizer`. A SYSTEM service must not run from a user-writable folder.
+  - Pipe `\\.\pipe\GameOptimizer.Service.v1`: SYSTEM, Administrators and the owner get full access. Interactive users get read/write only, without the right to create pipe instances. Remote clients are rejected. The service creates the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so startup fails if another process already holds the name.
+  - Release builds of the UI only accept a pipe whose server process is the registered service (`GetNamedPipeServerProcessId` checked against the SCM). Debug builds skip this check so `game-optimizer-service run` works in a console.
+  - Messages: length-prefixed JSON, at most 64 KiB, with unknown fields and commands rejected. A malformed or oversized frame drops that client only.
+- **Consequences:** Any interactive user on the PC can start or stop a session. That is acceptable for a single-user gaming PC and should be reviewed if multi-user support matters. Identifying the calling user (pipe impersonation) can be added when per-user state exists. The service memory budget is still to be measured on the installed service.

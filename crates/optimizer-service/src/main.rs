@@ -1,0 +1,63 @@
+//! Game Optimizer Windows Service.
+//!
+//! Usage:
+//!   game-optimizer-service install    Copy to Program Files, register and start (administrator)
+//!   game-optimizer-service uninstall  Stop and remove the service (administrator)
+//!   game-optimizer-service run        Run in this console until Ctrl+C (development)
+//!   (no arguments)                    Started by the Service Control Manager
+
+mod install;
+mod log;
+mod os_check;
+mod pipe_security;
+mod server;
+mod service_host;
+
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+Game Optimizer service
+
+Usage:
+  game-optimizer-service install    Install to Program Files, register and start (run as administrator)
+  game-optimizer-service uninstall  Stop and remove the service (run as administrator)
+  game-optimizer-service run        Run in this console until Ctrl+C (development)";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("install") => install::install(),
+        Some("uninstall") => install::uninstall(),
+        Some("run") => run_console(),
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => Err(format!("unknown command '{other}'\n\n{USAGE}").into()),
+        None => service_host::run_dispatcher().map_err(|err| {
+            // Started by a person rather than by the SCM.
+            format!("{err}\n\nThis program runs as a Windows service.\n\n{USAGE}").into()
+        }),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_console() -> Result<(), Box<dyn std::error::Error>> {
+    log::init_console();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    println!(
+        "Serving on {} (Ctrl+C to stop)",
+        optimizer_core::protocol::PIPE_NAME
+    );
+    server::run(shutdown_rx, async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = shutdown_tx.send(true);
+    })?;
+    Ok(())
+}

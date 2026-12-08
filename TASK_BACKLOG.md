@@ -61,18 +61,22 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** repeated hide/restore works; tray icon is cleaned up on exit; hiding does not stop the service.
 
 ### GO-015 — Implement Windows Service skeleton
+- **Status:** Implemented (`crates/optimizer-service`, ADR-015): `install`, `uninstall` and `run` commands, plus SCM Stop and Pre-shutdown handling. Console mode is tested; install under the real SCM is pending an elevated test run.
 - Add install/start/stop handling and service status reporting.
 - **Acceptance:** service starts/stops correctly and handles SCM shutdown callbacks.
 
 ### GO-016 — Implement secure Named Pipe IPC
+- **Status:** Implemented. Restrictive ACL, remote clients rejected, first-instance check, versioned typed messages (`optimizer-core::protocol`), 64 KiB frame limit and request IDs. Tested that an oversized frame drops only that client.
 - Add ACLs, typed messages, protocol versioning, bounded frames, request IDs, and validation.
 - **Acceptance:** authorised UI can connect; unauthorised clients and malformed commands are rejected.
 
 ### GO-017 — Implement service/UI reconnect and health state
+- **Status:** Implemented. The UI shows Offline with controls disabled, reconnects with backoff (up to 10 s), and shows only service-reported state. Tested: UI killed and restarted mid-session, and service stopped.
 - Handle service unavailable, restart, and UI reconnection.
 - **Acceptance:** UI reports disconnected/reconnected states and does not falsely display successful operations.
 
 ### GO-018 — Implement optimisation session state machine
+- **Status:** Implemented in `optimizer-core::session` and owned by the service. Duplicate Start and Stop are tested. No modules are applied yet.
 - Add Idle, Preparing, Active, Restoring, and Attention Required states.
 - **Acceptance:** duplicate Start/Restore requests are safe and state transitions are unit-tested.
 
@@ -99,6 +103,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** foreground context does not replace ETW lifecycle tracking and handles access failures.
 
 ### GO-025 — Implement manual Start Optimisation request flow
+- **Status:** Start and Stop flow end to end through the service. Game context (GO-020 to GO-024) is not attached yet.
 - Connect home-page button to service session creation.
 - **Acceptance:** user action produces service-confirmed Preparing/Active/Failure states.
 

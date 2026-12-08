@@ -243,7 +243,11 @@ export component MainWindow inherits Window {
 
     // Session state (set by Rust from service-reported results)
     in property <SessionState> session-state: SessionState.Idle;
-    in property <string> status-detail: "Your system is ready for optimisation.";
+    in property <string> status-detail: "Connecting to the Game Optimizer service…";
+    in property <bool> service-connected: false;
+    in property <bool> os-supported: true;
+    // Set while tray Exit waits for the service to restore the session.
+    in-out property <bool> exit-pending: false;
 
     // View state
     in-out property <bool> show-settings: false;
@@ -285,6 +289,9 @@ export component MainWindow inherits Window {
     property <bool> is-busy: root.session-state == SessionState.Preparing
         || root.session-state == SessionState.Restoring;
     property <bool> needs-attention: root.session-state == SessionState.Attention;
+    // The primary button only works when the service can act on it.
+    property <bool> can-act: root.service-connected && !root.is-busy && !root.exit-pending
+        && (root.os-supported || root.session-state != SessionState.Idle);
     property <string> primary-label: root.session-state == SessionState.Active ? "STOP OPTIMISATION"
         : root.session-state == SessionState.Preparing ? "PREPARING…"
         : root.session-state == SessionState.Restoring ? "RESTORING…"
@@ -356,7 +363,8 @@ export component MainWindow inherits Window {
                             padding-left: 10px;
                             padding-right: 10px;
                             Text {
-                                text: root.session-state == SessionState.Active ? "ACTIVE"
+                                text: !root.service-connected ? "OFFLINE"
+                                    : root.session-state == SessionState.Active ? "ACTIVE"
                                     : root.session-state == SessionState.Preparing ? "STARTING"
                                     : root.session-state == SessionState.Restoring ? "RESTORING"
                                     : root.session-state == SessionState.Attention ? "ATTENTION"
@@ -423,7 +431,8 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             spacing: 6px;
                             Text {
-                                text: root.session-state == SessionState.Active ? "Console Mode Active"
+                                text: !root.service-connected ? "Service unavailable"
+                                    : root.session-state == SessionState.Active ? "Console Mode Active"
                                     : root.session-state == SessionState.Preparing ? "Preparing…"
                                     : root.session-state == SessionState.Restoring ? "Restoring settings…"
                                     : root.session-state == SessionState.Attention ? "Attention required"
@@ -444,7 +453,7 @@ export component MainWindow inherits Window {
                         Pressable {
                             height: 50px;
                             radius: 10px;
-                            enabled: !root.is-busy;
+                            enabled: root.can-act;
                             label: root.primary-label;
                             ring-color: root.text-primary;
                             activated => {
@@ -458,7 +467,7 @@ export component MainWindow inherits Window {
                             Rectangle {
                                 border-radius: 10px;
                                 background: root.needs-attention ? root.attention-amber : root.accent-primary;
-                                opacity: root.is-busy ? 0.6 : 1.0;
+                                opacity: root.can-act ? 1.0 : 0.5;
                                 animate background { duration: 180ms; }
                                 Text {
                                     text: root.primary-label;

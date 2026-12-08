@@ -1,13 +1,12 @@
 //! Game Optimizer UI / tray host.
 //!
 //! Standard-user process. Owns presentation, user preferences and the
-//! notification-area icon only. Privileged work belongs to the Windows
-//! Service (not yet implemented); until then a preview session backend
-//! drives the state machine without changing the system.
+//! notification-area icon only. Session state comes from the Windows
+//! Service over the named pipe; the UI only sends Start/Stop requests.
 
 #![windows_subsystem = "windows"]
 
-mod session;
+mod service_client;
 mod settings;
 mod single_instance;
 mod startup;
@@ -19,7 +18,9 @@ mod window;
 use std::cell::RefCell;
 use std::error::Error;
 use std::rc::Rc;
+use std::time::Duration;
 
+use optimizer_core::protocol::Command;
 use slint::{CloseRequestResponse, ComponentHandle};
 
 slint::include_modules!();
@@ -57,19 +58,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // Session control
-    let session = Rc::new(session::PreviewSession::new(ui.as_weak()));
+    // Session control: requests go to the service; state comes back from it.
+    let client = Rc::new(service_client::ServiceClient::spawn(ui.as_weak())?);
     ui.on_start_requested({
-        let session = session.clone();
-        move || session.start()
+        let client = client.clone();
+        move || client.send(Command::StartSession)
     });
     ui.on_stop_requested({
-        let session = session.clone();
-        move || session.stop(None)
+        let client = client.clone();
+        move || client.send(Command::StopSession)
     });
     ui.on_exit_requested({
-        let session = session.clone();
-        move || session.exit()
+        let client = client.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            request_exit(&ui, &client);
+        }
     });
 
     // Settings
@@ -136,4 +141,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+/// Tray Exit: if a session is active, ask the service to restore it and quit
+/// once it reports Idle. The service restores on its own even if the UI is
+/// gone, so a timeout only ends the UI host; it does not skip restoration.
+fn request_exit(ui: &MainWindow, client: &service_client::ServiceClient) {
+    let state = ui.get_session_state();
+    if !ui.get_service_connected() || state == SessionState::Idle {
+        let _ = slint::quit_event_loop();
+        return;
+    }
+    ui.set_exit_pending(true);
+    if matches!(state, SessionState::Active | SessionState::Attention) {
+        client.send(Command::StopSession);
+    }
+    slint::Timer::single_shot(Duration::from_secs(8), || {
+        let _ = slint::quit_event_loop();
+    });
 }

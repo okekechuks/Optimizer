@@ -1,7 +1,7 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M1 in progress: UI/tray host preview built; no Windows Service yet  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state). No optimisation modules yet, so a session changes nothing on the system.  
 **Last updated:** 7 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
@@ -85,13 +85,28 @@ This folder syncs with OneDrive. To keep the large `target` folder out of sync, 
 
 Run `game-optimizer.exe --minimized` to start in the tray only, as the startup entry does.
 
+The service:
+
+```powershell
+# Development: run in a console as your own user (no admin needed). Debug UI builds connect to it.
+target\debug\game-optimizer-service.exe run
+
+# Install as a real Windows service (administrator terminal). Copies the binary to Program Files.
+target\release\game-optimizer-service.exe install
+target\release\game-optimizer-service.exe uninstall
+```
+
+Release UI builds only connect to the installed service, not to a console instance (ADR-015).
+
 ## Repository layout
 
 ```text
+crates/optimizer-core/     Shared logic: IPC protocol, framing, session state machine
+crates/optimizer-service/  Windows Service: pipe server, session owner, install/uninstall
 crates/optimizer-ui/       UI and tray host (Slint)
   ui/app.slint             Main window layout from the approved draft
-  src/main.rs              Wiring: settings, telemetry, session, tray
-  src/session.rs           Preview session state machine (no system changes)
+  src/main.rs              Wiring: settings, telemetry, service client, tray
+  src/service_client.rs    Pipe client; shows only service-reported state
   src/telemetry.rs         CPU usage and RAM (real); temperatures and GPU pending
   src/tray.rs              Notification-area icon and Open/Exit menu
   src/startup.rs           Per-user Run key (--minimized)
