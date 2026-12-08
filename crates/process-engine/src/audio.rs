@@ -12,7 +12,7 @@ use std::io;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, eAll,
+    IAudioSessionManager2, IMMDeviceCollection, IMMDeviceEnumerator, MMDeviceEnumerator, eAll,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -55,9 +55,13 @@ impl AudioSessions {
     }
 }
 
-/// Lists audio sessions now. Fails if the audio system cannot be queried,
-/// which classification treats as "audio use unknown" and protects
-/// accordingly. A machine without audio devices gives an empty list.
+/// Lists audio sessions now. A machine without audio devices gives an empty
+/// list.
+///
+/// Fails as a whole if any device cannot be read, and says which: skipping
+/// that device would hide its sessions, and a program talking through it
+/// would then look silent. Classification treats a failure as "audio use
+/// unknown" and protects accordingly; the caller logs the error.
 pub fn sessions() -> io::Result<AudioSessions> {
     let _com = Com::init()?;
     let mut found = AudioSessions::default();
@@ -65,31 +69,61 @@ pub fn sessions() -> io::Result<AudioSessions> {
     // calls below, and every interface is released when dropped.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let devices = enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)?;
-        for index in 0..devices.GetCount()? {
-            let manager: IAudioSessionManager2 = devices.Item(index)?.Activate(CLSCTX_ALL, None)?;
-            let list = manager.GetSessionEnumerator()?;
-            for slot in 0..list.GetCount()? {
-                let control = list.GetSession(slot)?;
-                let state = control.GetState()?;
-                if state == AudioSessionStateExpired {
-                    continue;
-                }
-                let pid = control.cast::<IAudioSessionControl2>()?.GetProcessId()?;
-                // PID 0 is the system sounds session.
-                if pid != 0 {
-                    let state = if state == AudioSessionStateActive {
-                        AudioState::Active
-                    } else {
-                        AudioState::Idle
-                    };
-                    found.insert(pid, state);
-                }
-            }
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(context("opening the audio device list"))?;
+        let devices = enumerator
+            .EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)
+            .and_then(|devices| Ok((devices.GetCount()?, devices)))
+            .map_err(context("listing audio devices"));
+        let (count, devices) = devices?;
+        for index in 0..count {
+            device_sessions(&devices, index, &mut found).map_err(context(format!(
+                "reading audio device {} of {count}",
+                index + 1
+            )))?;
         }
     }
     Ok(found)
+}
+
+/// Turns a COM error into one that says what was being done.
+fn context(what: impl Into<String>) -> impl FnOnce(windows::core::Error) -> io::Error {
+    let what = what.into();
+    move |e| io::Error::other(format!("{what}: {e}"))
+}
+
+/// Adds the sessions of one device.
+///
+/// # Safety
+/// COM must be initialised on this thread.
+unsafe fn device_sessions(
+    devices: &IMMDeviceCollection,
+    index: u32,
+    found: &mut AudioSessions,
+) -> windows::core::Result<()> {
+    // SAFETY: the caller keeps COM initialised.
+    unsafe {
+        let manager: IAudioSessionManager2 = devices.Item(index)?.Activate(CLSCTX_ALL, None)?;
+        let list = manager.GetSessionEnumerator()?;
+        for slot in 0..list.GetCount()? {
+            let control = list.GetSession(slot)?;
+            let state = control.GetState()?;
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let pid = control.cast::<IAudioSessionControl2>()?.GetProcessId()?;
+            // PID 0 is the system sounds session.
+            if pid != 0 {
+                let state = if state == AudioSessionStateActive {
+                    AudioState::Active
+                } else {
+                    AudioState::Idle
+                };
+                found.insert(pid, state);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// COM for this thread, undone on drop if this call did it.

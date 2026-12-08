@@ -169,11 +169,13 @@ pub fn check(
     if !approved.contains(name) {
         return Err(Refusal::NotApproved(name.to_owned()));
     }
-    if let Classification::Protected(protection) = classify(process, facts, ctx) {
-        return Err(Refusal::Protected(protection));
-    }
+    // Before classification, which would also protect it, so this rule
+    // does not depend on the classifier.
     if !process.key.create_time_known() {
         return Err(Refusal::NoIdentity);
+    }
+    if let Classification::Protected(protection) = classify(process, facts, ctx) {
+        return Err(Refusal::Protected(protection));
     }
     Ok(Target {
         pid: process.key.pid,
@@ -195,7 +197,11 @@ pub fn lower_priority(
     let target = match check(process, facts, ctx, approved) {
         Ok(target) => target,
         Err(refusal) => {
-            log_info!("priority: skipped {name} ({}): {refusal}", process.key.pid);
+            // Most processes are simply not approved; logging each of them
+            // would fill the log on every session.
+            if !matches!(refusal, Refusal::NotApproved(_)) {
+                log_info!("priority: skipped {name} ({}): {refusal}", process.key.pid);
+            }
             return ApplyOutcome::Skipped(refusal.to_string());
         }
     };
@@ -352,7 +358,7 @@ mod tests {
     use crate::journal::Status;
     use crate::operation::OperationRestorer;
     use game_detection::{ProcessKey, ProcessTracker, ProfileSet, sys};
-    use process_engine::AudioSessions;
+    use process_engine::{AudioSessions, Foreground};
     use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
@@ -425,16 +431,22 @@ mod tests {
     }
 
     fn lower(journal: &mut Journal, info: &ProcessInfo, approved: &Approved) -> ApplyOutcome {
+        let snapshot = sys::snapshot().unwrap();
+        // The session being optimised is this test's own.
+        let user_session = snapshot
+            .iter()
+            .find(|p| p.key.pid == std::process::id())
+            .and_then(|p| p.session_id);
         let mut tracker = ProcessTracker::new();
-        tracker.reconcile(sys::snapshot().unwrap());
+        tracker.reconcile(snapshot);
         let profiles = ProfileSet::default();
         let audio = AudioSessions::default();
         let ctx = Context {
             profiles: &profiles,
             tracker: &tracker,
-            foreground: None,
+            foreground: Foreground::Nothing,
             own_pid: std::process::id(),
-            user_session: None,
+            user_session,
             audio: Some(&audio),
         };
         let facts = process_engine::probe(info);
@@ -615,21 +627,26 @@ mod tests {
         let outcome = lower(&mut journal, &sleeper.info(), &Approved::default());
         assert!(matches!(outcome, ApplyOutcome::Skipped(_)));
 
-        // Approved, but protected: this very process, and a Windows process.
+        // Approved, but protected: this very process, and the sleeper as if
+        // it ran from the Windows folder.
         let own = sys::snapshot()
             .unwrap()
             .into_iter()
             .find(|p| p.key.pid == std::process::id())
             .unwrap();
-        let windows = sys::snapshot()
-            .unwrap()
-            .into_iter()
-            .find(|p| p.file_name().eq_ignore_ascii_case("svchost.exe"))
-            .expect("svchost is running");
-        for info in [&own, &windows] {
+        let mut in_windows = sleeper.info();
+        let root = std::env::var("SystemRoot").unwrap();
+        in_windows.image = format!(r"{root}\System32\{}", sleeper.name);
+        for (info, expected) in [
+            (&own, "protected (Game Optimizer)"),
+            (
+                &in_windows,
+                "protected (Windows component): it runs from the Windows folder",
+            ),
+        ] {
             let outcome = lower(&mut journal, info, &Approved::new([info.file_name()]));
             assert!(
-                matches!(&outcome, ApplyOutcome::Skipped(why) if why.starts_with("protected")),
+                matches!(&outcome, ApplyOutcome::Skipped(why) if why.starts_with(expected)),
                 "{}: {outcome:?}",
                 info.file_name()
             );
@@ -639,7 +656,10 @@ mod tests {
         let mut nameless = sleeper.info();
         nameless.key = ProcessKey::new(nameless.key.pid, 0);
         let outcome = lower(&mut journal, &nameless, &Approved::new([&sleeper.name]));
-        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+        assert_eq!(
+            outcome,
+            ApplyOutcome::Skipped(Refusal::NoIdentity.to_string())
+        );
 
         assert_eq!(sleeper.class(), normal());
         assert!(journal.records().is_empty());

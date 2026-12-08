@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use game_detection::{ProcessTracker, ProfileSet, sys};
 use process_engine::path::ImagePath;
-use process_engine::{Category, Classification, Context, audio, classify, probe};
+use process_engine::{Category, Classification, Context, Foreground, audio, classify, probe};
 
 #[test]
 fn the_real_process_list_is_classified_safely() {
@@ -15,7 +15,9 @@ fn the_real_process_list_is_classified_safely() {
     let mut tracker = ProcessTracker::new();
     tracker.reconcile(processes.clone());
     let profiles = ProfileSet::default();
-    let sessions = audio::sessions().ok();
+    let sessions = audio::sessions()
+        .inspect_err(|e| eprintln!("audio sessions unavailable: {e}"))
+        .ok();
     let own_pid = std::process::id();
     let own_session = processes
         .iter()
@@ -24,7 +26,8 @@ fn the_real_process_list_is_classified_safely() {
     let ctx = Context {
         profiles: &profiles,
         tracker: &tracker,
-        foreground: None,
+        // The rules are under test, not the foreground check.
+        foreground: Foreground::Nothing,
         own_pid,
         user_session: own_session,
         audio: sessions.as_ref(),

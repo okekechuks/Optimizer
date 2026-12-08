@@ -232,6 +232,12 @@ const PREFIXES: &[(&str, Category)] = &[
     ("faceit", AntiCheat),
 ];
 
+/// File name endings (before `.exe`) that game builds use when they run
+/// under anti-cheat, such as `FortniteClient-Win64-Shipping_EAC_EOS.exe`.
+/// Such a client is guarded by its anti-cheat and is never touched, whether
+/// or not the game is in the user's list.
+const ANTI_CHEAT_SUFFIXES: &[&str] = &["_eac", "_eac_eos", "_be", "_battleye"];
+
 /// Vendor folders directly under `Program Files`, `Program Files (x86)` or
 /// `ProgramData` (lowercase).
 const VENDOR_FOLDERS: &[(&str, Category)] = &[
@@ -303,6 +309,14 @@ pub fn by_name(file: &str) -> Option<(Category, String)> {
     if let Some(&(name, category)) = NAMES.iter().find(|(name, _)| *name == file) {
         return Some((category, format!("{name} is on the protected list")));
     }
+    if let Some(stem) = file.strip_suffix(".exe")
+        && ANTI_CHEAT_SUFFIXES.iter().any(|s| stem.ends_with(s))
+    {
+        return Some((
+            AntiCheat,
+            format!("{file} is a game client run under anti-cheat"),
+        ));
+    }
     PREFIXES
         .iter()
         .find(|(prefix, _)| file.starts_with(prefix))
@@ -364,6 +378,9 @@ mod tests {
         for folder in ANTI_CHEAT_FOLDERS {
             assert_eq!(*folder, folder.to_lowercase());
         }
+        for suffix in ANTI_CHEAT_SUFFIXES {
+            assert!(suffix.starts_with('_') && *suffix == suffix.to_lowercase());
+        }
     }
 
     #[test]
@@ -377,6 +394,17 @@ mod tests {
         assert_eq!(by_name("gameinputredistservice.exe").unwrap().0, Input);
         assert_eq!(by_name("tabtip.exe").unwrap().0, Input);
         assert_eq!(by_name("xboxservice.exe").unwrap().0, Launcher);
+        for client in [
+            "fortniteclient-win64-shipping_eac_eos.exe",
+            "fortniteclient-win64-shipping_eac.exe",
+            "game_be.exe",
+            "game_battleye.exe",
+        ] {
+            assert_eq!(by_name(client).unwrap().0, AntiCheat, "{client}");
+        }
+        // Only as the ending of the name.
+        assert!(by_name("game_beta.exe").is_none());
+        assert!(by_name("eac_tool_x.exe").is_none());
         assert!(by_name("notepad.exe").is_none());
         assert!(by_name("").is_none());
     }

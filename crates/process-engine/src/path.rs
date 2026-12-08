@@ -5,6 +5,10 @@
 //! session manager, `\SystemRoot\...`. All of them reduce to the folder
 //! names below the volume, lowercase, so rules do not depend on the form.
 
+use std::sync::OnceLock;
+
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
 /// An image path split into what rules look at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImagePath {
@@ -44,7 +48,7 @@ impl ImagePath {
             let volume = if folders.get(1) == Some(&"mup") { 4 } else { 2 };
             folders.drain(..folders.len().min(volume));
         } else if folders.first() == Some(&"systemroot") {
-            folders[0] = "windows";
+            folders.splice(0..1, system_root().iter().map(String::as_str));
         }
         Self {
             folders: folders.into_iter().map(str::to_owned).collect(),
@@ -53,9 +57,12 @@ impl ImagePath {
         }
     }
 
-    /// Directly below the Windows folder or in it.
+    /// In the Windows folder or below it. That is the folder this Windows
+    /// runs from, whatever it is called, and also any top-level folder named
+    /// `Windows` on any volume, which can only protect more.
     pub fn in_windows_folder(&self) -> bool {
-        self.folders.first().is_some_and(|f| f == "windows")
+        self.folders.starts_with(system_root())
+            || self.folders.first().is_some_and(|f| f == "windows")
     }
 
     /// Whether any folder is named `name`.
@@ -77,6 +84,26 @@ impl ImagePath {
         let below = self.folders.get(root + 2).map(String::as_str);
         Some((vendor, below))
     }
+}
+
+/// The folders of the Windows folder below its volume, lowercase: usually
+/// `["windows"]`. Read once from Windows, not from the environment.
+pub fn system_root() -> &'static [String] {
+    static ROOT: OnceLock<Vec<String>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let mut buffer = [0u16; 512];
+        // SAFETY: the buffer and its length are passed together.
+        let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) } as usize;
+        let folders = (len > 0 && len < buffer.len())
+            .then(|| String::from_utf16_lossy(&buffer[..len]))
+            .map(|root| ImagePath::parse(&format!(r"{root}\x")).folders)
+            .unwrap_or_default();
+        if folders.is_empty() {
+            vec!["windows".to_owned()]
+        } else {
+            folders
+        }
+    })
 }
 
 fn is_drive(part: &str) -> bool {
@@ -152,6 +179,19 @@ mod tests {
             ImagePath::parse(r"C:\Program Files\x.exe").vendor_folder(),
             None
         );
+    }
+
+    #[test]
+    fn the_real_windows_folder_is_recognised() {
+        let root = system_root();
+        assert!(!root.is_empty());
+        let from_env = std::env::var("SystemRoot").unwrap();
+        assert_eq!(ImagePath::parse(&format!(r"{from_env}\x")).folders, root);
+        let inside = ImagePath::parse(&format!(r"{from_env}\System32\x.exe"));
+        assert!(inside.in_windows_folder());
+        let session_manager = ImagePath::parse(r"\SystemRoot\System32\smss.exe");
+        assert!(session_manager.in_windows_folder());
+        assert!(session_manager.folders.starts_with(root));
     }
 
     #[test]

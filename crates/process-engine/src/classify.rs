@@ -4,21 +4,25 @@
 //! needed to judge it was read and nothing protects it. Anything that could
 //! not be checked is protected as `Unverified`, with what was missing.
 //!
-//! Checks run in this order, and the first that matches gives the reason:
+//! Checks run in this order, and the first that matches gives the reason.
+//! Every critical check comes before the user's game list, so listing a
+//! system component as a game or dependency never makes its protection
+//! weaker:
 //!
 //! 1. Game Optimizer's own programs.
-//! 2. The user's game list: games, and each profile's listed dependencies.
-//! 3. Protected names (security, audio, display, input, networking,
-//!    storage, drivers, anti-cheat, launchers).
-//! 4. Protected folders (vendor program folders, anti-cheat folders).
-//! 5. The Windows folder and the kernel's pseudo-processes.
-//! 6. What Windows says: critical processes and protected processes.
-//! 7. System and service accounts, and the services session.
+//! 2. Protected names and folders whose category is critical (security,
+//!    audio, display, input, networking, storage, drivers, anti-cheat).
+//! 3. The Windows folder and the kernel's pseudo-processes.
+//! 4. What Windows says: critical processes and protected processes.
+//! 5. System and service accounts, and the services session.
+//! 6. The user's game list: games, and each profile's listed dependencies.
+//! 7. Protected names whose category is not critical (launchers).
 //! 8. Programs started by a running game.
 //! 9. Another Windows session than the one being optimised.
 //! 10. The program in the foreground.
 //! 11. Programs with an audio session.
-//! 12. Anything that could not be verified.
+//! 12. Anything that could not be verified, including the context: which
+//!     session is being optimised, and which program is in the foreground.
 
 use game_detection::{DependencyRole, Listed, ProcessInfo, ProcessKey, ProcessTracker, ProfileSet};
 
@@ -40,16 +44,27 @@ const PSEUDO_PROCESSES: &[&str] = &[
     "system idle process",
 ];
 
+/// The program the user is working in, as far as is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Foreground {
+    /// Not reported, or not confirmed: every process is unverified.
+    Unknown,
+    /// Known to be no process that could be a target (the desktop, the lock
+    /// screen, or a window of another session).
+    Nothing,
+    /// This process, from the foreground check (ADR-018).
+    Process(ProcessKey),
+}
+
 /// What is known about the machine and the session being optimised.
 pub struct Context<'a> {
     pub profiles: &'a ProfileSet,
     pub tracker: &'a ProcessTracker,
-    /// The process the user is working in, from the foreground check
-    /// (ADR-018).
-    pub foreground: Option<ProcessKey>,
+    pub foreground: Foreground,
     /// This process, so it is never a target even under another name.
     pub own_pid: u32,
-    /// The Windows session being optimised, when known.
+    /// The Windows session being optimised. `None` leaves every process
+    /// unverified: without it, another user's programs cannot be told apart.
     pub user_session: Option<u32>,
     /// Audio sessions, or `None` if they could not be listed.
     pub audio: Option<&'a AudioSessions>,
@@ -72,14 +87,11 @@ fn protection(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Option
     if process.key.pid == ctx.own_pid {
         return protect(Category::Product, "this is Game Optimizer itself".into());
     }
-    if let Some(found) = listed(ctx.profiles, name) {
-        return Some(found);
-    }
-    if let Some((category, detail)) = rules::by_name(name) {
-        return protect(category, detail);
-    }
-    if let Some((category, detail)) = rules::by_folder(&path) {
-        return protect(category, detail);
+    let rule = rules::by_name(name).or_else(|| rules::by_folder(&path));
+    if let Some((category, detail)) = &rule
+        && category.critical()
+    {
+        return protect(*category, detail.clone());
     }
     if path.in_windows_folder() {
         return protect(
@@ -117,6 +129,12 @@ fn protection(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Option
             "it runs as a Windows system or service account".into(),
         );
     }
+    if let Some(found) = listed(ctx.profiles, name) {
+        return Some(found);
+    }
+    if let Some((category, detail)) = rule {
+        return protect(category, detail);
+    }
     if let Some(game) = started_by_game(process, ctx) {
         return protect(
             Category::GameDependency,
@@ -131,7 +149,7 @@ fn protection(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Option
             format!("it runs in Windows session {session}, not {user}"),
         );
     }
-    if ctx.foreground == Some(process.key) {
+    if ctx.foreground == Foreground::Process(process.key) {
         return protect(
             Category::Foreground,
             "it is the program in use right now".into(),
@@ -169,6 +187,10 @@ fn unverified(
         "whether Windows protects it"
     } else if ctx.audio.is_none() {
         "which programs use audio"
+    } else if ctx.user_session.is_none() {
+        "which Windows session is being optimised"
+    } else if ctx.foreground == Foreground::Unknown {
+        "which program is in use"
     } else {
         return None;
     };
@@ -270,7 +292,7 @@ mod tests {
         profiles: ProfileSet,
         tracker: ProcessTracker,
         audio: Option<AudioSessions>,
-        foreground: Option<ProcessKey>,
+        foreground: Foreground,
         user_session: Option<u32>,
     }
 
@@ -280,7 +302,7 @@ mod tests {
                 profiles: profiles(),
                 tracker: ProcessTracker::new(),
                 audio: Some(AudioSessions::default()),
-                foreground: None,
+                foreground: Foreground::Nothing,
                 user_session: Some(1),
             }
         }
@@ -413,14 +435,12 @@ mod tests {
     fn context_protects_the_foreground_other_sessions_and_audio_users() {
         let mut world = World::new();
         let p = app(100, FIREFOX);
-        world.foreground = Some(p.key);
+        world.foreground = Foreground::Process(p.key);
         assert_eq!(world.category(&p), Some(Category::Foreground));
-        world.foreground = None;
+        world.foreground = Foreground::Nothing;
 
         let other = info(101, 1_101, 4, Some(3), FIREFOX);
         assert_eq!(world.category(&other), Some(Category::OtherSession));
-        world.user_session = None; // not known which session is being optimised
-        assert_eq!(world.category(&other), None);
 
         let mut audio = AudioSessions::default();
         audio.insert(100, AudioState::Idle);
@@ -487,13 +507,67 @@ mod tests {
             assert!(p.detail.contains(missing), "{p}");
             assert!(!p.critical());
         }
+        // Missing context fails closed too.
+        let missing = |world: &World| {
+            world
+                .classify(&app(100, FIREFOX), &Facts::ordinary())
+                .protection()
+                .map(|p| (p.category, p.detail.clone()))
+        };
+        world.foreground = Foreground::Unknown;
+        let (category, detail) = missing(&world).expect("unknown foreground");
+        assert_eq!(category, Category::Unverified);
+        assert!(detail.contains("which program is in use"), "{detail}");
+        world.foreground = Foreground::Nothing;
+        world.user_session = None;
+        let (category, detail) = missing(&world).expect("unknown session");
+        assert_eq!(category, Category::Unverified);
+        assert!(detail.contains("which Windows session"), "{detail}");
+        // Another session's program, when the session being optimised is
+        // not known, is protected as well.
+        let other = info(101, 1_101, 4, Some(3), FIREFOX);
+        assert!(world.classify(&other, &Facts::ordinary()).is_protected());
+        world.user_session = Some(1);
         world.audio = None;
-        let p = world.classify(&app(100, FIREFOX), &Facts::ordinary());
-        assert!(
-            p.protection()
-                .unwrap()
-                .detail
-                .contains("which programs use audio")
+        let (_, detail) = missing(&world).expect("unknown audio");
+        assert!(detail.contains("which programs use audio"), "{detail}");
+    }
+
+    #[test]
+    fn listing_a_system_component_as_a_game_does_not_weaken_its_protection() {
+        let world = World {
+            profiles: ProfileSet::from_json(
+                r#"{"schema_version":1,"profiles":[
+                    {"id":"a","display_name":"A","executables":["audiodg.exe"],
+                     "dependencies":[{"executable":"MsMpEng.exe","role":"other"},
+                                     {"executable":"steam.exe","role":"launcher"}]}]}"#,
+            )
+            .unwrap(),
+            ..World::new()
+        };
+        let category = |image: &str| world.category(&app(100, image));
+        assert_eq!(
+            category(r"C:\Program Files\Foo\audiodg.exe"),
+            Some(Category::Audio)
+        );
+        assert_eq!(
+            category(r"C:\Program Files\Foo\MsMpEng.exe"),
+            Some(Category::Security)
+        );
+        // Windows facts outrank the list as well.
+        let windows = app(100, r"C:\Windows\System32\audiodg.exe");
+        assert_eq!(world.category(&windows), Some(Category::Audio));
+        let critical = Facts {
+            critical: Some(true),
+            ..Facts::ordinary()
+        };
+        let p = world.classify(&app(100, r"D:\Games\other.exe"), &critical);
+        assert_eq!(p.protection().unwrap().category, Category::WindowsCore);
+        // A non-critical rule gives way to the list: a launcher listed as
+        // a dependency is that game's dependency.
+        assert_eq!(
+            category(r"C:\Program Files\Foo\steam.exe"),
+            Some(Category::GameDependency)
         );
     }
 

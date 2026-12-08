@@ -26,5 +26,5 @@ pub mod rules;
 
 pub use audio::{AudioSessions, AudioState};
 pub use category::{Category, Classification, Protection};
-pub use classify::{Context, classify};
+pub use classify::{Context, Foreground, classify};
 pub use facts::{Account, Facts, probe};
