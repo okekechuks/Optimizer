@@ -1,0 +1,278 @@
+# Development Task Backlog
+
+**Status:** Initial ordered backlog  
+**Rule:** Complete tasks in dependency order. Security, rollback, and measurement tasks are not optional cleanup.
+
+Each task has an ID, implementation intent, and acceptance criteria. Tasks may be split into smaller issues once the repository is created.
+
+## M0 — Product decisions and repository setup
+
+### GO-001 — Confirm v1 platform and minimum Windows version
+- Record the minimum Windows version and architecture(s) supported.
+- **Acceptance:** support matrix is documented and CI/test machines match it.
+- **Dependency:** none.
+
+### GO-002 — Review and approve the visual UI draft
+- **Status:** Done (ADR-010). Toggle conflicts are tracked in ADR-011.
+- Map the supplied mock-up to the UI specification.
+- Lock window dimensions, navigation, states, and theme options.
+- **Acceptance:** approved screen/state list and assets are recorded.
+- **Dependency:** UI draft from product owner.
+
+### GO-003 — Resolve open product decisions
+- Decide startup visibility, game auto-activation, first-release network mode, and Exit-while-active behaviour.
+- **Acceptance:** decisions recorded in `docs/DECISIONS.md`.
+- **Dependency:** GO-001, GO-002.
+
+### GO-004 — Create repository and documentation baseline
+- Add root README, docs, task backlog, licence decision placeholder, contribution notes, and issue templates.
+- **Acceptance:** a new contributor can understand the product and development workflow from the repository.
+
+### GO-005 — Establish Rust toolchain and CI
+- Pin Rust 2024 toolchain; add format, lint, test, and Windows build checks.
+- **Acceptance:** CI runs `cargo fmt --check`, Clippy, unit tests, and a Windows target build.
+
+## M1 — Native application foundation
+
+### GO-010 — Create Cargo workspace and crate boundaries
+- Create only the crates needed for the first vertical slice.
+- **Acceptance:** workspace builds on the selected Windows target; dependency direction is documented.
+
+### GO-011 — Implement structured logging
+- Add bounded structured logs with session/operation correlation.
+- **Acceptance:** logs record errors and state transitions without high idle I/O or unnecessary personal data.
+
+### GO-012 — Implement versioned configuration schema
+- Add defaults, validation, schema version, and migrations.
+- **Acceptance:** invalid settings are rejected safely; old schema migration is tested.
+
+### GO-013 — Build UI window shell
+- **Status:** Preview built (`crates/optimizer-ui`). Keyboard focus for custom controls is still missing.
+- Implement main window, layout containers, controls, and theme plumbing.
+- **Acceptance:** UI opens, resizes as designed, and does not use Electron/WebView runtime.
+
+### GO-014 — Implement notification-area icon and menu
+- **Status:** Implemented. Hide on X, single instance and zero CPU while hidden verified. Exit restores a preview session before quitting. Windows shutdown/sign-out behaviour is not yet tested, and final tray icon art is pending.
+- X hides the main window; tray Open restores it; tray Exit invokes deliberate shutdown.
+- **Acceptance:** repeated hide/restore works; tray icon is cleaned up on exit; hiding does not stop the service.
+
+### GO-015 — Implement Windows Service skeleton
+- Add install/start/stop handling and service status reporting.
+- **Acceptance:** service starts/stops correctly and handles SCM shutdown callbacks.
+
+### GO-016 — Implement secure Named Pipe IPC
+- Add ACLs, typed messages, protocol versioning, bounded frames, request IDs, and validation.
+- **Acceptance:** authorised UI can connect; unauthorised clients and malformed commands are rejected.
+
+### GO-017 — Implement service/UI reconnect and health state
+- Handle service unavailable, restart, and UI reconnection.
+- **Acceptance:** UI reports disconnected/reconnected states and does not falsely display successful operations.
+
+### GO-018 — Implement optimisation session state machine
+- Add Idle, Preparing, Active, Restoring, and Attention Required states.
+- **Acceptance:** duplicate Start/Restore requests are safe and state transitions are unit-tested.
+
+## M2 — Game and process awareness
+
+### GO-020 — Implement ETW process event collector
+- Subscribe to process start/stop events and handle session shutdown.
+- **Acceptance:** events include a validated process identity; ETW failure is reported cleanly.
+
+### GO-021 — Implement process snapshot/resynchronisation
+- Enumerate existing processes at service startup and after ETW event loss.
+- **Acceptance:** tracking state reconciles with the current process list.
+
+### GO-022 — Implement process identity and PID-reuse protection
+- Track PID together with creation identity/time and executable identity.
+- **Acceptance:** a reused PID cannot inherit the previous process's optimisation state.
+
+### GO-023 — Implement game profile model
+- Store game executable identity and optional launcher/anti-cheat/dependency associations.
+- **Acceptance:** profiles are versioned and validated; unknown dependencies are not automatically trusted.
+
+### GO-024 — Add foreground game context
+- Use foreground window/process information as a supporting detection signal.
+- **Acceptance:** foreground context does not replace ETW lifecycle tracking and handles access failures.
+
+### GO-025 — Implement manual Start Optimisation request flow
+- Connect home-page button to service session creation.
+- **Acceptance:** user action produces service-confirmed Preparing/Active/Failure states.
+
+## M3 — Recovery and safe resource controls
+
+### GO-030 — Implement durable recovery journal
+- Persist original state before every temporary change.
+- **Acceptance:** crash/restart tests recover incomplete records; writes are atomic and schema-versioned.
+
+### GO-031 — Implement generic reversible-operation interface
+- Define prepare/apply/verify/restore/result contract for modules.
+- **Acceptance:** modules cannot apply changes without a durable recovery record.
+
+### GO-032 — Implement protected-process classification
+- Add protected categories and reasons for skip decisions.
+- **Acceptance:** audio, security, display, input, networking, storage, driver, game and anti-cheat dependencies are protected by default.
+
+### GO-033 — Prototype process priority read/apply/restore
+- Implement only narrowly scoped, explicitly approved targets.
+- **Acceptance:** prior state is restored; Realtime is impossible through policy validation.
+
+### GO-034 — Prototype EcoQoS read/apply/restore
+- Use supported process power-throttling APIs for safe background targets.
+- **Acceptance:** QoS state is recorded/restored; no claim of guaranteed E-core placement.
+
+### GO-035 — Implement background-app policy model
+- Add allowlisted app actions and skip explanations.
+- **Acceptance:** no arbitrary process kill/suspend; every action is reversible or app-supported.
+
+### GO-036 — Implement power-scheme discovery and restore
+- Read current scheme, select approved alternative, and restore exact prior scheme.
+- **Acceptance:** scheme restoration works after normal stop and service restart; AC/battery context is considered.
+
+### GO-037 — Add active-session Stop/Restore UI control
+- Add a visible action while optimisation is active.
+- **Acceptance:** Stop initiates service restoration and UI remains in Restoring until confirmation.
+
+## M4 — Network engine
+
+### GO-040 — Create WFP provider/sublayer wrapper
+- Implement lifecycle and product-owned object identification.
+- **Acceptance:** only product-owned objects can be enumerated/removed by the module.
+
+### GO-041 — Implement WFP dynamic session manager
+- Use dynamic session objects for temporary rules.
+- **Acceptance:** closing the session releases test filters; crash tests verify cleanup.
+
+### GO-042 — Implement transactional filter application
+- Add/remove related rules in explicit transactions.
+- **Acceptance:** failed transaction leaves no partial active rule set.
+
+### GO-043 — Implement ALE application-identity matching
+- Build/test application-specific rules using supported identity data.
+- **Acceptance:** correct process identity is matched for IPv4/IPv6 connection scenarios in the supported matrix.
+
+### GO-044 — Implement Network Blocklist Mode
+- Restrict explicitly selected background applications only.
+- **Acceptance:** game connectivity and system networking remain intact in test profiles; failures are visible.
+
+### GO-045 — Implement exceptions and dependency profiles
+- Add user-approved launcher, anti-cheat, DNS/DHCP, voice/VPN, and game service exceptions as applicable.
+- **Acceptance:** unknown dependencies are surfaced rather than silently blocked.
+
+### GO-046 — Implement emergency network restore
+- Release the current product WFP dynamic session/rules.
+- **Acceptance:** one action restores normal product-managed network policy; unrelated firewall rules remain untouched.
+
+### GO-047 — Test WFP conflicts and third-party firewall coexistence
+- Exercise Windows Firewall and representative third-party products.
+- **Acceptance:** conflicts are detected/reported; the app does not disable another firewall.
+
+### GO-048 — Strict Allowlist feasibility and safety review
+- Evaluate shared service hosts, DNS/DHCP, launchers, anti-cheat, and failure modes.
+- **Acceptance:** written go/no-go decision; no strict mode ships without passing the review.
+
+## M5 — Monitoring and hardware
+
+### GO-050 — Implement system RAM telemetry
+- Read used/available/total memory.
+- **Acceptance:** values and units are verified; stale/unavailable status is handled.
+
+### GO-051 — Implement CPU utilisation telemetry
+- Add low-overhead CPU utilisation provider.
+- **Acceptance:** sample correctness and overhead are measured.
+
+### GO-052 — Evaluate CPU temperature providers
+- Test supported sensor methods on target hardware.
+- **Acceptance:** provider capability matrix and limitations are documented; unsupported sensors are handled honestly.
+
+### GO-053 — Implement GPU adapter discovery and utilisation
+- Support integrated and discrete adapter identification.
+- **Acceptance:** correct adapter attribution on hybrid graphics systems.
+
+### GO-054 — Evaluate GPU temperature providers
+- Select supported methods and document driver/vendor restrictions.
+- **Acceptance:** no false value when unavailable; provider failure does not affect other metrics.
+
+### GO-055 — Evaluate RAM temperature support
+- Determine if DIMM/module temperature can be read on supported hardware.
+- **Acceptance:** display only when a reliable supported sensor exists; otherwise show unavailable/omit.
+
+### GO-056 — Implement telemetry sampling coordinator
+- Coordinate sampling and stop unnecessary polling while idle.
+- **Acceptance:** CPU/memory overhead is measured and meets the agreed budget.
+
+### GO-057 — Evaluate optional GPU preference/vendor APIs
+- Review Windows graphics preference, NVAPI, ADL, license and packaging requirements.
+- **Acceptance:** written support decision; no overclocking/voltage control included.
+
+## M6 — UI integration and polish
+
+### GO-060 — Implement home-page status cards
+- Wire CPU/GPU/RAM telemetry and sensor availability.
+- **Acceptance:** loading, unavailable, stale and error states are readable.
+
+### GO-061 — Implement category side navigation
+- Add Network, Background Processes, and Hardware pages/sections.
+- **Acceptance:** navigation is keyboard accessible and consistent with approved mock-up.
+
+### GO-062 — Implement theme selector
+- **Status:** Implemented. Light/Dark/System are persisted to `%APPDATA%`. System mode re-reads the Windows setting each time the window is shown.
+- Add approved theme options and persistence.
+- **Acceptance:** theme applies without restarting service.
+
+### GO-063 — Implement launch-on-startup checkbox
+- **Status:** Implemented using the per-user Run key with `--minimized`. Registry errors are shown under the checkbox.
+- Register/remove UI startup entry for current user.
+- **Acceptance:** setting accurately reflects Windows registration; startup does not begin optimisation.
+
+### GO-064 — Implement tray startup behaviour
+- **Status:** Implemented. `--minimized` starts in the tray, and a named mutex prevents duplicate instances. A second launch currently exits instead of showing the existing window.
+- Start visible or silently in tray according to recorded decision.
+- **Acceptance:** repeated login/start does not create duplicate UI instances.
+
+### GO-065 — Implement user-facing optimisation report
+- Show applied, skipped, failed, and restored operations.
+- **Acceptance:** user can distinguish full success from partial success.
+
+## M7 — Verification and release
+
+### GO-070 — Build benchmark harness
+- Integrate PresentMon capture/analysis workflow for repeatable game tests.
+- **Acceptance:** benchmark instructions record machine, game, driver, power state, and test scenario.
+
+### GO-071 — Measure application overhead
+- Measure idle/active service and hidden UI/tray CPU/memory.
+- **Acceptance:** measured results and budgets are published; regression tests are repeatable.
+
+### GO-072 — Test optimisation benefit and regressions
+- Run repeated baseline/optimised trials.
+- **Acceptance:** report median FPS, 1% lows, frame-time distribution, temperatures and variance; no unsupported performance claim.
+
+### GO-073 — Test crash/reboot/recovery matrix
+- Kill UI, crash service, interrupt apply/restore, reboot mid-session.
+- **Acceptance:** WFP and non-WFP restoration behave according to the recovery design.
+
+### GO-074 — Test game and anti-cheat compatibility
+- Test representative games/launchers/anti-cheat combinations.
+- **Acceptance:** known issues and unsupported combinations are documented; no injection or bypass is used.
+
+### GO-075 — Installer and upgrade/uninstall
+- Package UI, service, assets, config migration and uninstall cleanup.
+- **Acceptance:** service install/upgrade/uninstall is clean; user settings policy is documented; product-owned filters are removed.
+
+### GO-076 — Code signing and release security review
+- Sign binaries/installer and verify release artifacts.
+- **Acceptance:** signature validation, dependency/license audit, and software bill of materials are complete.
+
+### GO-077 — Prepare v1 release documentation
+- User guide, known issues, recovery instructions, privacy notes, support/diagnostic instructions.
+- **Acceptance:** clean-machine install and first-session walkthrough succeeds.
+
+## Milestone exit gates
+
+- **M1:** UI can hide/restore from tray; service starts; secured IPC and session states work.
+- **M2:** game/process context is reliable enough for user-triggered sessions.
+- **M3:** reversible operation framework and crash recovery pass before broad system changes are added.
+- **M4:** conservative Blocklist Mode is reliable; strict mode remains disabled unless separately approved.
+- **M5:** telemetry is honest about unsupported sensors and has measured overhead.
+- **M6:** approved UI controls map to service-reported state.
+- **M7:** compatibility, performance, recovery, signing, and release checks pass.

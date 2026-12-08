@@ -1,0 +1,691 @@
+// Game Optimizer main window.
+// Layout follows the approved UI draft "Game Optimizer — UI Context & Template"
+// (760 x 480 compact window: top bar, left stage, right rail, settings view).
+// The UI only presents state; session state and status text are set by Rust
+// from service-reported results (see docs/ARCHITECTURE.md §3.8).
+
+import { CheckBox, Palette } from "std-widgets.slint";
+
+export enum ThemeMode { Light, Dark, System }
+
+// Mirrors docs/UI_SPEC.md §4 session states.
+export enum SessionState { Idle, Preparing, Active, Restoring, Attention }
+
+// One telemetry tile. `usage` is -1 when the value is not available;
+// `usage-text` then explains why instead of showing a made-up number.
+export struct MetricView {
+    value: string,
+    sub: string,
+    usage: int,
+    usage-text: string,
+}
+
+export struct SystemStats {
+    cpu: MetricView,
+    gpu: MetricView,
+    ram: MetricView,
+}
+
+component TelemetryCard inherits Rectangle {
+    in property <string> label;
+    in property <MetricView> metric;
+    in property <color> card-bg;
+    in property <color> border-col;
+    in property <color> text-main;
+    in property <color> text-muted;
+    in property <color> accent;
+
+    background: root.card-bg;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.border-col;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 6px;
+
+        Text {
+            text: root.label;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.8px;
+            color: root.text-muted;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: 4px;
+            Text {
+                text: root.metric.value;
+                font-size: 22px;
+                font-weight: 700;
+                color: root.text-main;
+            }
+            Text {
+                text: root.metric.sub;
+                font-size: 11px;
+                vertical-alignment: bottom;
+                color: root.text-muted;
+            }
+        }
+
+        // Compact usage bar
+        Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: root.border-col;
+            Rectangle {
+                x: 0;
+                width: root.metric.usage < 0 ? 0px : parent.width * clamp(root.metric.usage / 100, 0, 1);
+                height: parent.height;
+                border-radius: 2px;
+                background: root.accent;
+            }
+        }
+
+        Text {
+            text: root.metric.usage-text;
+            font-size: 11px;
+            color: root.text-muted;
+        }
+    }
+}
+
+component OptionToggle inherits Rectangle {
+    in property <string> title;
+    in-out property <bool> checked;
+    in property <color> text-main;
+    in property <color> accent;
+    in property <color> track-off;
+    callback toggled(bool);
+
+    height: 30px;
+
+    HorizontalLayout {
+        alignment: space-between;
+        Text {
+            text: root.title;
+            font-size: 12px;
+            vertical-alignment: center;
+            color: root.text-main;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            // Pill switch
+            TouchArea {
+                width: 36px;
+                height: 20px;
+                clicked => {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
+                Rectangle {
+                    border-radius: 10px;
+                    background: root.checked ? root.accent : root.track-off;
+                    animate background { duration: 150ms; }
+
+                    Rectangle {
+                        x: root.checked ? parent.width - self.width - 2px : 2px;
+                        y: 2px;
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 8px;
+                        background: #ffffff;
+                        animate x { duration: 150ms; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Right-rail category card. Its expanded toggles are supplied as children.
+component CategoryCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> selected;
+    in property <color> card-bg;
+    in property <color> border-col;
+    in property <color> text-main;
+    in property <color> text-muted;
+    in property <color> accent;
+    callback activated();
+
+    border-radius: 10px;
+    background: root.card-bg;
+    border-width: 1px;
+    border-color: root.selected ? root.accent : root.border-col;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        TouchArea {
+            height: 36px;
+            clicked => { root.activated(); }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.title;
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: root.text-main;
+                }
+                Text {
+                    text: root.subtitle;
+                    font-size: 11px;
+                    color: root.text-muted;
+                }
+            }
+        }
+
+        @children
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Game Optimizer";
+    width: 760px;
+    height: 480px;
+
+    // Session state (set by Rust from service-reported results)
+    in property <SessionState> session-state: SessionState.Idle;
+    in property <string> status-detail: "Your system is ready for optimisation.";
+
+    // View state
+    in-out property <bool> show-settings: false;
+    in-out property <int> selected-category: 0; // 0: Network, 1: Background, 2: Hardware
+    in-out property <ThemeMode> theme-mode: ThemeMode.Dark;
+    in property <bool> os-dark-mode: true;
+    in-out property <bool> launch-on-startup: false;
+    in property <string> settings-error: "";
+    // True while the window is shown; telemetry sampling only runs then.
+    in property <bool> window-shown: false;
+
+    // Individual optimisation toggles (UI only: not yet wired to the service).
+    // Toggles that conflict with the safety policy (ADR-011) default to off.
+    in-out property <bool> net-isolate-game: false;
+    in-out property <bool> net-disable-nagle: false;
+    in-out property <bool> net-max-adapter: false;
+
+    in-out property <bool> bg-pause-updates: true;
+    in-out property <bool> bg-ecoqos-apps: true;
+    in-out property <bool> bg-purge-standby: false;
+
+    in-out property <bool> hw-ultimate-power: false;
+    in-out property <bool> hw-high-perf-gpu: true;
+    in-out property <bool> hw-prevent-disk-sleep: false;
+
+    // Live hardware telemetry
+    in property <SystemStats> stats;
+
+    // Callbacks wired to Rust
+    callback start-requested();
+    callback stop-requested();
+    callback exit-requested();
+    callback sample-telemetry();
+    callback startup-setting-changed(bool);
+    callback theme-setting-changed(ThemeMode);
+
+    // Derived session presentation
+    property <bool> is-active: root.session-state == SessionState.Active;
+    property <bool> is-busy: root.session-state == SessionState.Preparing
+        || root.session-state == SessionState.Restoring;
+    property <bool> needs-attention: root.session-state == SessionState.Attention;
+
+    // Dynamic Theme Palette
+    property <bool> is-dark: root.theme-mode == ThemeMode.Dark
+        || (root.theme-mode == ThemeMode.System && root.os-dark-mode);
+
+    property <color> bg-window: is-dark ? #0e1116 : #f4f6f9;
+    property <color> bg-card: is-dark ? #161b22 : #ffffff;
+    property <color> bg-card-alt: is-dark ? #1c222b : #eef1f6;
+    property <color> border-subtle: is-dark ? #262d38 : #dce1e8;
+    property <color> text-primary: is-dark ? #f0f4f8 : #111827;
+    property <color> text-secondary: is-dark ? #8b949e : #5b6472;
+    property <color> active-green: #10b981;
+    property <color> attention-amber: #f59e0b;
+    property <color> accent-primary: root.is-active ? root.active-green : #3b82f6;
+    property <color> status-color: root.is-active ? root.active-green
+        : root.needs-attention ? root.attention-amber
+        : root.text-secondary;
+
+    // Keep std widgets (the Settings checkbox) in step with the app theme.
+    init => { Palette.color-scheme = root.is-dark ? ColorScheme.dark : ColorScheme.light; }
+    changed is-dark => { Palette.color-scheme = root.is-dark ? ColorScheme.dark : ColorScheme.light; }
+
+    // Telemetry sampling: stops entirely while the window is hidden.
+    Timer {
+        interval: 2s;
+        running: root.window-shown;
+        triggered => { root.sample-telemetry(); }
+    }
+
+    background: root.bg-window;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        // 1. TOP HEADER BAR
+        HorizontalLayout {
+            height: 36px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Game Optimizer";
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    color: root.text-primary;
+                }
+
+                // Status Pill
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 22px;
+                        min-width: 72px;
+                        border-radius: 11px;
+                        background: root.is-active ? #10b98126
+                            : root.needs-attention ? #f59e0b26
+                            : root.bg-card-alt;
+                        border-width: 1px;
+                        border-color: root.is-active || root.needs-attention ? root.status-color : root.border-subtle;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            Text {
+                                text: root.session-state == SessionState.Active ? "ACTIVE"
+                                    : root.session-state == SessionState.Preparing ? "STARTING"
+                                    : root.session-state == SessionState.Restoring ? "RESTORING"
+                                    : root.session-state == SessionState.Attention ? "ATTENTION"
+                                    : "IDLE";
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: root.status-color;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Settings Toggle Button
+            TouchArea {
+                width: 84px;
+                height: 32px;
+                clicked => { root.show-settings = !root.show-settings; }
+                Rectangle {
+                    border-radius: 8px;
+                    background: root.bg-card;
+                    border-width: 1px;
+                    border-color: root.border-subtle;
+                    Text {
+                        text: root.show-settings ? "← Back" : "Settings";
+                        font-size: 12px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: root.text-primary;
+                    }
+                }
+            }
+        }
+
+        // 2. HOME PAGE VIEW
+        if !root.show-settings : HorizontalLayout {
+            spacing: 16px;
+
+            // LEFT STAGE: Primary Trigger + Telemetry
+            VerticalLayout {
+                width: 430px;
+                spacing: 14px;
+
+                // Hero Optimisation Card
+                Rectangle {
+                    height: 220px;
+                    border-radius: 12px;
+                    background: root.bg-card;
+                    border-width: 1px;
+                    border-color: root.is-active ? #10b98180
+                        : root.needs-attention ? #f59e0b80
+                        : root.border-subtle;
+
+                    VerticalLayout {
+                        padding: 22px;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: root.session-state == SessionState.Active ? "Console Mode Active"
+                                    : root.session-state == SessionState.Preparing ? "Preparing…"
+                                    : root.session-state == SessionState.Restoring ? "Restoring settings…"
+                                    : root.session-state == SessionState.Attention ? "Attention required"
+                                    : "Ready to game?";
+                                font-size: 22px;
+                                font-weight: 700;
+                                color: root.text-primary;
+                            }
+                            Text {
+                                text: root.status-detail;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                                color: root.text-secondary;
+                            }
+                        }
+
+                        // Primary Action Button
+                        TouchArea {
+                            height: 50px;
+                            enabled: !root.is-busy;
+                            mouse-cursor: root.is-busy ? MouseCursor.default : MouseCursor.pointer;
+                            clicked => {
+                                if (root.session-state == SessionState.Idle) {
+                                    root.start-requested();
+                                } else {
+                                    // Active or Attention: restore settings.
+                                    root.stop-requested();
+                                }
+                            }
+                            Rectangle {
+                                border-radius: 10px;
+                                background: root.needs-attention ? root.attention-amber : root.accent-primary;
+                                opacity: root.is-busy ? 0.6 : 1.0;
+                                animate background { duration: 180ms; }
+                                Text {
+                                    text: root.session-state == SessionState.Active ? "STOP OPTIMISATION"
+                                        : root.session-state == SessionState.Preparing ? "PREPARING…"
+                                        : root.session-state == SessionState.Restoring ? "RESTORING…"
+                                        : root.session-state == SessionState.Attention ? "RESTORE SETTINGS"
+                                        : "START OPTIMISATION";
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    letter-spacing: 0.6px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: #ffffff;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // System Performance Strip
+                VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "SYSTEM PERFORMANCE";
+                        font-size: 11px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                        color: root.text-secondary;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        TelemetryCard {
+                            label: "CPU";
+                            metric: root.stats.cpu;
+                            card-bg: root.bg-card;
+                            border-col: root.border-subtle;
+                            text-main: root.text-primary;
+                            text-muted: root.text-secondary;
+                            accent: root.accent-primary;
+                        }
+                        TelemetryCard {
+                            label: "GPU";
+                            metric: root.stats.gpu;
+                            card-bg: root.bg-card;
+                            border-col: root.border-subtle;
+                            text-main: root.text-primary;
+                            text-muted: root.text-secondary;
+                            accent: root.accent-primary;
+                        }
+                        TelemetryCard {
+                            label: "RAM";
+                            metric: root.stats.ram;
+                            card-bg: root.bg-card;
+                            border-col: root.border-subtle;
+                            text-main: root.text-primary;
+                            text-muted: root.text-secondary;
+                            accent: root.accent-primary;
+                        }
+                    }
+                }
+            }
+
+            // RIGHT SIDE-RAIL: Optimisation Category Buttons + Inline Controls
+            VerticalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: "OPTIMISATION CONTROLS";
+                    font-size: 11px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                    color: root.text-secondary;
+                }
+
+                // Category 1: Network Optimisation
+                CategoryCard {
+                    title: "Network Optimisation";
+                    subtitle: "Restrict unnecessary network activity";
+                    selected: root.selected-category == 0;
+                    activated => { root.selected-category = 0; }
+                    card-bg: root.bg-card;
+                    border-col: root.border-subtle;
+                    text-main: root.text-primary;
+                    text-muted: root.text-secondary;
+                    accent: root.accent-primary;
+
+                    if root.selected-category == 0 : VerticalLayout {
+                        spacing: 4px;
+                        Rectangle { height: 1px; background: root.border-subtle; }
+                        OptionToggle {
+                            title: "Game-only internet isolation";
+                            checked <=> root.net-isolate-game;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                        OptionToggle {
+                            title: "Disable Nagle packet delay";
+                            checked <=> root.net-disable-nagle;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                        OptionToggle {
+                            title: "Adapter peak power mode";
+                            checked <=> root.net-max-adapter;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                    }
+                }
+
+                // Category 2: Background Processes
+                CategoryCard {
+                    title: "Background Processes";
+                    subtitle: "Reduce background resource usage";
+                    selected: root.selected-category == 1;
+                    activated => { root.selected-category = 1; }
+                    card-bg: root.bg-card;
+                    border-col: root.border-subtle;
+                    text-main: root.text-primary;
+                    text-muted: root.text-secondary;
+                    accent: root.accent-primary;
+
+                    if root.selected-category == 1 : VerticalLayout {
+                        spacing: 4px;
+                        Rectangle { height: 1px; background: root.border-subtle; }
+                        OptionToggle {
+                            title: "Pause Windows & app updates";
+                            checked <=> root.bg-pause-updates;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                        OptionToggle {
+                            title: "Throttle idle apps (EcoQoS)";
+                            checked <=> root.bg-ecoqos-apps;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                        OptionToggle {
+                            title: "Purge standby RAM on start";
+                            checked <=> root.bg-purge-standby;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                    }
+                }
+
+                // Category 3: Hardware Optimisation
+                CategoryCard {
+                    title: "Hardware Optimisation";
+                    subtitle: "Configure system resources for gaming";
+                    selected: root.selected-category == 2;
+                    activated => { root.selected-category = 2; }
+                    card-bg: root.bg-card;
+                    border-col: root.border-subtle;
+                    text-main: root.text-primary;
+                    text-muted: root.text-secondary;
+                    accent: root.accent-primary;
+
+                    if root.selected-category == 2 : VerticalLayout {
+                        spacing: 4px;
+                        Rectangle { height: 1px; background: root.border-subtle; }
+                        OptionToggle {
+                            title: "Ultimate Performance CPU plan";
+                            checked <=> root.hw-ultimate-power;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                        OptionToggle {
+                            title: "Force High-Performance GPU";
+                            checked <=> root.hw-high-perf-gpu;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                        OptionToggle {
+                            title: "Disable SSD/HDD sleep states";
+                            checked <=> root.hw-prevent-disk-sleep;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. SETTINGS VIEW (Minimalist 2-Option Screen)
+        if root.show-settings : Rectangle {
+            border-radius: 12px;
+            background: root.bg-card;
+            border-width: 1px;
+            border-color: root.border-subtle;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 24px;
+                alignment: start;
+
+                Text {
+                    text: "Settings";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: root.text-primary;
+                }
+
+                // Option 1: Appearance / Theme Selector
+                VerticalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: "Appearance";
+                        font-size: 14px;
+                        font-weight: 600;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: "Choose the application's visual theme.";
+                        font-size: 12px;
+                        color: root.text-secondary;
+                    }
+
+                    HorizontalLayout {
+                        width: 300px;
+                        height: 36px;
+                        spacing: 8px;
+
+                        for item in [
+                            { label: "Light", mode: ThemeMode.Light },
+                            { label: "Dark", mode: ThemeMode.Dark },
+                            { label: "System", mode: ThemeMode.System },
+                        ] : TouchArea {
+                            clicked => {
+                                root.theme-mode = item.mode;
+                                root.theme-setting-changed(item.mode);
+                            }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: root.theme-mode == item.mode ? root.accent-primary : root.bg-card-alt;
+                                border-width: 1px;
+                                border-color: root.theme-mode == item.mode ? root.accent-primary : root.border-subtle;
+                                Text {
+                                    text: item.label;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: root.theme-mode == item.mode ? #ffffff : root.text-primary;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: root.border-subtle; }
+
+                // Option 2: Launch on Startup Checkbox
+                VerticalLayout {
+                    spacing: 6px;
+                    CheckBox {
+                        text: "Launch on startup";
+                        checked <=> root.launch-on-startup;
+                        toggled => {
+                            root.startup-setting-changed(self.checked);
+                        }
+                    }
+                    Text {
+                        text: "Automatically start in the system tray when Windows starts.";
+                        font-size: 12px;
+                        color: root.text-secondary;
+                    }
+                }
+
+                // Errors from either setting (startup entry or theme save).
+                if root.settings-error != "" : Text {
+                    text: root.settings-error;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.attention-amber;
+                }
+            }
+        }
+    }
+}

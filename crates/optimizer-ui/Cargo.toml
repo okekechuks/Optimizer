@@ -1,0 +1,37 @@
+[package]
+name = "optimizer-ui"
+description = "Game Optimizer desktop UI and notification-area (tray) host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "game-optimizer"
+path = "src/main.rs"
+
+[dependencies]
+# Software renderer: no OpenGL/GPU context, keeps the hidden tray host small.
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "accessibility",
+    "raw-window-handle-06",
+] }
+raw-window-handle = "0.6"
+tray-icon = "0.28"
+winreg = "0.56"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = "1.19"
