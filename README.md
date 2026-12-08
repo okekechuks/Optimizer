@@ -1,7 +1,7 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 in progress: sessions follow a game from the user's game list and restore 30 s after it closes; foreground context (GO-024) is still to do. No optimisation modules yet, so a session changes nothing on the system.  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. No optimisation modules yet, so a session changes nothing on the system.  
 **Last updated:** 8 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
@@ -114,6 +114,7 @@ crates/optimizer-ui/       UI and tray host (Slint)
   src/main.rs              Wiring: settings, telemetry, service client, tray
   src/service_client.rs    Pipe client; shows only service-reported state
   src/file_dialog.rs       Windows file picker for Settings → Add game
+  src/foreground.rs        Foreground-window reports to the service during a session
   src/telemetry.rs         CPU usage and RAM (real); temperatures and GPU pending
   src/tray.rs              Notification-area icon and Open/Exit menu
   src/startup.rs           Per-user Run key (--minimized)

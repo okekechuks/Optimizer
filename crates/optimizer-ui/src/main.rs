@@ -7,6 +7,7 @@
 #![windows_subsystem = "windows"]
 
 mod file_dialog;
+mod foreground;
 mod service_client;
 mod settings;
 mod single_instance;
@@ -62,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Session control: requests go to the service; state comes back from it.
     let client = Rc::new(service_client::ServiceClient::spawn(ui.as_weak())?);
+    foreground::init(client.downgrade());
     ui.on_start_requested({
         let client = client.clone();
         move || client.send(Command::StartSession)

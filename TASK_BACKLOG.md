@@ -107,6 +107,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** profiles are versioned and validated; unknown dependencies are not automatically trusted.
 
 ### GO-024 — Add foreground game context
+- **Status:** Implemented (ADR-018). The UI reports the foreground process through an event hook during sessions. The service checks it against its process list and the UI's Windows session, uses it to choose between several running games, and marks whether the followed game is in the foreground. It never ends a session. Tested on the installed service with the release UI on a real desktop.
 - Use foreground window/process information as a supporting detection signal.
 - **Acceptance:** foreground context does not replace ETW lifecycle tracking and handles access failures.
 
@@ -115,7 +116,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
   - Start and Stop work end to end through the service.
   - A session follows a game from the game list, and Home shows which one. The session restores itself 30 s after the game closes (ADR-017).
   - Tested on the installed service: follow and restore, a returning game cancelling the restore, Stop during the wait, upgrade with an active session, and 20 rapid start/stop cycles.
-  - Foreground context (GO-024) is not attached yet.
+  - With several listed games running, the session follows the one brought to the foreground (GO-024, ADR-018).
 - Connect home-page button to service session creation.
 - **Acceptance:** user action produces service-confirmed Preparing/Active/Failure states.
 

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use game_detection::sys::{self, ProcessTrace, TraceEvent};
-use game_detection::{FollowedGame, GameFollower, ProcessTracker};
+use game_detection::{FollowedGame, ForegroundReport, GameFollower, ProcessTracker};
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
     Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
@@ -26,6 +26,8 @@ use optimizer_core::protocol::{
 use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, watch};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
 
 use crate::games::GameStore;
 use crate::log::{log_error, log_info, log_warn};
@@ -80,6 +82,8 @@ struct Shared {
 struct Core {
     machine: SessionMachine,
     game: Option<SessionGame>,
+    /// Several listed games run; waiting for one in the foreground.
+    choosing_game: bool,
     issues: BTreeSet<ServiceIssue>,
     /// Process tracing for the current session, while it works.
     tracing: Option<Tracing>,
@@ -92,6 +96,9 @@ struct Tracing {
     trace: ProcessTrace,
     /// Dropping it ends the session's follow task.
     _cancel: oneshot::Sender<()>,
+    /// The latest foreground report and the client that sent it (ADR-018).
+    /// A watch channel, so a burst of reports wakes the follow task once.
+    foreground: watch::Sender<Option<(u64, ForegroundReport)>>,
 }
 
 /// What the follow task needs, handed over when a session starts.
@@ -99,6 +106,17 @@ struct Follow {
     tracker: ProcessTracker,
     events: mpsc::UnboundedReceiver<TraceEvent>,
     cancel: oneshot::Receiver<()>,
+    foreground: watch::Receiver<Option<(u64, ForegroundReport)>>,
+}
+
+/// A connected pipe client.
+#[derive(Clone, Copy, Debug)]
+struct Client {
+    /// Unique for the life of the service.
+    id: u64,
+    /// The client's Windows session, read from the pipe by the kernel.
+    /// `None` if it could not be read.
+    session_id: Option<u32>,
 }
 
 /// Locks a mutex even if a panic poisoned it: a panic while holding a lock
@@ -127,6 +145,7 @@ fn session_game(game: &FollowedGame) -> SessionGame {
         id: game.id.clone(),
         display_name: game.display_name.clone(),
         running: game.running,
+        foreground: game.foreground,
     }
 }
 
@@ -140,6 +159,7 @@ impl Shared {
         let core = Core {
             machine: SessionMachine::new(),
             game: None,
+            choosing_game: false,
             issues,
             tracing: None,
             closing: false,
@@ -171,6 +191,7 @@ impl Shared {
             modules: Vec::new(),
             game: core.game.clone(),
             issues: core.issues.iter().copied().collect(),
+            choosing_game: core.choosing_game,
         }
     }
 
@@ -178,7 +199,7 @@ impl Shared {
         self.status_tx.send_replace(self.status(core));
     }
 
-    fn handle(self: &Arc<Self>, request: &Request) -> Outcome {
+    fn handle(self: &Arc<Self>, request: &Request, client: Client) -> Outcome {
         if request.protocol_version != PROTOCOL_VERSION {
             return Outcome::Rejected(RejectReason::UnsupportedProtocolVersion);
         }
@@ -191,6 +212,46 @@ impl Shared {
                 executable,
             } => self.add_game(display_name, executable),
             Command::RemoveGame { id } => self.remove_game(id),
+            Command::ReportForeground { pid, create_time } => {
+                self.report_foreground(client, *pid, *create_time)
+            }
+        }
+    }
+
+    /// Passes a UI's foreground report to the session's follow task, which
+    /// checks it against the process list (ADR-018). Ignored without a
+    /// session, without process tracing, or if the client's Windows session
+    /// is unknown.
+    fn report_foreground(&self, client: Client, pid: u32, create_time: u64) -> Outcome {
+        let Some(session_id) = client.session_id else {
+            return Outcome::NoChange;
+        };
+        let core = self.lock();
+        let Some(tracing) = &core.tracing else {
+            return Outcome::NoChange;
+        };
+        let report = ForegroundReport {
+            pid,
+            create_time,
+            session_id,
+        };
+        tracing.foreground.send_replace(Some((client.id, report)));
+        Outcome::Accepted
+    }
+
+    /// Forgets the foreground report of a client that disconnected.
+    fn client_gone(&self, client: Client) {
+        let core = self.lock();
+        if let Some(tracing) = &core.tracing {
+            tracing
+                .foreground
+                .send_if_modified(|current| match current {
+                    Some((id, _)) if *id == client.id => {
+                        *current = None;
+                        true
+                    }
+                    _ => false,
+                });
         }
     }
 
@@ -222,6 +283,7 @@ impl Shared {
             follower.update(
                 lock(&self.games).profiles(),
                 &follow.tracker,
+                None,
                 Instant::now(),
             );
         }
@@ -231,6 +293,7 @@ impl Shared {
 
         let mut core = self.lock();
         core.game = follower.game().map(session_game);
+        core.choosing_game = follower.choosing();
         let follow = match started {
             Ok(Some((tracing, follow))) => {
                 core.tracing = Some(tracing);
@@ -278,14 +341,17 @@ impl Shared {
         let mut tracker = ProcessTracker::new();
         tracker.reconcile(snapshot);
         let (cancel_tx, cancel) = oneshot::channel();
+        let (foreground_tx, foreground) = watch::channel(None);
         let tracing = Tracing {
             trace,
             _cancel: cancel_tx,
+            foreground: foreground_tx,
         };
         let follow = Follow {
             tracker,
             events,
             cancel,
+            foreground,
         };
         Ok(Some((tracing, follow)))
     }
@@ -320,6 +386,7 @@ impl Shared {
 
         let mut core = self.lock();
         core.game = None;
+        core.choosing_game = false;
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
         if core.machine.finish_stop(all_restored).is_ok() {
             log_info!("session {session_id}: {:?}", core.machine.state());
@@ -333,10 +400,11 @@ impl Shared {
         self.lock().closing = true;
     }
 
-    fn set_game(&self, session_id: u64, game: Option<SessionGame>) {
+    fn set_game(&self, session_id: u64, game: Option<SessionGame>, choosing: bool) {
         let mut core = self.lock();
         if core.follows(session_id) {
             core.game = game;
+            core.choosing_game = choosing;
             self.publish(&core);
         }
     }
@@ -399,6 +467,7 @@ async fn follow_game(
         mut tracker,
         mut events,
         mut cancel,
+        mut foreground,
     } = follow;
     let mut lost = shared.lost_count().unwrap_or(0);
     let mut lost_check = tokio::time::interval(LOST_CHECK_INTERVAL);
@@ -412,6 +481,13 @@ async fn follow_game(
             biased;
             _ = &mut cancel => return,
             _ = sleep_until(deadline) => {}
+            changed = foreground.changed() => {
+                // Closed only when the session's tracing is dropped, which
+                // also cancels this task.
+                if changed.is_err() {
+                    return;
+                }
+            }
             _ = lost_check.tick() => {
                 if let Some(now) = shared.lost_count() && now > lost {
                     lost = now;
@@ -442,9 +518,29 @@ async fn follow_game(
             }
         }
 
-        let update = follower.update(lock(&shared.games).profiles(), &tracker, Instant::now());
-        if update.changed {
-            shared.set_game(session_id, follower.game().map(session_game));
+        let foreground_key = foreground
+            .borrow_and_update()
+            .and_then(|(_, report)| report.resolve(&tracker));
+        let update = follower.update(
+            lock(&shared.games).profiles(),
+            &tracker,
+            foreground_key,
+            Instant::now(),
+        );
+        if update.chosen_by_foreground
+            && let Some(game) = follower.game()
+        {
+            log_info!(
+                "session {session_id}: following {} (in the foreground)",
+                game.display_name
+            );
+        }
+        if update.changed || update.choosing_changed {
+            shared.set_game(
+                session_id,
+                follower.game().map(session_game),
+                follower.choosing(),
+            );
         }
         if update.restore_due {
             let name = follower.game().map_or("", |g| g.display_name.as_str());
@@ -511,6 +607,7 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
         log_error!("cannot create pipe {PIPE_NAME}: {err}");
     })?;
 
+    let mut next_client_id = 1u64;
     while !*shutdown.borrow() {
         tokio::select! {
             connected = server.connect() => {
@@ -518,7 +615,12 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
                 let pipe = std::mem::replace(&mut server, next);
                 match connected {
                     Ok(()) => {
-                        tokio::spawn(handle_client(pipe, shared.clone(), shutdown.clone()));
+                        let client = Client {
+                            id: next_client_id,
+                            session_id: client_session(&pipe),
+                        };
+                        next_client_id += 1;
+                        tokio::spawn(handle_client(pipe, client, shared.clone(), shutdown.clone()));
                     }
                     Err(err) => log_warn!("client connection failed: {err}"),
                 }
@@ -551,8 +653,19 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
     Ok(())
 }
 
+/// The Windows session of the process at the other end of the pipe.
+fn client_session(pipe: &NamedPipeServer) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let mut session = 0u32;
+    // SAFETY: a valid, connected pipe handle; writes one u32.
+    unsafe { GetNamedPipeClientSessionId(HANDLE(pipe.as_raw_handle()), &mut session) }
+        .ok()
+        .map(|()| session)
+}
+
 async fn handle_client(
     pipe: NamedPipeServer,
+    client: Client,
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -597,7 +710,7 @@ async fn handle_client(
                 // so they run off the runtime thread that serves every client.
                 let handled = {
                     let (shared, request) = (shared.clone(), request.clone());
-                    tokio::task::spawn_blocking(move || shared.handle(&request)).await
+                    tokio::task::spawn_blocking(move || shared.handle(&request, client)).await
                 };
                 let outcome = match handled {
                     Ok(outcome) => outcome,
@@ -632,11 +745,45 @@ async fn handle_client(
         connected = frame::write(&mut writer, &message).await.is_ok();
     }
     reader_task.abort();
+    shared.client_gone(client);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLIENT: Client = Client {
+        id: 1,
+        session_id: Some(1),
+    };
+
+    impl Shared {
+        fn handle_test(self: &Arc<Self>, request: &Request) -> Outcome {
+            self.handle(request, CLIENT)
+        }
+    }
+
+    #[test]
+    fn foreground_reports_need_a_traced_session_and_a_known_client_session() {
+        let s = shared(true);
+        let report = Command::ReportForeground {
+            pid: 10,
+            create_time: 100,
+        };
+        // No session.
+        assert_eq!(s.handle_test(&request(report.clone())), Outcome::NoChange);
+        // A session without process tracing (as when ETW is unavailable).
+        s.handle_test(&request(Command::StartSession));
+        assert_eq!(s.handle_test(&request(report.clone())), Outcome::NoChange);
+        // A client whose Windows session could not be read.
+        let unknown = Client {
+            id: 2,
+            session_id: None,
+        };
+        assert_eq!(s.handle(&request(report), unknown), Outcome::NoChange);
+        s.client_gone(unknown);
+        assert_eq!(s.lock().machine.state(), SessionState::Active);
+    }
 
     fn shared(os_supported: bool) -> Arc<Shared> {
         let (games, _) = GameStore::open(None);
@@ -651,21 +798,33 @@ mod tests {
     fn start_stop_and_duplicates() {
         let s = shared(true);
         let mut rx = s.status_tx.subscribe();
-        assert_eq!(s.handle(&request(Command::StartSession)), Outcome::Accepted);
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::Accepted
+        );
         assert_eq!(rx.borrow_and_update().state, SessionState::Active);
-        assert_eq!(s.handle(&request(Command::StartSession)), Outcome::NoChange);
-        assert_eq!(s.handle(&request(Command::StopSession)), Outcome::Accepted);
+        assert_eq!(
+            s.handle_test(&request(Command::StartSession)),
+            Outcome::NoChange
+        );
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
         assert_eq!(rx.borrow_and_update().state, SessionState::Idle);
-        assert_eq!(s.handle(&request(Command::StopSession)), Outcome::NoChange);
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::NoChange
+        );
     }
 
     #[test]
     fn a_follow_task_cannot_stop_a_newer_session() {
         let s = shared(true);
-        s.handle(&request(Command::StartSession));
+        s.handle_test(&request(Command::StartSession));
         let first = s.lock().machine.session_id().unwrap();
-        s.handle(&request(Command::StopSession));
-        s.handle(&request(Command::StartSession));
+        s.handle_test(&request(Command::StopSession));
+        s.handle_test(&request(Command::StartSession));
         assert_eq!(s.stop(Some(first), "stale"), Outcome::NoChange);
         assert_eq!(s.lock().machine.state(), SessionState::Active);
     }
@@ -673,7 +832,7 @@ mod tests {
     #[test]
     fn a_session_being_restored_ignores_its_follow_task() {
         let s = shared(true);
-        s.handle(&request(Command::StartSession));
+        s.handle_test(&request(Command::StartSession));
         let id = s.lock().machine.session_id().unwrap();
         // As during stop(), between taking the trace and finishing.
         let _ = s.lock().machine.begin_stop();
@@ -684,11 +843,13 @@ mod tests {
                 id: "racer".into(),
                 display_name: "Racer".into(),
                 running: true,
+                foreground: false,
             }),
+            true,
         );
         let core = s.lock();
         assert!(core.issues.is_empty());
-        assert!(core.game.is_none());
+        assert!(core.game.is_none() && !core.choosing_game);
     }
 
     #[test]
@@ -696,7 +857,7 @@ mod tests {
         let s = shared(true);
         s.close();
         assert_eq!(
-            s.handle(&request(Command::StartSession)),
+            s.handle_test(&request(Command::StartSession)),
             Outcome::Rejected(RejectReason::Busy)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
@@ -711,7 +872,7 @@ mod tests {
             let s = s.clone();
             tokio::task::spawn_blocking(move || {
                 tokio::spawn(async {});
-                s.handle(&request(Command::StartSession))
+                s.handle_test(&request(Command::StartSession))
             })
             .await
             .unwrap()
@@ -723,25 +884,26 @@ mod tests {
     #[test]
     fn game_state_is_cleared_when_the_session_ends() {
         let s = shared(true);
-        s.handle(&request(Command::StartSession));
+        s.handle_test(&request(Command::StartSession));
         let id = s.lock().machine.session_id().unwrap();
         let game = SessionGame {
             id: "racer".into(),
             display_name: "Racer".into(),
             running: true,
+            foreground: false,
         };
-        s.set_game(id, Some(game.clone()));
+        s.set_game(id, Some(game.clone()), false);
         assert_eq!(s.status_tx.borrow().game, Some(game));
         s.tracing_failed(id, "test");
         assert_eq!(
             s.status_tx.borrow().issues,
             vec![ServiceIssue::DetectionUnavailable]
         );
-        s.handle(&request(Command::StopSession));
+        s.handle_test(&request(Command::StopSession));
         let status = s.status_tx.borrow().clone();
         assert_eq!((status.game, status.issues), (None, vec![]));
         // Updates for a finished session are ignored.
-        s.set_game(id, None);
+        s.set_game(id, None, false);
     }
 
     #[test]
@@ -752,7 +914,7 @@ mod tests {
             executable: "racer.exe".into(),
         };
         assert_eq!(
-            s.handle(&request(add)),
+            s.handle_test(&request(add)),
             Outcome::Rejected(RejectReason::GamesUnavailable)
         );
     }
@@ -771,21 +933,21 @@ mod tests {
             executable: exe.into(),
         };
         assert_eq!(
-            s.handle(&request(add("Racer", "racer.exe"))),
+            s.handle_test(&request(add("Racer", "racer.exe"))),
             Outcome::Accepted
         );
         assert_eq!(rx.borrow_and_update()[0].id, "racer");
         let Outcome::Rejected(RejectReason::Invalid(text)) =
-            s.handle(&request(add("Shell", "explorer.exe")))
+            s.handle_test(&request(add("Shell", "explorer.exe")))
         else {
             panic!("explorer.exe must be refused");
         };
         assert!(text.contains("shared Windows host"), "{text}");
 
         let remove = Command::RemoveGame { id: "racer".into() };
-        assert_eq!(s.handle(&request(remove.clone())), Outcome::Accepted);
+        assert_eq!(s.handle_test(&request(remove.clone())), Outcome::Accepted);
         assert!(rx.borrow_and_update().is_empty());
-        assert_eq!(s.handle(&request(remove)), Outcome::NoChange);
+        assert_eq!(s.handle_test(&request(remove)), Outcome::NoChange);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -793,7 +955,7 @@ mod tests {
     fn unsupported_os_refuses_start() {
         let s = shared(false);
         assert_eq!(
-            s.handle(&request(Command::StartSession)),
+            s.handle_test(&request(Command::StartSession)),
             Outcome::Rejected(RejectReason::UnsupportedOs)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
@@ -805,7 +967,7 @@ mod tests {
         let mut req = request(Command::StartSession);
         req.protocol_version = 99;
         assert_eq!(
-            s.handle(&req),
+            s.handle_test(&req),
             Outcome::Rejected(RejectReason::UnsupportedProtocolVersion)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);

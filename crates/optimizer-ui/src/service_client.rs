@@ -51,6 +51,12 @@ impl ServiceClient {
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
     }
+
+    /// A sender that does not keep the connection alive, for code that
+    /// outlives the window (the foreground hook).
+    pub fn downgrade(&self) -> mpsc::WeakUnboundedSender<Command> {
+        self.commands.downgrade()
+    }
 }
 
 /// Why a connection ended.
@@ -71,12 +77,15 @@ enum Answer {
     Home,
     /// Game list commands: the note under the list in Settings.
     Games,
+    /// Background reports (foreground): nothing to show.
+    Silent,
 }
 
 impl Answer {
     fn for_command(command: &Command) -> Self {
         match command {
             Command::AddGame { .. } | Command::RemoveGame { .. } => Self::Games,
+            Command::ReportForeground { .. } => Self::Silent,
             _ => Self::Home,
         }
     }
@@ -240,7 +249,7 @@ fn apply_message(
             let _ = ui.upgrade_in_event_loop(move |ui| match answer {
                 Answer::Games => ui.set_games_note(text.into()),
                 Answer::Home if !text.is_empty() => ui.set_status_detail(text.into()),
-                Answer::Home => {}
+                Answer::Home | Answer::Silent => {}
             });
         }
     }
@@ -282,6 +291,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
             "{} has closed. Settings are restored in {GAME_EXIT_GRACE_SECS} seconds unless it starts again.",
             game.display_name
         ),
+        None if status.choosing_game => "Several games from your list are running. Switch to the one you are playing, and the session will follow it.".to_owned(),
         None => format!("Session active. {base}"),
     };
     if status.issues.contains(&ServiceIssue::DetectionUnavailable) {
@@ -326,6 +336,12 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     ui.set_service_connected(true);
     ui.set_os_supported(status.os_supported);
     ui.set_session_state(ui_state(status.state));
+    // Foreground context only while the service follows a game (ADR-018).
+    let following = matches!(
+        status.state,
+        CoreState::Active | CoreState::AttentionRequired
+    );
+    crate::foreground::watch_for(status.session_id.filter(|_| following));
     ui.set_status_detail(status_text(status).into());
     match games_problem(&status.issues) {
         Some(problem) => {
@@ -361,6 +377,7 @@ fn show_disconnected(ui: &Weak<MainWindow>, version_mismatch: bool) {
     let _ = ui.upgrade_in_event_loop(move |ui| {
         ui.set_service_connected(false);
         ui.set_session_state(SessionState::Idle);
+        crate::foreground::watch_for(None);
         ui.set_status_detail(detail.into());
         ui.set_games(ModelRc::default());
         // Nothing more can be restored from here; the service owns the
@@ -388,6 +405,7 @@ mod tests {
             id: "racer".into(),
             display_name: "Racer".into(),
             running,
+            foreground: false,
         })
     }
 
@@ -407,6 +425,9 @@ mod tests {
         assert!(
             status_text(&s).starts_with("Racer has closed. Settings are restored in 30 seconds")
         );
+        let mut choosing = status(CoreState::Active, true);
+        choosing.choosing_game = true;
+        assert!(status_text(&choosing).starts_with("Several games from your list are running."));
         s.issues = vec![ServiceIssue::DetectionUnavailable];
         assert!(status_text(&s).contains("Game detection is unavailable"));
     }

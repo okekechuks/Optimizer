@@ -8,6 +8,8 @@
 //!   the tracker.
 //! - [`follower`]: which game a session follows, and when it has been gone
 //!   long enough to restore.
+//! - [`foreground`]: checks the UI's foreground report against the tracker;
+//!   a supporting signal only (ADR-018).
 //! - [`sys`]: the Windows sources: the process snapshot and the
 //!   Microsoft-Windows-Kernel-Process ETW consumer.
 //!
@@ -15,12 +17,14 @@
 //! session by itself (ADR-013).
 
 pub mod follower;
+pub mod foreground;
 pub mod identity;
 pub mod profile;
 pub mod sys;
 pub mod tracker;
 
 pub use follower::{FollowUpdate, FollowedGame, GameFollower};
+pub use foreground::ForegroundReport;
 pub use identity::{ProcessInfo, ProcessKey};
 pub use profile::{DependencyRole, GameMatch, ProfileError, ProfileSet};
 pub use tracker::{Change, ProcessTracker};

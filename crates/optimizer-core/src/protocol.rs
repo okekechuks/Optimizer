@@ -1,4 +1,4 @@
-//! UI <-> service IPC protocol, version 2 (docs/ARCHITECTURE.md §4).
+//! UI <-> service IPC protocol, version 3 (docs/ARCHITECTURE.md §4).
 //!
 //! The UI may only send the fixed commands below. There is no way to pass
 //! paths, command lines or other free-form instructions to the service.
@@ -7,13 +7,15 @@
 //! Unknown fields, commands and enum values fail to parse.
 //!
 //! Version 2 added games: `AddGame`/`RemoveGame`, the `Games` message,
-//! and `game` and `issues` in the status.
+//! and `game` and `issues` in the status. Version 3 added foreground
+//! reports (`ReportForeground`), `foreground` on the followed game and
+//! `choosing_game` in the status (ADR-018).
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Local named pipe. Remote clients are rejected by the server.
 /// The `v1` names the pipe, not the protocol: versions are checked per
@@ -50,6 +52,16 @@ pub enum Command {
     },
     RemoveGame {
         id: String,
+    },
+    /// The process that owns the foreground window in the sender's desktop
+    /// session (ADR-018). Sent by the UI only during a session. `pid` 0
+    /// means no foreground window (lock screen, secure desktop).
+    /// `create_time` is the process's FILETIME creation time, or 0 if the UI
+    /// could not read it. A supporting signal only: the service checks it
+    /// against its own process list and never ends a session because of it.
+    ReportForeground {
+        pid: u32,
+        create_time: u64,
     },
 }
 
@@ -116,6 +128,10 @@ pub struct ServiceStatus {
     /// Problems the UI should mention.
     #[serde(default)]
     pub issues: Vec<ServiceIssue>,
+    /// Several listed games are running and the session waits for one of
+    /// them to come to the foreground before following it (ADR-018).
+    #[serde(default)]
+    pub choosing_game: bool,
 }
 
 impl ServiceStatus {
@@ -127,6 +143,7 @@ impl ServiceStatus {
             modules: Vec::new(),
             game: None,
             issues: Vec::new(),
+            choosing_game: false,
         }
     }
 }
@@ -139,6 +156,10 @@ pub struct SessionGame {
     /// False once the game has exited; the session is restored if it does
     /// not come back within the grace period.
     pub running: bool,
+    /// A process of the game owns the foreground window, as last reported
+    /// by a UI and checked by the service (ADR-018).
+    #[serde(default)]
+    pub foreground: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -229,7 +250,7 @@ mod tests {
         let json = serde_json::to_string(&Request::new(7, Command::StartSession)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":2,"request_id":7,"command":"start_session"}"#
+            r#"{"protocol_version":3,"request_id":7,"command":"start_session"}"#
         );
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -237,22 +258,30 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":2,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":3,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+        );
+        let fg = Command::ReportForeground {
+            pid: 42,
+            create_time: 7,
+        };
+        assert_eq!(
+            serde_json::to_string(&Request::new(9, fg)).unwrap(),
+            r#"{"protocol_version":3,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":2,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":3,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":2,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":3,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":2,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":3,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
@@ -290,8 +319,10 @@ mod tests {
                     id: "racer".into(),
                     display_name: "Racer".into(),
                     running: false,
+                    foreground: false,
                 }),
                 issues: vec![ServiceIssue::DetectionUnavailable],
+                choosing_game: true,
             }),
             ServerMessage::games(vec![GameSummary {
                 id: "racer".into(),

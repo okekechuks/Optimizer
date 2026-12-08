@@ -199,7 +199,7 @@ Record decisions here before implementation hardens them into code. Each entry s
     - A rejection comes back with a reason, which the UI shows under the list.
   - **Unreadable game list.** An unreadable or invalid `profiles.json` is left as it is, never overwritten. The game list stays unavailable until the file is fixed, and the status reports it.
   - **Tracing.** Process tracing runs only during a session, not while idle. If tracing cannot start, the session still runs without game context, and the status says so.
-  - **Following a game.** A session follows one game: the newest running game from the list when the session starts, or else the first one that starts afterwards. It never switches to another game. The status reports the game's name and whether it is running.
+  - **Following a game.** A session follows one game: the newest running game from the list when the session starts, or else the first one that starts afterwards. (Refined by ADR-018: with several running, the one in the foreground.) It never switches to another game. The status reports the game's name and whether it is running.
   - **Restore on exit.** When the followed game has been gone for 30 seconds (`GAME_EXIT_GRACE_SECS`), the service restores the session as if Stop had been pressed. If the game starts again within that time, the countdown is cancelled. Starting a session is still manual (ADR-013).
   - **Console mode.** The console instance (`run`) uses `%LOCALAPPDATA%\GameOptimizer\service-dev` and its own trace session name, so it never touches the installed service's files or trace.
   - **Protocol.** Protocol version 2 adds these commands, a `games` message, and the status fields `game` and `issues`. A UI that receives a message with another protocol version says that the app and the service are different versions, instead of showing the service as stopped.
@@ -216,5 +216,26 @@ Record decisions here before implementation hardens them into code. Each entry s
   - A standard user could not create files or folders in the data folder, or write `profiles.json`, but could read the log.
 - **Consequences:**
   - Adding a game needs no admin prompt, but any interactive user can change the game list. This is the same trust level as Start and Stop (ADR-015).
-  - Editing dependencies, renaming games and the foreground-window signal (GO-024) are later work.
+  - Editing dependencies and renaming games are later work. The foreground-window signal is decided in ADR-018.
   - The 30 s grace period is a constant. It can become a setting if users ask.
+
+## ADR-018 — Foreground-window context
+
+- **Status:** Selected direction (GO-024); refines how ADR-017 chooses between several running games
+- **Date:** 8 December 2026
+- **Context:** ARCHITECTURE §3.3 lists the foreground window as a supporting detection signal. The service runs as SYSTEM in session 0 and cannot see any user's desktop, so it cannot read the foreground window itself. ADR-017 followed the newest running game when several were running, which is often not the one being played.
+- **Decision:**
+  - **Source.** The UI host reports the process that owns the foreground window (`report_foreground`: PID and creation time; 0 when unknown). It uses an event hook (`EVENT_SYSTEM_FOREGROUND`), not polling, and installs it only while a session is active. Protocol version 3.
+  - **Checks.** The service treats a report as a hint. It counts only if the PID is a process the service already tracks from ETW or a snapshot, in the same Windows session as the reporting UI (read from the pipe with `GetNamedPipeClientSessionId`, not from the message), with the same creation time when both sides know it. A report is checked again on every update, so one that arrives before ETW sees the process starts counting once it does. A client's report is forgotten when it disconnects.
+  - **Use.** One running listed game is followed at once, as before. If several are running, the session waits until one of them is in the foreground and follows that one; Home asks the user to switch to the game they are playing. Once chosen, the session never switches. The status marks whether the followed game is in the foreground (`foreground`), for later modules; Home does not show it, because the optimizer window is in the foreground whenever the user looks at Home.
+  - **Never a lifecycle source.** Losing the foreground never ends a session or starts the restore countdown. Only ETW and the snapshot decide whether a game is running (acceptance of GO-024).
+  - **Failures.** No foreground window, a process the UI cannot query, a failed hook, a missing UI or an unreadable client session all mean only that there is no foreground context.
+- **Measured** (installed service, release UI, real desktop):
+  - The followed game was marked foreground exactly when its window was in front, including after 35 s in the background, which did not end the session.
+  - With two listed games running and neither in front, the session waited; bringing the older one to front made the session follow it, and bringing the newer one to front afterwards did not switch.
+  - Reports with a wrong creation time or an untracked PID were refused; a report with creation time 0 was accepted by PID and session. A disconnected client's report was cleared; another client's disconnect left it in place.
+  - UI cost: 47 ms of CPU for 20 foreground switches during a session (including redraws); none with no session, because the hook is removed.
+- **Consequences:**
+  - Any interactive user's UI can report the foreground, but only for processes in their own Windows session. This is the same trust level as Start and Stop (ADR-015).
+  - Without a running UI there is no foreground context, so a session with several running games waits until all but one have exited.
+  - A console game's window belongs to the console host, so it is never reported as the game. Games are GUI programs in practice.
