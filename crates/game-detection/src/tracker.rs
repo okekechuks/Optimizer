@@ -15,7 +15,7 @@ pub enum Change {
     Stopped(ProcessInfo),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ProcessTracker {
     by_pid: HashMap<u32, ProcessInfo>,
 }

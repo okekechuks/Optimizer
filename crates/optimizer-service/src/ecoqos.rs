@@ -21,10 +21,6 @@
 //! The change goes through `operation::apply`, so the original state is in
 //! the journal first, and `OperationRestorer` puts it back.
 
-// Nothing calls `use_ecoqos` yet: the background-app policy (GO-035) chooses
-// the targets, and Start wires it in. Recovery already uses the restorer.
-#![allow(dead_code)]
-
 use std::ffi::c_void;
 use std::fmt;
 

@@ -38,10 +38,6 @@
 //! fixes or deletes it and restarts the service, because it may hold the
 //! only record of a change.
 
-// Only recovery runs in production until the first module lands (GO-031),
-// which is what calls `begin` and the `mark_*` methods.
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -366,6 +362,8 @@ impl Journal {
         }
     }
 
+    /// Every record, finished ones included. Tests and diagnostics only.
+    #[cfg(test)]
     pub fn records(&self) -> &[Record] {
         &self.contents.records
     }

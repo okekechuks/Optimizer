@@ -11,13 +11,15 @@
 //! reports (`ReportForeground`), `foreground` on the followed game and
 //! `choosing_game` in the status (ADR-018). Version 4 added the recovery
 //! journal's `JournalUnavailable` issue and rejection (ADR-019). Version 5
-//! added the `UnrestorableChanges` issue.
+//! added the `UnrestorableChanges` issue. Version 6 added the session option
+//! `throttle_background` to `StartSession`, the `process_priority` module,
+//! and process counts in module reports (ADR-024).
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Local named pipe. Remote clients are rejected by the server.
 /// The `v1` names the pipe, not the protocol: versions are checked per
@@ -44,7 +46,12 @@ pub struct Request {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     GetStatus,
-    StartSession,
+    /// Start a session with the options the user has turned on.
+    StartSession {
+        /// The background-app policy: EcoQoS and lower priority for the
+        /// built-in list of background helpers (ADR-024).
+        throttle_background: bool,
+    },
     StopSession,
     /// Add a game the user picked. `executable` is a file name such as
     /// `game.exe`, never a path.
@@ -197,11 +204,38 @@ pub struct GameSummary {
 pub struct ModuleReport {
     pub module: ModuleId,
     pub outcome: ModuleOutcome,
+    /// Processes this module changed in the session.
+    pub changed: u32,
+    /// Processes it was allowed to consider but left alone, with the reason
+    /// in the service log.
+    pub skipped: u32,
+    /// Processes where the change failed.
+    pub failed: u32,
+}
+
+impl ModuleReport {
+    /// A report from counts: failed if anything failed, applied if anything
+    /// changed, otherwise skipped.
+    pub fn from_counts(module: ModuleId, changed: u32, skipped: u32, failed: u32) -> Self {
+        let outcome = if failed > 0 {
+            ModuleOutcome::Failed
+        } else if changed > 0 {
+            ModuleOutcome::Applied
+        } else {
+            ModuleOutcome::Skipped
+        };
+        Self {
+            module,
+            outcome,
+            changed,
+            skipped,
+            failed,
+        }
+    }
 }
 
 /// Optimisation modules. IDs are added here as each module lands so the UI
-/// can only ever show known modules. The service does not report modules to
-/// the UI yet; the protocol version is raised when it first does.
+/// can only ever show known modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModuleId {
@@ -260,18 +294,26 @@ mod tests {
 
     #[test]
     fn request_wire_format() {
-        let json = serde_json::to_string(&Request::new(7, Command::StartSession)).unwrap();
+        let start = Command::StartSession {
+            throttle_background: true,
+        };
+        let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":5,"request_id":7,"command":"start_session"}"#
+            r#"{"protocol_version":6,"request_id":7,"command":{"start_session":{"throttle_background":true}}}"#
         );
+        // The option must be stated: an older UI's bare Start does not parse.
+        let bare = r#"{"protocol_version":6,"request_id":7,"command":"start_session"}"#;
+        assert!(serde_json::from_str::<Request>(bare).is_err());
+        let empty = r#"{"protocol_version":6,"request_id":7,"command":{"start_session":{}}}"#;
+        assert!(serde_json::from_str::<Request>(empty).is_err());
         let add = Command::AddGame {
             display_name: "Racer".into(),
             executable: "racer.exe".into(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":5,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":6,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -279,22 +321,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":5,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":6,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":5,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":6,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":5,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":6,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":5,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":6,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
@@ -313,6 +355,15 @@ mod tests {
     }
 
     #[test]
+    fn module_outcome_follows_the_counts() {
+        let outcome = |c, s, f| ModuleReport::from_counts(ModuleId::ProcessEcoqos, c, s, f).outcome;
+        assert_eq!(outcome(0, 0, 0), ModuleOutcome::Skipped);
+        assert_eq!(outcome(0, 3, 0), ModuleOutcome::Skipped);
+        assert_eq!(outcome(1, 3, 0), ModuleOutcome::Applied);
+        assert_eq!(outcome(5, 0, 1), ModuleOutcome::Failed);
+    }
+
+    #[test]
     fn server_messages_round_trip() {
         let messages = [
             ServerMessage::response(3, Outcome::Rejected(RejectReason::Busy)),
@@ -324,10 +375,10 @@ mod tests {
                 state: SessionState::AttentionRequired,
                 session_id: Some(4),
                 os_supported: true,
-                modules: vec![ModuleReport {
-                    module: ModuleId::PowerScheme,
-                    outcome: ModuleOutcome::Failed,
-                }],
+                modules: vec![
+                    ModuleReport::from_counts(ModuleId::ProcessEcoqos, 2, 1, 1),
+                    ModuleReport::from_counts(ModuleId::ProcessPriority, 2, 0, 0),
+                ],
                 game: Some(SessionGame {
                     id: "racer".into(),
                     display_name: "Racer".into(),

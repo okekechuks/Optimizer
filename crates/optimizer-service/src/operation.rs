@@ -20,13 +20,10 @@
 //! the record. A module therefore has no way to apply a change through this
 //! interface without a durable record of the original state.
 
-// No module uses this yet; the first is GO-033.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::sync::Arc;
 
-use optimizer_core::protocol::{ModuleId, ModuleOutcome};
+use optimizer_core::protocol::ModuleId;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -42,6 +39,7 @@ pub struct Recorded {
 
 impl Recorded {
     /// The journal record this change belongs to.
+    #[cfg(test)]
     pub fn record(&self) -> u64 {
         self.record
     }
@@ -127,17 +125,6 @@ pub enum ApplyOutcome {
     /// Applying failed partway and putting the original back failed too. The
     /// record stays incomplete, so Restore and recovery try again.
     NeedsRestore { error: ErrorInfo, record: u64 },
-}
-
-impl ApplyOutcome {
-    /// For the status the UI shows.
-    pub fn module_outcome(&self) -> ModuleOutcome {
-        match self {
-            Self::Applied { .. } => ModuleOutcome::Applied,
-            Self::Skipped(_) => ModuleOutcome::Skipped,
-            Self::Failed { .. } | Self::NeedsRestore { .. } => ModuleOutcome::Failed,
-        }
-    }
 }
 
 fn error(detail: impl Into<String>) -> ErrorInfo {
@@ -550,7 +537,6 @@ mod tests {
         let ApplyOutcome::NeedsRestore { record, .. } = outcome else {
             panic!("{outcome:?}");
         };
-        assert_eq!(outcome.module_outcome(), ModuleOutcome::Failed);
         assert_eq!(status(&journal, record), Status::RestoreFailed);
         assert_eq!(fake.get("volume"), Some(-999));
         assert_eq!(journal.incomplete().count(), 1, "left for Restore");

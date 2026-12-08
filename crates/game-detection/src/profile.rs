@@ -198,7 +198,7 @@ pub enum Listed<'a> {
 }
 
 /// Validated profiles, indexed for matching.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ProfileSet {
     profiles: Vec<GameProfile>,
     /// Lowercase file name -> profile index.

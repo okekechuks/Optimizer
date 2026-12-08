@@ -12,10 +12,6 @@
 //!
 //! Only then does `operation::apply` record the original and make the change.
 
-// The approved list has no source until GO-035; the modules that use the
-// rest are wired into Start then.
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::fmt;
 
@@ -264,10 +260,15 @@ pub mod testing {
 
     impl Sleeper {
         pub fn start(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("go-proc-{}-{tag}", std::process::id()));
+            Self::start_as(&format!("gotest-sleeper-{tag}.exe"))
+        }
+
+        /// Runs under the given file name, in a folder of its own.
+        pub fn start_as(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("go-proc-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let name = format!("gotest-sleeper-{tag}.exe");
+            let name = name.to_owned();
             let system = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
             std::fs::copy(
                 PathBuf::from(system).join(r"System32\PING.EXE"),

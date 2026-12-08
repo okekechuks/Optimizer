@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use optimizer_core::frame;
 use optimizer_core::protocol::{
-    Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
-    Request, ServerMessage, ServiceIssue, ServiceStatus,
+    Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, Outcome, PIPE_NAME,
+    PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue, ServiceStatus,
 };
 use optimizer_core::session::SessionState as CoreState;
 use slint::{ModelRc, VecModel, Weak};
@@ -256,6 +256,51 @@ fn apply_message(
     Ok(())
 }
 
+/// What the service reports it changed, in words. Only what it reports:
+/// nothing is claimed that the service did not do (ADR-011).
+fn modules_text(modules: &[ModuleReport]) -> String {
+    if modules.is_empty() {
+        return "No optimisations are turned on, so nothing on the system was changed.".into();
+    }
+    let count = |id| {
+        modules
+            .iter()
+            .find(|m| m.module == id)
+            .map_or((0, 0), |m| (m.changed, m.failed))
+    };
+    let apps = |n: u32| {
+        if n == 1 {
+            "1 background app".to_owned()
+        } else {
+            format!("{n} background apps")
+        }
+    };
+    let (eco, eco_failed) = count(ModuleId::ProcessEcoqos);
+    let (priority, priority_failed) = count(ModuleId::ProcessPriority);
+    let mut done = Vec::new();
+    if eco > 0 {
+        done.push(format!("EcoQoS set on {}", apps(eco)));
+    }
+    if priority > 0 {
+        done.push(format!("priority lowered on {}", apps(priority)));
+    }
+    let mut text = if done.is_empty() {
+        "No background apps from the list needed throttling so far; any that start are throttled then.".to_owned()
+    } else {
+        let joined = done.join(", ");
+        let mut chars = joined.chars();
+        let first = chars
+            .next()
+            .map(|c| c.to_uppercase().collect::<String>())
+            .unwrap_or_default();
+        format!("{first}{}.", chars.as_str())
+    };
+    if eco_failed + priority_failed > 0 {
+        text.push_str(" Some changes could not be made; they were left as they were.");
+    }
+    text
+}
+
 fn ui_state(state: CoreState) -> SessionState {
     match state {
         CoreState::Idle => SessionState::Idle,
@@ -267,6 +312,7 @@ fn ui_state(state: CoreState) -> SessionState {
 }
 
 pub fn status_text(status: &ServiceStatus) -> String {
+    let applied = modules_text(&status.modules);
     let base = match status.state {
         CoreState::Idle if !status.os_supported => {
             "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
@@ -281,10 +327,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         }
         CoreState::Idle => "Your system is ready for optimisation.",
         CoreState::Preparing => "Checking which optimisations can be applied.",
-        CoreState::Active if status.modules.is_empty() => {
-            "No optimisation modules are available in this build yet, so nothing on the system was changed."
-        }
-        CoreState::Active => "Optimisations are applied.",
+        CoreState::Active => applied.as_str(),
         CoreState::Restoring => "Returning settings to their previous values.",
         CoreState::AttentionRequired
             if status.issues.contains(&ServiceIssue::UnrestorableChanges) =>
@@ -435,6 +478,29 @@ mod tests {
         let text = status_text(&status(CoreState::Active, true));
         assert!(text.starts_with("Session active."));
         assert!(text.contains("nothing on the system was changed"));
+    }
+
+    #[test]
+    fn active_text_says_what_the_background_policy_did() {
+        let mut s = status(CoreState::Active, true);
+        let report = ModuleReport::from_counts;
+        s.modules = vec![
+            report(ModuleId::ProcessEcoqos, 0, 2, 0),
+            report(ModuleId::ProcessPriority, 0, 2, 0),
+        ];
+        assert!(status_text(&s).contains("No background apps from the list needed throttling"));
+        s.modules = vec![
+            report(ModuleId::ProcessEcoqos, 2, 0, 0),
+            report(ModuleId::ProcessPriority, 1, 1, 0),
+        ];
+        let text = status_text(&s);
+        assert!(
+            text.contains("EcoQoS set on 2 background apps, priority lowered on 1 background app."),
+            "{text}"
+        );
+        assert!(!text.contains("could not"));
+        s.modules[1] = report(ModuleId::ProcessPriority, 1, 0, 1);
+        assert!(status_text(&s).contains("Some changes could not be made"));
     }
 
     #[test]

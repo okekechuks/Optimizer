@@ -15,11 +15,6 @@
 //! is in the journal before the new one is set, and it is restored by
 //! [`OperationRestorer`] like every other module's change.
 
-// Nothing calls `lower_priority` yet: the background-app policy (GO-035)
-// chooses the targets, and Start wires it in. Recovery already uses the
-// restorer.
-#![allow(dead_code)]
-
 use std::fmt;
 
 use game_detection::ProcessInfo;

@@ -66,7 +66,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     foreground::init(client.downgrade());
     ui.on_start_requested({
         let client = client.clone();
-        move || client.send(Command::StartSession)
+        let ui = ui.as_weak();
+        move || {
+            // The session uses the options as they are when Start is pressed.
+            let throttle_background = ui.upgrade().is_some_and(|ui| ui.get_bg_ecoqos_apps());
+            client.send(Command::StartSession {
+                throttle_background,
+            })
+        }
     });
     ui.on_stop_requested({
         let client = client.clone();

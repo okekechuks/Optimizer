@@ -9,7 +9,7 @@
 //! (TESTING_RELEASE §4: "Game exits unexpectedly"). Detection never starts
 //! a session (ADR-013).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -17,18 +17,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use game_detection::sys::{self, ProcessTrace, TraceEvent};
-use game_detection::{FollowedGame, ForegroundReport, GameFollower, ProcessTracker};
+use game_detection::{
+    FollowedGame, ForegroundReport, GameFollower, ProcessInfo, ProcessKey, ProcessTracker,
+    ProfileSet,
+};
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
     Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
     Request, ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
 };
 use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
+use process_engine::{Context, Foreground};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
 
+use crate::background;
 use crate::data_dir;
 use crate::ecoqos::ProcessEcoQos;
 use crate::games::GameStore;
@@ -44,6 +49,8 @@ use crate::security::{PIPE_SDDL, SecurityDescriptor};
 const GAME_EXIT_GRACE: Duration = Duration::from_secs(GAME_EXIT_GRACE_SECS);
 /// How often ETW's lost-event counters are checked during a session.
 const LOST_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How long a background pass that could not run waits before trying again.
+const BACKGROUND_RETRY: Duration = Duration::from_secs(30);
 /// How long shutdown waits for a start or stop in progress to finish.
 /// Within the 30 s pre-shutdown timeout set by the installer.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
@@ -78,9 +85,15 @@ struct Shared {
     core: Mutex<Core>,
     games: Mutex<GameStore>,
     /// Lock order: `core`, then `games`. `journal` is held during a restore,
-    /// so restorers (and later the modules, GO-031) must not take `core` or
-    /// `games`, and nothing may take `journal` while holding either.
+    /// so restorers and modules must not take `core` or `games`, and nothing
+    /// may take `journal` while holding either.
     journal: Mutex<Journal>,
+    /// The session the background policy may apply changes for, if any.
+    /// A pass holds it, then `journal`, for as long as it applies. Stop sets
+    /// it to `None` before restoring, which waits for a running pass, so no
+    /// change can be made after the restore has run. Never taken while
+    /// holding `core` or `games`.
+    applying: Mutex<Option<u64>>,
     /// Whether the journal could be opened. Fixed at startup, so Start can
     /// check it without waiting for a restore that holds the lock. An
     /// unusable journal is only looked at again when the service restarts.
@@ -105,6 +118,9 @@ struct Core {
     tracing: Option<Tracing>,
     /// The service is stopping: no new session may start.
     closing: bool,
+    /// What the background policy did in this session; `None` when the
+    /// user did not turn it on.
+    background: Option<background::Results>,
 }
 
 struct Tracing {
@@ -115,6 +131,16 @@ struct Tracing {
     /// The latest foreground report and the client that sent it (ADR-018).
     /// A watch channel, so a burst of reports wakes the follow task once.
     foreground: watch::Sender<Option<(u64, ForegroundReport)>>,
+}
+
+/// One background pass, handed to a blocking thread.
+struct BackgroundPass {
+    session_id: u64,
+    candidates: Vec<ProcessInfo>,
+    tracker: ProcessTracker,
+    profiles: ProfileSet,
+    foreground: Foreground,
+    user_session: u32,
 }
 
 /// What the follow task needs, handed over when a session starts.
@@ -211,6 +237,7 @@ impl Shared {
             issues,
             tracing: None,
             closing: false,
+            background: None,
         };
         let (status_tx, _) = watch::channel(ServiceStatus::idle(os_supported));
         let (games_tx, _) = watch::channel(games.summaries());
@@ -218,6 +245,7 @@ impl Shared {
             core: Mutex::new(core),
             games: Mutex::new(games),
             journal: Mutex::new(journal),
+            applying: Mutex::new(None),
             journal_usable,
             restorers,
             os_supported,
@@ -238,8 +266,11 @@ impl Shared {
             state: core.machine.state(),
             session_id: core.machine.session_id(),
             os_supported: self.os_supported,
-            // No optimisation modules exist yet (M3/M4).
-            modules: Vec::new(),
+            modules: core
+                .background
+                .as_ref()
+                .map(background::Results::reports)
+                .unwrap_or_default(),
             game: core.game.clone(),
             issues: core.issues.iter().copied().collect(),
             choosing_game: core.choosing_game,
@@ -256,7 +287,9 @@ impl Shared {
         }
         match &request.command {
             Command::GetStatus => Outcome::Accepted,
-            Command::StartSession => self.start(),
+            Command::StartSession {
+                throttle_background,
+            } => self.start(*throttle_background),
             Command::StopSession => self.stop(None, "requested"),
             Command::AddGame {
                 display_name,
@@ -306,7 +339,7 @@ impl Shared {
         }
     }
 
-    fn start(self: &Arc<Self>) -> Outcome {
+    fn start(self: &Arc<Self>, throttle_background: bool) -> Outcome {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
         }
@@ -343,11 +376,17 @@ impl Shared {
                 Instant::now(),
             );
         }
-        // Modules will be applied here, each recorded in the recovery
-        // journal first (GO-030/GO-031). None exist yet.
+        // The background policy applies as listed processes are seen, from
+        // the follow task, once the foreground is known (ADR-024). Opening
+        // the gate here, while Preparing, is safe: Stop answers Busy until
+        // the session is active, and no follow task runs yet.
+        if throttle_background {
+            *lock(&self.applying) = Some(session_id);
+        }
         let all_applied = true;
 
         let mut core = self.lock();
+        core.background = throttle_background.then(background::Results::default);
         core.game = follower.game().map(session_game);
         core.choosing_game = follower.choosing();
         let follow = match started {
@@ -376,7 +415,13 @@ impl Shared {
         drop(core);
 
         if let Some(follow) = follow {
-            tokio::spawn(follow_game(self.clone(), session_id, follower, follow));
+            tokio::spawn(follow_game(
+                self.clone(),
+                session_id,
+                follower,
+                follow,
+                throttle_background,
+            ));
         }
         Outcome::Accepted
     }
@@ -437,6 +482,9 @@ impl Shared {
         // fully stopped before a new session can start one with the same
         // name. Dropping it also ends the follow task.
         drop(tracing);
+        // Closing the gate waits for a background pass that is applying, so
+        // the restore below sees every change it made.
+        *lock(&self.applying) = None;
         // Everything the journal still lists is restored, not only this
         // session's records: recovery after a crash may have left older ones.
         let summary = self.restore_from_journal();
@@ -444,6 +492,7 @@ impl Shared {
         let mut core = self.lock();
         core.game = None;
         core.choosing_game = false;
+        core.background = None;
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
         if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
@@ -506,6 +555,60 @@ impl Shared {
         self.lock().tracing.as_ref()?.trace.lost_count()
     }
 
+    /// Applies the background policy to the candidates of one pass, if the
+    /// session may still change things. False if the pass could not run
+    /// (audio unreadable, or the session is restoring), so the candidates
+    /// are tried again later.
+    fn background_pass(&self, pass: &BackgroundPass) -> bool {
+        let session_id = pass.session_id;
+        let audio = match process_engine::audio::sessions() {
+            Ok(audio) => audio,
+            Err(err) => {
+                log_warn!(
+                    "session {session_id}: background policy waits: audio sessions unreadable: {err}"
+                );
+                return false;
+            }
+        };
+        let ctx = Context {
+            profiles: &pass.profiles,
+            tracker: &pass.tracker,
+            foreground: pass.foreground,
+            own_pid: std::process::id(),
+            user_session: Some(pass.user_session),
+            audio: Some(&audio),
+        };
+        let outcomes = {
+            let gate = lock(&self.applying);
+            if *gate != Some(session_id) {
+                return false;
+            }
+            let mut journal = lock(&self.journal);
+            let mut outcomes = Vec::new();
+            for process in &pass.candidates {
+                let facts = process_engine::probe(process);
+                outcomes.extend(background::apply(
+                    &mut journal,
+                    session_id,
+                    process,
+                    &facts,
+                    &ctx,
+                ));
+            }
+            outcomes
+        };
+        let mut core = self.lock();
+        if core.follows(session_id)
+            && let Some(results) = core.background.as_mut()
+        {
+            for (action, outcome) in &outcomes {
+                results.record(*action, outcome);
+            }
+            self.publish(&core);
+        }
+        true
+    }
+
     fn add_game(&self, display_name: &str, executable: &str) -> Outcome {
         let mut games = lock(&self.games);
         match games.add(display_name, executable) {
@@ -540,6 +643,7 @@ async fn follow_game(
     session_id: u64,
     mut follower: GameFollower,
     follow: Follow,
+    throttle_background: bool,
 ) {
     let Follow {
         mut tracker,
@@ -547,6 +651,9 @@ async fn follow_game(
         mut cancel,
         mut foreground,
     } = follow;
+    // Listed background processes already looked at in this session.
+    let mut seen: HashSet<ProcessKey> = HashSet::new();
+    let mut next_pass = Instant::now();
     let mut lost = shared.lost_count().unwrap_or(0);
     let mut lost_check = tokio::time::interval(LOST_CHECK_INTERVAL);
     lost_check.tick().await; // the first tick is immediate
@@ -596,9 +703,8 @@ async fn follow_game(
             }
         }
 
-        let foreground_key = foreground
-            .borrow_and_update()
-            .and_then(|(_, report)| report.resolve(&tracker));
+        let report = *foreground.borrow_and_update();
+        let foreground_key = report.and_then(|(_, report)| report.resolve(&tracker));
         let update = follower.update(
             lock(&shared.games).profiles(),
             &tracker,
@@ -619,6 +725,41 @@ async fn follow_game(
                 follower.game().map(session_game),
                 follower.choosing(),
             );
+        }
+        if throttle_background
+            && !update.restore_due
+            && Instant::now() >= next_pass
+            && let Some((_, report)) = report
+        {
+            // Without a known foreground nothing is applied: a process the
+            // user is working in must never be throttled (ADR-024).
+            let known = if report.pid == 0 {
+                Some(Foreground::Nothing)
+            } else {
+                foreground_key.map(Foreground::Process)
+            };
+            let candidates = background::candidates(&tracker, &seen);
+            if let Some(known) = known
+                && !candidates.is_empty()
+            {
+                let pass = BackgroundPass {
+                    session_id,
+                    candidates,
+                    tracker: tracker.clone(),
+                    profiles: lock(&shared.games).profiles().clone(),
+                    foreground: known,
+                    user_session: report.session_id,
+                };
+                let keys: Vec<ProcessKey> = pass.candidates.iter().map(|p| p.key).collect();
+                let worker = shared.clone();
+                // Journal writes and Windows calls block, so the pass runs
+                // off the runtime thread.
+                match tokio::task::spawn_blocking(move || worker.background_pass(&pass)).await {
+                    Ok(true) => seen.extend(keys),
+                    // Tried again after a pause, not on every event.
+                    _ => next_pass = Instant::now() + BACKGROUND_RETRY,
+                }
+            }
         }
         if update.restore_due {
             let name = follower.game().map_or("", |g| g.display_name.as_str());
@@ -658,7 +799,7 @@ fn only_unrestorable_left(summary: &RestoreSummary) -> bool {
 /// `operation::OperationRestorer` each, so recovery can undo any record
 /// without the module being active (ADR-020). Each module adds its own here
 /// when it lands.
-fn restorers() -> Vec<Box<dyn Restorer>> {
+pub fn restorers() -> Vec<Box<dyn Restorer>> {
     vec![
         Box::new(OperationRestorer(ProcessPriority)),
         Box::new(OperationRestorer(ProcessEcoQos)),
@@ -888,7 +1029,7 @@ mod tests {
         // No session.
         assert_eq!(s.handle_test(&request(report.clone())), Outcome::NoChange);
         // A session without process tracing (as when ETW is unavailable).
-        s.handle_test(&request(Command::StartSession));
+        s.handle_test(&request(start()));
         assert_eq!(s.handle_test(&request(report.clone())), Outcome::NoChange);
         // A client whose Windows session could not be read.
         let unknown = Client {
@@ -982,7 +1123,7 @@ mod tests {
             vec![ServiceIssue::JournalUnavailable]
         );
         assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
+            s.handle_test(&request(start())),
             Outcome::Rejected(RejectReason::JournalUnavailable)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
@@ -997,10 +1138,7 @@ mod tests {
         journal.mark_restored(id).unwrap();
 
         let s = shared_with(Journal::open(Some(&dir)), Vec::new());
-        assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
-            Outcome::Accepted
-        );
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
         assert_eq!(s.lock().machine.session_id(), Some(8));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1019,10 +1157,7 @@ mod tests {
             lock(&s.journal).records()[0].status,
             crate::journal::Status::Restored
         );
-        assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
-            Outcome::Accepted
-        );
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
         assert_eq!(s.lock().machine.session_id(), Some(5));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1044,7 +1179,7 @@ mod tests {
         assert_eq!(s.lock().machine.session_id(), Some(9));
         assert_eq!(s.status_tx.borrow().state, SessionState::AttentionRequired);
         assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
+            s.handle_test(&request(start())),
             Outcome::Rejected(RejectReason::Busy)
         );
 
@@ -1063,10 +1198,7 @@ mod tests {
             Outcome::Accepted
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
-        assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
-            Outcome::Accepted
-        );
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
         assert_eq!(s.lock().machine.session_id(), Some(10));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1122,7 +1254,7 @@ mod tests {
         let worker = {
             let s = s.clone();
             std::thread::spawn(move || {
-                let _ = done.send(s.handle_test(&request(Command::StartSession)));
+                let _ = done.send(s.handle_test(&request(start())));
             })
         };
         let outcome = answer.recv_timeout(Duration::from_secs(5));
@@ -1135,19 +1267,19 @@ mod tests {
         Request::new(1, command)
     }
 
+    fn start() -> Command {
+        Command::StartSession {
+            throttle_background: false,
+        }
+    }
+
     #[test]
     fn start_stop_and_duplicates() {
         let s = shared(true);
         let mut rx = s.status_tx.subscribe();
-        assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
-            Outcome::Accepted
-        );
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
         assert_eq!(rx.borrow_and_update().state, SessionState::Active);
-        assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
-            Outcome::NoChange
-        );
+        assert_eq!(s.handle_test(&request(start())), Outcome::NoChange);
         assert_eq!(
             s.handle_test(&request(Command::StopSession)),
             Outcome::Accepted
@@ -1162,10 +1294,10 @@ mod tests {
     #[test]
     fn a_follow_task_cannot_stop_a_newer_session() {
         let s = shared(true);
-        s.handle_test(&request(Command::StartSession));
+        s.handle_test(&request(start()));
         let first = s.lock().machine.session_id().unwrap();
         s.handle_test(&request(Command::StopSession));
-        s.handle_test(&request(Command::StartSession));
+        s.handle_test(&request(start()));
         assert_eq!(s.stop(Some(first), "stale"), Outcome::NoChange);
         assert_eq!(s.lock().machine.state(), SessionState::Active);
     }
@@ -1173,7 +1305,7 @@ mod tests {
     #[test]
     fn a_session_being_restored_ignores_its_follow_task() {
         let s = shared(true);
-        s.handle_test(&request(Command::StartSession));
+        s.handle_test(&request(start()));
         let id = s.lock().machine.session_id().unwrap();
         // As during stop(), between taking the trace and finishing.
         let _ = s.lock().machine.begin_stop();
@@ -1198,7 +1330,7 @@ mod tests {
         let s = shared(true);
         s.close();
         assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
+            s.handle_test(&request(start())),
             Outcome::Rejected(RejectReason::Busy)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
@@ -1213,7 +1345,7 @@ mod tests {
             let s = s.clone();
             tokio::task::spawn_blocking(move || {
                 tokio::spawn(async {});
-                s.handle_test(&request(Command::StartSession))
+                s.handle_test(&request(start()))
             })
             .await
             .unwrap()
@@ -1225,7 +1357,7 @@ mod tests {
     #[test]
     fn game_state_is_cleared_when_the_session_ends() {
         let s = shared(true);
-        s.handle_test(&request(Command::StartSession));
+        s.handle_test(&request(start()));
         let id = s.lock().machine.session_id().unwrap();
         let game = SessionGame {
             id: "racer".into(),
@@ -1303,7 +1435,7 @@ mod tests {
     fn unsupported_os_refuses_start() {
         let s = shared(false);
         assert_eq!(
-            s.handle_test(&request(Command::StartSession)),
+            s.handle_test(&request(start())),
             Outcome::Rejected(RejectReason::UnsupportedOs)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
@@ -1312,7 +1444,7 @@ mod tests {
     #[test]
     fn wrong_protocol_version_is_rejected() {
         let s = shared(true);
-        let mut req = request(Command::StartSession);
+        let mut req = request(start());
         req.protocol_version = 99;
         assert_eq!(
             s.handle_test(&req),

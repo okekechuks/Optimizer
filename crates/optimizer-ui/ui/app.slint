@@ -277,7 +277,9 @@ export component MainWindow inherits Window {
     // Set from optimizer_core::protocol::GAME_EXIT_GRACE_SECS.
     in property <int> game-exit-grace: 30;
 
-    // Individual optimisation toggles (UI only: not yet wired to the service).
+    // Individual optimisation toggles. Only bg-ecoqos-apps is wired: it is
+    // sent with Start as the background-app policy (ADR-024). The others are
+    // UI only until their modules or reviews land.
     // Toggles that conflict with the safety policy (ADR-011) default to off.
     in-out property <bool> net-isolate-game: false;
     in-out property <bool> net-disable-nagle: false;

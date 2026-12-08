@@ -153,6 +153,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-035 — Implement background-app policy model
 - Add allowlisted app actions and skip explanations.
 - **Acceptance:** no arbitrary process kill/suspend; every action is reversible or app-supported.
+- **Status:** Implemented (`optimizer-service::background`, ADR-024). A fixed list of background helpers (sync clients, updaters, helpers), each allowing EcoQoS and Below Normal priority, the only two actions, both reversible with registered restorers. Applied during a session to listed processes as they appear, once the foreground is confirmed, behind the shared gates; every skip is logged and counted. The UI's "Throttle idle apps (EcoQoS)" toggle is sent with Start (protocol 6) and the UI reports what was changed. Tested live on the installed service, including restore by Stop and recovery after the service was killed mid-session.
 
 ### GO-036 — Implement power-scheme discovery and restore
 - Read current scheme, select approved alternative, and restore exact prior scheme.

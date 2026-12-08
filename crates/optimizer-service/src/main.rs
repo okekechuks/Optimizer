@@ -10,6 +10,7 @@
 //!                                     Print process and game detection (development, administrator)
 //!   (no arguments)                    Started by the Service Control Manager
 
+mod background;
 mod data_dir;
 mod ecoqos;
 mod games;

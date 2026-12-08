@@ -341,3 +341,22 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Consequences:**
   - Windows may apply EcoQoS on its own to background windows while the state is "decided by Windows". That is not a change by this product, and restore returning to "decided by Windows" lets it continue.
   - Not yet run as the service (SYSTEM) on another user's process.
+
+## ADR-024 — Background-app policy
+
+- **Status:** Decided (9 December 2026); GO-035
+- **Date:** 9 December 2026
+- **Context:** GO-033 and GO-034 built two reversible per-process changes with no source of targets. OPTIMIZATION_SAFETY §3 asks for allowlisted actions on verified nonessential work, never killing or suspending, and a recorded reason for every skip. ADR-011 keeps the "Throttle idle apps (EcoQoS)" toggle on by default for narrowly classified targets.
+- **Decision:**
+  - **A fixed list.** `background::ENTRIES` names background helpers by file name: file sync clients (OneDrive, Dropbox, Google Drive, iCloud, MEGA, Adobe Creative Cloud sync), updaters (Adobe Acrobat, Java), and helpers (Office SDX helper, Creative Cloud helper, Acrobat sync, the widgets news feed). Each entry states what it is and which actions it allows. A test checks that no entry is on a protected list. Users cannot edit the list yet.
+  - **Only reversible actions.** `Action` has two values, EcoQoS (ADR-023) and Below Normal priority (ADR-022). A test checks each has a restorer that recovery runs. Nothing ends, suspends or pauses a process; adding such an action needs a new variant, an operation with a restorer, and a review.
+  - **The gates still apply.** Being listed only approves the process. It must also have a known start time, not be protected by the classifier (ADR-021), and be in the state the module starts from. Each skip is logged with its reason, and counted.
+  - **The user's toggle decides.** `StartSession` carries `throttle_background` (protocol version 6); the UI sends the "Throttle idle apps (EcoQoS)" toggle as it is when Start is pressed. Off means no background change at all. The toggle covers both actions; the label keeps its approved wording.
+  - **When it applies.** The session's follow task looks at listed processes as they are seen, already running at Start or started later (ETW), each process once per session. It waits until the UI has reported the foreground and the service has confirmed it, so a process the user is working in is never changed. Without a UI reporting the foreground nothing is applied. Journal writes run off the runtime thread.
+  - **No change after restore.** A pass holds an apply gate while it changes anything. Stop closes the gate before restoring, which waits for a running pass, so every change a pass made is in the journal before the restore reads it. Lock order: gate, then journal; neither is taken while holding the session state.
+  - **Reported as done, not as promised.** Module reports carry processes changed, skipped and failed. The UI says what was changed ("EcoQoS set on 2 background apps, priority lowered on 2 background apps."), or that nothing was turned on, or that nothing needed throttling yet. It does not claim effects the service did not report.
+- **Tested:** unit tests of the list, the actions' restorers, the counts, candidate selection and both changes on a real process under a listed name. Live on the installed service, as SYSTEM: a listed process and the real widgets feed process lowered and set to EcoQoS, reported as 2 changed per module, and restored by Stop; with the service killed mid-session, the restarted service restored all four changes before anything else.
+- **Consequences:**
+  - A listed process looked at once and skipped (for example, in the foreground at that moment) is not looked at again in that session.
+  - A listed process that later comes to the foreground keeps its change until the session ends. The list holds background programs whose windows are rarely opened during play for that reason.
+  - The list will need updating as programs are renamed. An entry that no longer matches only means nothing is changed.
