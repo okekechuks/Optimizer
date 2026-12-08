@@ -1445,6 +1445,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "game-detection"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "gdk"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3325,6 +3334,7 @@ dependencies = [
 name = "optimizer-service"
 version = "0.1.0"
 dependencies = [
+ "game-detection",
  "optimizer-core",
  "tokio",
  "windows 0.101.0",

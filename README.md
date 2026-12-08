@@ -1,8 +1,8 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state). No optimisation modules yet, so a session changes nothing on the system.  
-**Last updated:** 7 December 2026  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 in progress (process tracking and game profiles built, not yet attached to sessions). No optimisation modules yet, so a session changes nothing on the system.  
+**Last updated:** 8 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
 This documentation pack is the working source of truth for the Game Optimizer project. It records the product goals, interface requirements, selected technical direction, optimisation policies, safety rules, development workflow, task backlog, and release expectations discussed so far.
@@ -94,6 +94,9 @@ target\debug\game-optimizer-service.exe run
 # Install as a real Windows service (administrator terminal). Copies the binary to Program Files.
 target\release\game-optimizer-service.exe install
 target\release\game-optimizer-service.exe uninstall
+
+# Development: print process starts/stops and running profiled games (administrator terminal).
+target\debug\game-optimizer-service.exe watch [profiles.json]
 ```
 
 Release UI builds only connect to the installed service, not to a console instance (ADR-015).
@@ -101,6 +104,7 @@ Release UI builds only connect to the installed service, not to a console instan
 ## Repository layout
 
 ```text
+crates/game-detection/     Process tracking (ETW + snapshot), PID-reuse-safe identity, game profiles
 crates/optimizer-core/     Shared logic: IPC protocol, framing, session state machine
 crates/optimizer-service/  Windows Service: pipe server, session owner, install/uninstall
 crates/optimizer-ui/       UI and tray host (Slint)

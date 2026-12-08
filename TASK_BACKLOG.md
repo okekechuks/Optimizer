@@ -83,18 +83,22 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ## M2 — Game and process awareness
 
 ### GO-020 — Implement ETW process event collector
+- **Status:** Implemented (`game-detection::sys::ProcessTrace`, ADR-016). Tested elevated: start and stop events carry (PID, creation time, parent, session, NT image path). Events arrive 1.0 to 2.7 s after the process starts or exits. A session left by a killed run is replaced. An external `logman stop` is reported as the trace ending. Without admin it fails cleanly with access denied and leaves no session. Not yet run inside the installed service (stripped privileges).
 - Subscribe to process start/stop events and handle session shutdown.
 - **Acceptance:** events include a validated process identity; ETW failure is reported cleanly.
 
 ### GO-021 — Implement process snapshot/resynchronisation
+- **Status:** Implemented (`sys::snapshot`, `ProcessTracker::reconcile`). Resync triggers: RT_LostEvent records, and the session's lost counters polled every 5 s. Tested elevated: 287 processes tracked, all with readable creation times. ETW creation time equals `GetProcessTimes`, so snapshot entries match later stop events. Real event loss has not been forced in a test.
 - Enumerate existing processes at service startup and after ETW event loss.
 - **Acceptance:** tracking state reconciles with the current process list.
 
 ### GO-022 — Implement process identity and PID-reuse protection
+- **Status:** Implemented (`identity`, `tracker`). Unit tests: a stale stop is ignored, a reused PID reports the old process stopped and the new one started, an old key never resolves to the new process, and a reused parent PID is not a parent.
 - Track PID together with creation identity/time and executable identity.
 - **Acceptance:** a reused PID cannot inherit the previous process's optimisation state.
 
 ### GO-023 — Implement game profile model
+- **Status:** Model, validation and matching implemented (`profile`, ADR-016), with unit tests and an elevated `watch` test. Open: where the service loads profiles from, the file ACL, and how users add games.
 - Store game executable identity and optional launcher/anti-cheat/dependency associations.
 - **Acceptance:** profiles are versioned and validated; unknown dependencies are not automatically trusted.
 

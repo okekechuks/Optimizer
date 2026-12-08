@@ -166,3 +166,20 @@ Record decisions here before implementation hardens them into code. Each entry s
   - Release builds of the UI only accept a pipe whose server process is the registered service (`GetNamedPipeServerProcessId` checked against the SCM). Debug builds skip this check so `game-optimizer-service run` works in a console.
   - Messages: length-prefixed JSON, at most 64 KiB, with unknown fields and commands rejected. A malformed or oversized frame drops that client only.
 - **Consequences:** Any interactive user on the PC can start or stop a session. That is acceptable for a single-user gaming PC and should be reviewed if multi-user support matters. Identifying the calling user (pipe impersonation) can be added when per-user state exists. The service memory budget is still to be measured on the installed service.
+
+## ADR-016 — Process identity, detection sources and game profile matching
+
+- **Status:** Selected direction (GO-020 to GO-023); profile storage and editing still open
+- **Date:** 8 December 2026
+- **Context:** Game detection supplies session context (ADR-013). It must not mistake a reused PID for an earlier process, must recover when ETW loses events, and must not trust processes as game dependencies just because of their name or parentage (ARCHITECTURE §3.3, OPTIMIZATION_SAFETY §2.2).
+- **Decision:**
+  - A process is identified by PID and kernel creation time. A stop event or a held key only matches the process with the same creation time, so a reused PID never inherits earlier state. If the creation time cannot be read, the executable name must also match. As the service (LocalSystem) every creation time was readable in testing.
+  - Sources:
+    - Process starts and stops come from a real-time ETW consumer of Microsoft-Windows-Kernel-Process (keyword 0x10), with fields decoded by TDH.
+    - A full snapshot (Toolhelp, plus `GetProcessTimes` and `QueryFullProcessImageNameW`) is taken after tracing starts and again whenever events are lost. Loss is detected both from RT_LostEvent records and by polling the session's lost-event counters.
+    - Each consumer uses its own session name. A session left behind by a killed run is stopped and replaced.
+  - Profiles are a versioned JSON file (`schema_version: 1`). Each one lists the game's executables, plus dependencies with a role (launcher, anti-cheat, voice, other). It is validated before use: id format, bare `.exe` file names, size limits, unique ids, and no game executable shared between profiles.
+  - Matching is by executable file name, case-insensitively. Shared Windows hosts (`svchost.exe`, `explorer.exe`, script hosts and similar) and this product's own executables cannot be listed.
+  - Only listed executables count as dependencies. A child process of the game is not trusted as one.
+- **Measured:** Events arrive 1.0 to 2.7 s after a process starts or exits (1 s flush timer). That is acceptable for session context. A millisecond flush timer could reduce it at the cost of more wake-ups.
+- **Open:** Where the service reads profiles from, who may write that file, and how users add a game. Any user-writable location would let a standard user change what the SYSTEM service trusts, so the file needs an ACL like the service binary's, or edits must go through the pipe with validation.
