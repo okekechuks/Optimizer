@@ -466,3 +466,17 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Consequences:**
   - `Left` can also be the result when another live copy of the service holds the provider. Only one copy runs, so this is a sign of a leftover or a second install.
   - Tests that kill a process and tests that need administrator rights need an elevated runner (GO-047, GO-073).
+
+## ADR-029 — Filter sets in one transaction (GO-042)
+
+- **Status:** Decided (9 December 2026); GO-042.
+- **Date:** 9 December 2026
+- **Context:** A network rule is often several filters, for example IPv4 and IPv6, or one per executable. If some go in and others fail, the result is a half-applied policy that nobody chose. OPTIMIZATION_SAFETY §2.3 asks for explicit transactions and a check after applying.
+- **Decision:**
+  - **`Engine::add_filters`** adds a set in one WFP transaction. If any add fails, the transaction is aborted and none of the set exists. Every filter is checked for conditions before the transaction begins, so a filter that would match everything stops the whole set before anything is added.
+  - **Read back after commit.** The set is listed again. If any filter is missing, the rest of the set is removed and the call fails with `NotVerified`. A partial set is never left active, even after a commit that succeeded.
+  - **`Engine::delete_filters`** removes a set in one transaction. Every key is checked first: one unknown key (`NotFound`) or one filter of another program (`NotProductOwned`) and nothing is removed. A key listed twice is removed once.
+  - `add_filter` and `delete_filter` are the same calls with a set of one.
+- **Tested:** 3 new elevated tests, 18 in the crate, all passed as administrator with `NETWORK_ENGINE_REQUIRE_ELEVATED=1`. A set of three, IPv4 and IPv6, added and listed whole. A set whose third filter Windows refuses (it reuses the first one's key) leaves neither of the two added before it, and an existing filter is untouched. A set holding a filter with no conditions is refused before anything is added. A removal that includes another program's filter or an unknown key removes nothing, and a whole set with a repeated key is removed.
+- **Not tested:** the `NotVerified` path. It needs a committed filter to disappear before the read-back, which no test can arrange safely. Its cleanup uses `delete_filters`, which is tested.
+- **Not decided here:** service wiring. Nothing applies network rules yet. GO-044 is the first feature that blocks anything, and it wires `NetworkSession` into Start, Stop, shutdown and recovery.

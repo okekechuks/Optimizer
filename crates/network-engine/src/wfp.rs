@@ -16,6 +16,7 @@
 //!
 //! No function takes a raw handle or an arbitrary key to enumerate or delete.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr;
@@ -79,6 +80,9 @@ pub enum WfpError {
     /// A filter must say which traffic it matches. One with no conditions
     /// would match everything.
     NoConditions,
+    /// A set of filters was committed but not all of them could be read
+    /// back. The rest of the set was removed.
+    NotVerified,
 }
 
 impl WfpError {
@@ -104,6 +108,9 @@ impl fmt::Display for WfpError {
             Self::NotFound => f.write_str("no such network rule"),
             Self::NotProductOwned => f.write_str("that network rule is not this product's"),
             Self::NoConditions => f.write_str("a network rule needs at least one condition"),
+            Self::NotVerified => f.write_str(
+                "network rules were applied but could not be confirmed, so they were removed",
+            ),
         }
     }
 }
@@ -361,12 +368,53 @@ impl Engine {
 
     /// Adds a filter that belongs to this product. Returns its key.
     pub fn add_filter(&mut self, spec: &FilterSpec<'_>) -> Result<GUID, WfpError> {
-        if spec.conditions.is_empty() {
+        let keys = self.add_filters(std::slice::from_ref(spec))?;
+        Ok(keys[0])
+    }
+
+    /// Adds filters that belong to this product in one transaction: all of
+    /// them or none (GO-042). Then reads them back, and if any is missing,
+    /// removes the rest of the set and fails, so a partial set never stays
+    /// active. Returns the keys in the order of `specs`.
+    pub fn add_filters(&mut self, specs: &[FilterSpec<'_>]) -> Result<Vec<GUID>, WfpError> {
+        let keys = specs.iter().map(|_| new_key()).collect::<Result<_, _>>()?;
+        self.add_filters_keyed(specs, keys)
+    }
+
+    fn add_filters_keyed(
+        &mut self,
+        specs: &[FilterSpec<'_>],
+        keys: Vec<GUID>,
+    ) -> Result<Vec<GUID>, WfpError> {
+        // Checked before anything is added.
+        if specs.iter().any(|spec| spec.conditions.is_empty()) {
             return Err(WfpError::NoConditions);
         }
-        let key = new_key()?;
-        add_filter_raw(self.handle, Some(PROVIDER_KEY), SUBLAYER_KEY, key, spec)?;
-        Ok(key)
+        if specs.is_empty() {
+            return Ok(keys);
+        }
+        let transaction = Transaction::begin(self.handle)?;
+        for (spec, key) in specs.iter().zip(&keys) {
+            add_filter_raw(self.handle, Some(PROVIDER_KEY), SUBLAYER_KEY, *key, spec)?;
+        }
+        transaction.commit()?;
+
+        // Verify the policy after applying it (OPTIMIZATION_SAFETY §2.3).
+        let listed: HashSet<u128> = self
+            .owned_filters()?
+            .iter()
+            .map(|f| f.key.to_u128())
+            .collect();
+        let present: Vec<GUID> = keys
+            .iter()
+            .copied()
+            .filter(|key| listed.contains(&key.to_u128()))
+            .collect();
+        if present.len() != keys.len() {
+            let _ = self.delete_filters(&present);
+            return Err(WfpError::NotVerified);
+        }
+        Ok(keys)
     }
 
     /// The filters of this product, and no others.
@@ -377,25 +425,47 @@ impl Engine {
     /// Removes one filter of this product. Another program's filter is left
     /// alone and reported as [`WfpError::NotProductOwned`].
     pub fn delete_filter(&mut self, key: GUID) -> Result<(), WfpError> {
+        self.delete_filters(&[key])
+    }
+
+    /// Removes filters of this product in one transaction: all of them or
+    /// none. If any key is unknown ([`WfpError::NotFound`]) or not this
+    /// product's ([`WfpError::NotProductOwned`]), nothing is removed. A key
+    /// listed twice is removed once.
+    pub fn delete_filters(&mut self, keys: &[GUID]) -> Result<(), WfpError> {
+        let mut seen = HashSet::new();
+        let keys: Vec<GUID> = keys
+            .iter()
+            .copied()
+            .filter(|key| seen.insert(key.to_u128()))
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
         // The transaction holds the filter database still between the
-        // ownership check and the delete.
+        // ownership checks and the deletes.
         let transaction = Transaction::begin(self.handle)?;
-        let mut filter: *mut FWPM_FILTER0 = ptr::null_mut();
-        // SAFETY: valid key and out-pointer; the result is freed below.
-        let code = unsafe { FwpmFilterGetByKey0(self.handle, &key, &mut filter) };
-        if !found("FwpmFilterGetByKey0", code, FWP_E_FILTER_NOT_FOUND)? {
-            return Err(WfpError::NotFound);
+        // Every key is checked before any is deleted.
+        for key in &keys {
+            let mut filter: *mut FWPM_FILTER0 = ptr::null_mut();
+            // SAFETY: valid key and out-pointer; the result is freed below.
+            let code = unsafe { FwpmFilterGetByKey0(self.handle, key, &mut filter) };
+            if !found("FwpmFilterGetByKey0", code, FWP_E_FILTER_NOT_FOUND)? {
+                return Err(WfpError::NotFound);
+            }
+            // SAFETY: Windows returned a filter, valid until freed.
+            let ours = unsafe { is_ours(&*filter) };
+            free(filter);
+            if !ours {
+                return Err(WfpError::NotProductOwned);
+            }
         }
-        // SAFETY: Windows returned a filter, valid until freed.
-        let ours = unsafe { is_ours(&*filter) };
-        free(filter);
-        if !ours {
-            return Err(WfpError::NotProductOwned);
+        for key in &keys {
+            // SAFETY: valid key, checked above.
+            check("FwpmFilterDeleteByKey0", unsafe {
+                FwpmFilterDeleteByKey0(self.handle, key)
+            })?;
         }
-        // SAFETY: valid key.
-        check("FwpmFilterDeleteByKey0", unsafe {
-            FwpmFilterDeleteByKey0(self.handle, &key)
-        })?;
         transaction.commit()
     }
 
@@ -828,5 +898,120 @@ mod tests {
                 sublayer: true
             }
         );
+    }
+
+    fn owned_keys(engine: &Engine) -> Vec<u128> {
+        let mut keys: Vec<u128> = engine
+            .owned_filters()
+            .unwrap()
+            .iter()
+            .map(|f| f.key.to_u128())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn a_set_of_filters_is_added_whole() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        let conditions = [Condition::RemotePort(9)];
+        let v6 = FilterSpec {
+            layer: Layer::ConnectV6,
+            ..spec("Game Optimizer test v6", &conditions)
+        };
+        let keys = engine
+            .add_filters(&[
+                spec("Game Optimizer test 1", &conditions),
+                spec("Game Optimizer test 2", &conditions),
+                v6,
+            ])
+            .unwrap();
+        assert_eq!(keys.len(), 3);
+        let mut expected: Vec<u128> = keys.iter().map(|k| k.to_u128()).collect();
+        expected.sort_unstable();
+        assert_eq!(owned_keys(&engine), expected);
+        let listed = engine.owned_filters().unwrap();
+        let v6 = listed.iter().find(|f| f.key == keys[2]).unwrap();
+        assert_eq!(v6.layer, Some(Layer::ConnectV6));
+        // An empty set changes nothing.
+        assert_eq!(engine.add_filters(&[]), Ok(Vec::new()));
+        assert_eq!(owned_keys(&engine).len(), 3);
+    }
+
+    #[test]
+    fn a_set_that_fails_part_way_leaves_none_of_it() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        let conditions = [Condition::RemotePort(9)];
+        let before = engine
+            .add_filter(&spec("Game Optimizer test: already there", &conditions))
+            .unwrap();
+
+        // The third add reuses the first key, so Windows refuses it after
+        // two were added inside the transaction.
+        let (a, b) = (new_key().unwrap(), new_key().unwrap());
+        let specs = [
+            spec("Game Optimizer test a", &conditions),
+            spec("Game Optimizer test b", &conditions),
+            spec("Game Optimizer test a again", &conditions),
+        ];
+        let failed = engine.add_filters_keyed(&specs, vec![a, b, a]);
+        assert!(
+            matches!(
+                failed,
+                Err(WfpError::Call {
+                    call: "FwpmFilterAdd0",
+                    ..
+                })
+            ),
+            "{failed:?}"
+        );
+        assert!(!exists(&engine, a));
+        assert!(!exists(&engine, b));
+        // What was there before is untouched.
+        assert_eq!(owned_keys(&engine), vec![before.to_u128()]);
+
+        // A filter matching everything is refused before anything is added.
+        let refused = engine.add_filters(&[
+            spec("Game Optimizer test ok", &conditions),
+            spec("matches everything", &[]),
+        ]);
+        assert_eq!(refused, Err(WfpError::NoConditions));
+        assert_eq!(owned_keys(&engine), vec![before.to_u128()]);
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_done_whole_removes_nothing() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        let foreign = add_foreign(&engine);
+        let conditions = [Condition::RemotePort(9)];
+        let keys = engine
+            .add_filters(&[
+                spec("Game Optimizer test 1", &conditions),
+                spec("Game Optimizer test 2", &conditions),
+            ])
+            .unwrap();
+        let (one, two) = (keys[0], keys[1]);
+
+        // Another program's filter in the set: nothing is removed.
+        assert_eq!(
+            engine.delete_filters(&[one, foreign]),
+            Err(WfpError::NotProductOwned)
+        );
+        // An unknown key in the set: nothing is removed.
+        assert_eq!(
+            engine.delete_filters(&[one, new_key().unwrap()]),
+            Err(WfpError::NotFound)
+        );
+        assert!(exists(&engine, one) && exists(&engine, two));
+        assert!(exists(&engine, foreign));
+
+        // A whole set, with a key listed twice, is removed once.
+        engine.delete_filters(&[one, two, one]).unwrap();
+        assert!(owned_keys(&engine).is_empty());
+        assert!(exists(&engine, foreign));
+        assert_eq!(engine.delete_filters(&[]), Ok(()));
     }
 }

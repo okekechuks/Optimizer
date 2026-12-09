@@ -184,6 +184,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** closing the session releases test filters; crash tests verify cleanup.
 
 ### GO-042 — Implement transactional filter application
+- **Status:** Implemented (`Engine::add_filters` and `delete_filters`, ADR-029). Sets of filters are added or removed in one transaction, all or none, and an added set is read back. A set that fails part way was shown to leave none of it. 3 new elevated tests passed. Service wiring comes with GO-044.
 - Add/remove related rules in explicit transactions.
 - **Acceptance:** failed transaction leaves no partial active rule set.
 
