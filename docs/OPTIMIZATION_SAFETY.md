@@ -29,6 +29,8 @@ Some prohibited items have been reopened for review (ADR-011). A reopened item s
 
 Strict mode is not automatically part of the first release. It is a separate security-sensitive milestone with a go/no-go review.
 
+On 9 December 2026 the product owner made the allowlist the v1 network mode (ADR-031). Every Mode B condition above still applies to it. The review is docs/REVIEW_NETWORK_ALLOWLIST.md.
+
 ### 2.2 Allowlist dependencies
 
 A game profile may need:

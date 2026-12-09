@@ -193,12 +193,14 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - Build/test application-specific rules using supported identity data.
 - **Acceptance:** correct process identity is matched for IPv4/IPv6 connection scenarios in the supported matrix.
 
-### GO-044 — Implement Network Blocklist Mode
-- **Input:** docs/RESEARCH_NETWORK_BLOCKING.md (9 December 2026). Recommends blocking named programs only, no service stopping in v1, and Delivery Optimization limits for update traffic. Product owner decisions are listed in its section 7.
-- Restrict explicitly selected background applications only.
-- **Acceptance:** game connectivity and system networking remain intact in test profiles; failures are visible.
+### GO-044 — Implement Network Allowlist Mode, step 1 (computed block list)
+- **Changed 9 December 2026 (ADR-031):** the owner chose an allowlist over a block list. Design and open decisions: docs/REVIEW_NETWORK_ALLOWLIST.md. Earlier input: docs/RESEARCH_NETWORK_BLOCKING.md.
+- **Waiting for:** the owner's answers D1 to D7 in the review's section 8.
+- Decide each program file of the user: kept online (Windows folder, critical classifier category, game list and programs a running game started, launcher, keep-online list, unverified) or blocked. Add one Block per IP version for each blocked file at Start, and for each program that starts during the session. Wire `NetworkSession` into Start, Stop, shutdown and recovery. Add a network option to `StartSession`.
+- **Acceptance:** programs that are not kept online cannot connect out during a session; services, the game, its launcher and anti-cheat are unaffected in test profiles; every Block is gone after Stop and after a killed service; failures are visible.
 
 ### GO-045 — Implement exceptions and dependency profiles
+- With ADR-031 this is the keep-online list: voice chat (by default if decision D2 is accepted), VPN programs the classifier does not already protect as networking software, programs the user adds (D6), and the list shown before Start of the programs that will lose network access. DNS and DHCP need no exception: they are services under service accounts and are not expected to match (test T3 confirms it).
 - Add user-approved launcher, anti-cheat, DNS/DHCP, voice/VPN, and game service exceptions as applicable.
 - **Acceptance:** unknown dependencies are surfaced rather than silently blocked.
 
@@ -211,6 +213,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** conflicts are detected/reported; the app does not disable another firewall.
 
 ### GO-048 — Strict Allowlist feasibility and safety review
+- **Status:** Review written (docs/REVIEW_NETWORK_ALLOWLIST.md, 9 December 2026): conditional go. Step 1 waits for the owner's decisions. Step 2 (strict default-deny) also needs the wrapper changes of section 4 and tests T1 to T10 of section 7.
 - Also covers the "Game-only internet isolation" toggle (ADR-011).
 - Evaluate shared service hosts, DNS/DHCP, launchers, anti-cheat, and failure modes.
 - **Acceptance:** written go/no-go decision; no strict mode ships without passing the review.

@@ -1,7 +1,7 @@
 # Research: how game boosters limit network use, and which services are safe to stop
 
 **Date:** 9 December 2026
-**Status:** Research input for GO-044 and GO-045. Nothing here is a decision.
+**Status:** Research input for GO-044 and GO-045. Nothing here is a decision. On 9 December 2026 the product owner chose an allowlist instead of the block list recommended in section 6 (ADR-031). The service, Windows Update and Delivery Optimization findings still apply. See docs/REVIEW_NETWORK_ALLOWLIST.md.
 **Audience:** the product owner and the engineers who build Blocklist Mode.
 
 ## 1. Short answer
