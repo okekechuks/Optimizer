@@ -400,11 +400,16 @@ impl Engine {
         transaction.commit()?;
 
         // Verify the policy after applying it (OPTIMIZATION_SAFETY §2.3).
-        let listed: HashSet<u128> = self
-            .owned_filters()?
-            .iter()
-            .map(|f| f.key.to_u128())
-            .collect();
+        // A failed read-back is a failed set: the caller gets no keys, so
+        // the set must not stay active. If even the removal fails, closing
+        // the session still removes it.
+        let listed: HashSet<u128> = match self.owned_filters() {
+            Ok(listed) => listed.iter().map(|f| f.key.to_u128()).collect(),
+            Err(e) => {
+                let _ = self.delete_filters(&keys);
+                return Err(e);
+            }
+        };
         let present: Vec<GUID> = keys
             .iter()
             .copied()
