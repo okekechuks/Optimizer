@@ -1,8 +1,8 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 started: a recovery journal restores unfinished changes after a crash or restart (GO-030). No optimisation modules yet, so a session changes nothing on the system.  
-**Last updated:** 8 December 2026  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 implemented: a recovery journal records every change before it is made and restores unfinished changes after a crash or restart. A session can lower the priority of and set EcoQoS on a fixed list of background helpers ("Throttle idle apps", on by default), and switch to the High performance power plan while plugged in (off by default). Stop restores everything. The other toggles are not applied yet; three of them await a product decision (ADR-026).  
+**Last updated:** 9 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
 This documentation pack is the working source of truth for the Game Optimizer project. It records the product goals, interface requirements, selected technical direction, optimisation policies, safety rules, development workflow, task backlog, and release expectations discussed so far.
@@ -60,7 +60,7 @@ This is the selected engineering direction from the prior design discussion. Ind
 
 - Windows 11 24H2 or later, x64 only (ADR-012, docs/SUPPORT_MATRIX.md).
 - Manual start only. Blocklist network mode by default. RAM temperature only from a reliable sensor. Vendor GPU APIs decided by evaluation (ADR-013).
-- All nine draft toggles stay. Six of them are reopened for safety review and stay inactive until approved (ADR-011).
+- All nine draft toggles stay. Six of them are reopened for safety review and stay inactive until approved (ADR-011). A tenth, "High Performance power plan (plugged in)", was added on 9 December 2026 (ADR-025).
 
 ### Still open
 
@@ -109,7 +109,8 @@ The installed service keeps the game list (`profiles.json`) and its log in `%Pro
 crates/game-detection/     Process tracking (ETW + snapshot), PID-reuse-safe identity, game profiles
 crates/optimizer-core/     Shared logic: IPC protocol, framing, session state machine
 crates/process-engine/     Protected-process classification: which processes may never be touched, and why
-crates/optimizer-service/  Windows Service: pipe server, session owner, install/uninstall
+crates/optimizer-service/  Windows Service: pipe server, session owner, recovery journal, the
+                           priority, EcoQoS, background and power plan modules, install/uninstall
 crates/optimizer-ui/       UI and tray host (Slint)
   ui/app.slint             Main window layout from the approved draft
   src/main.rs              Wiring: settings, telemetry, service client, tray

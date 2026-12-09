@@ -1,4 +1,4 @@
-//! UI <-> service IPC protocol, version 3 (docs/ARCHITECTURE.md §4).
+//! UI <-> service IPC protocol, version 7 (docs/ARCHITECTURE.md §4).
 //!
 //! The UI may only send the fixed commands below. There is no way to pass
 //! paths, command lines or other free-form instructions to the service.

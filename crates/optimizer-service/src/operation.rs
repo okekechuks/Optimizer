@@ -48,9 +48,11 @@ impl Recorded {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpError {
     /// The target does not exist, is no longer the one that was recorded
-    /// (for a process: same PID, different creation time), or is in a state
+    /// (for a process: same PID, different creation time), is in a state
     /// this operation never touches (for a process: a priority class it does
-    /// not manage). Applying skips it; restoring leaves it as it is.
+    /// not manage), or the state to write no longer exists (for the power
+    /// plan: a plan deleted since). Applying skips it; restoring leaves it as
+    /// it is and records why.
     Gone(String),
     /// Reading or writing failed.
     Failed(ErrorInfo),
@@ -239,7 +241,13 @@ fn roll_back<O: Operation>(
         }
         _ => match write_verified(op, recorded, target, original) {
             Ok(()) => journal.mark_restored(record),
-            Err(restore_error) => {
+            Err(OpError::Gone(why)) => {
+                // The original cannot be written any more: say so, do not retry.
+                let marked = journal.mark_not_restorable(record, &why);
+                report(record, marked);
+                return failed(error);
+            }
+            Err(OpError::Failed(restore_error)) => {
                 log_warn!(
                     "journal record {record}: putting the original back failed: {}",
                     restore_error.detail
@@ -262,23 +270,20 @@ fn report(record: u64, marked: Result<(), crate::journal::JournalError>) {
     }
 }
 
-/// Writes `state` and reads it back.
+/// Writes `state` and reads it back. `Gone` means the state cannot be
+/// written at all; retrying will not help.
 fn write_verified<O: Operation>(
     op: &O,
     recorded: &Recorded,
     target: &O::Target,
     state: &O::State,
-) -> Result<(), ErrorInfo> {
-    let as_error = |err| match err {
-        OpError::Gone(why) => error(why),
-        OpError::Failed(error) => error,
-    };
-    op.write(recorded, target, state).map_err(as_error)?;
-    match op.read(target).map_err(as_error)? {
+) -> Result<(), OpError> {
+    op.write(recorded, target, state)?;
+    match op.read(target)? {
         now if now == *state => Ok(()),
-        now => Err(error(format!(
+        now => Err(OpError::Failed(error(format!(
             "the state did not take effect (found {now:?})"
-        ))),
+        )))),
     }
 }
 
@@ -314,7 +319,8 @@ impl<O: Operation> Restorer for OperationRestorer<O> {
             )),
             Ok(_) => match write_verified(op, &recorded, &target, &original) {
                 Ok(()) => RestoreResult::Restored,
-                Err(error) => RestoreResult::Failed(error),
+                Err(OpError::Gone(why)) => RestoreResult::NotRestorable(why),
+                Err(OpError::Failed(error)) => RestoreResult::Failed(error),
             },
         }
     }

@@ -257,10 +257,13 @@ fn apply_message(
 }
 
 /// What the service reports it changed, in words. Only what it reports:
-/// nothing is claimed that the service did not do (ADR-011).
-fn modules_text(modules: &[ModuleReport]) -> String {
+/// nothing is claimed that the service did not do (ADR-011). `watching` is
+/// whether the service still sees programs start, which background
+/// throttling of later programs needs.
+fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     if modules.is_empty() {
-        return "No optimisations are turned on, so nothing on the system was changed.".into();
+        // Some toggles are shown but not yet applied by the service.
+        return "None of the optimisations this version can apply are turned on, so nothing on the system was changed.".into();
     }
     let count = |id| {
         modules
@@ -289,8 +292,10 @@ fn modules_text(modules: &[ModuleReport]) -> String {
         done.push(format!("priority lowered on {}", apps(priority)));
     }
     let background_on = modules.iter().any(|m| m.module != ModuleId::PowerScheme);
-    let mut text = if done.is_empty() && background_on {
+    let mut text = if done.is_empty() && background_on && watching {
         "No background apps from the list needed throttling so far; any that start are throttled then.".to_owned()
+    } else if done.is_empty() && background_on {
+        "No background apps from the list were throttled.".to_owned()
     } else if done.is_empty() {
         "Nothing on the system needed changing.".to_owned()
     } else {
@@ -323,7 +328,8 @@ fn ui_state(state: CoreState) -> SessionState {
 }
 
 pub fn status_text(status: &ServiceStatus) -> String {
-    let applied = modules_text(&status.modules);
+    let watching = !status.issues.contains(&ServiceIssue::DetectionUnavailable);
+    let applied = modules_text(&status.modules, watching);
     let base = match status.state {
         CoreState::Idle if !status.os_supported => {
             "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
@@ -499,7 +505,14 @@ mod tests {
             report(ModuleId::ProcessEcoqos, 0, 2, 0),
             report(ModuleId::ProcessPriority, 0, 2, 0),
         ];
-        assert!(status_text(&s).contains("No background apps from the list needed throttling"));
+        assert!(status_text(&s).contains("any that start are throttled then"));
+        // Without game detection nothing is throttled later, so it is not
+        // promised.
+        s.issues = vec![ServiceIssue::DetectionUnavailable];
+        let text = status_text(&s);
+        assert!(text.contains("No background apps from the list were throttled."));
+        assert!(!text.contains("throttled then"), "{text}");
+        s.issues.clear();
         s.modules = vec![
             report(ModuleId::ProcessEcoqos, 2, 0, 0),
             report(ModuleId::ProcessPriority, 1, 1, 0),

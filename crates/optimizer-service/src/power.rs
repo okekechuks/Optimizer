@@ -11,8 +11,9 @@
 //!   under review (GO-038).
 //! - Only on AC power. On battery, or when the power source is unknown on a
 //!   PC with a battery, it does nothing.
-//! - It does not switch away from Ultimate Performance or High performance,
-//!   which already favour performance.
+//! - It does not switch away from a plan that already favours performance:
+//!   Ultimate Performance, High performance, or any copy of them, which
+//!   Windows marks with the High performance personality.
 //!
 //! The active scheme is one machine-wide value. The change goes through
 //! `operation::apply`, so the user's plan is in the journal first, and
@@ -26,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree, WIN32_ERROR};
 use windows::Win32::System::Power::{
     ACCESS_SCHEME, GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme,
-    PowerSetActiveScheme, SYSTEM_POWER_STATUS,
+    PowerReadACValueIndex, PowerSetActiveScheme, SYSTEM_POWER_STATUS,
 };
 use windows::core::GUID;
 
@@ -39,6 +40,14 @@ pub const HIGH_PERFORMANCE: Scheme = Scheme(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c63
 /// The Ultimate Performance plan. Never selected (GO-038); a user who chose
 /// it is left on it.
 pub const ULTIMATE_PERFORMANCE: Scheme = Scheme(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
+
+/// `GUID_POWERSCHEME_PERSONALITY`: which built-in plan a plan is based on.
+const PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+/// `NO_SUBGROUP_GUID`: the personality is not in a settings subgroup.
+const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+/// The personality of High performance, Ultimate Performance and their
+/// copies (Power saver is 0, Balanced 2).
+const PERSONALITY_HIGH_PERFORMANCE: u32 = 1;
 
 /// A power scheme, by GUID. Recorded as the usual lowercase text form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,14 +177,43 @@ fn check(source: PowerSource, available: &[Scheme], target: Scheme) -> Result<()
     Ok(())
 }
 
+/// Whether `scheme` favours performance, by its plugged-in personality.
+/// `None` if Windows cannot say.
+fn favours_performance(scheme: Scheme) -> Option<bool> {
+    let guid = scheme.guid();
+    let mut personality = 0u32;
+    // SAFETY: valid GUID pointers and one out-value, all outliving the call.
+    let result = unsafe {
+        PowerReadACValueIndex(
+            None,
+            Some(&guid as *const GUID),
+            Some(&NO_SUBGROUP as *const GUID),
+            Some(&PERSONALITY as *const GUID),
+            &mut personality,
+        )
+    };
+    (result == ERROR_SUCCESS).then_some(personality == PERSONALITY_HIGH_PERFORMANCE)
+}
+
 /// Applies `target` unless the user is already on a performance plan.
 fn switch_to(journal: &mut Journal, session_id: u64, target: Scheme) -> ApplyOutcome {
     let op = PowerScheme;
     match op.read(&ActiveScheme {}) {
-        Ok(current) if current == ULTIMATE_PERFORMANCE || current == HIGH_PERFORMANCE => {
-            return ApplyOutcome::Skipped("a high-performance power plan is already active".into());
-        }
-        Ok(_) => {}
+        // A copy made with `powercfg -duplicatescheme` has its own GUID, so
+        // the personality is what tells a performance plan.
+        Ok(current) => match favours_performance(current) {
+            Some(false) if current != HIGH_PERFORMANCE && current != ULTIMATE_PERFORMANCE => {}
+            Some(_) => {
+                return ApplyOutcome::Skipped(
+                    "the active power plan already favours performance".into(),
+                );
+            }
+            None => {
+                return ApplyOutcome::Skipped(
+                    "Windows cannot say what kind of plan the active power plan is".into(),
+                );
+            }
+        },
         Err(OpError::Gone(why)) => return ApplyOutcome::Skipped(why),
         Err(OpError::Failed(error)) => {
             return ApplyOutcome::Failed {
@@ -254,9 +292,10 @@ impl Operation for PowerScheme {
         scheme: &Scheme,
     ) -> Result<(), OpError> {
         if !schemes().contains(scheme) {
-            return Err(OpError::Failed(ErrorInfo::new(
-                None,
-                format!("the power scheme {scheme} no longer exists"),
+            // Restore cannot put back a plan the user has deleted since:
+            // `Gone` makes the record not restorable instead of retrying.
+            return Err(OpError::Gone(format!(
+                "the power plan {scheme} no longer exists; the active plan is left as it is"
             )));
         }
         let guid = scheme.guid();
@@ -289,7 +328,9 @@ mod tests {
     use crate::operation::OperationRestorer;
     use crate::process_target::testing::temp_dir;
     use std::sync::Mutex;
-    use windows::Win32::System::Power::{PowerDeleteScheme, PowerDuplicateScheme};
+    use windows::Win32::System::Power::{
+        PowerDeleteScheme, PowerDuplicateScheme, PowerWriteACValueIndex,
+    };
 
     /// Tests that switch the machine's plan run one at a time.
     static MACHINE: Mutex<()> = Mutex::new(());
@@ -361,9 +402,11 @@ mod tests {
             assert!(Scheme::parse(bad).is_none(), "{bad}");
             assert!(serde_json::from_value::<Scheme>(serde_json::json!(bad)).is_err());
         }
-        // This machine has plans, and the active one is among them.
+        // This machine has plans, and the active one is among them, with a
+        // personality Windows can read.
         let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
         assert!(schemes().contains(&active()));
+        assert!(favours_performance(active()).is_some());
     }
 
     #[test]
@@ -463,6 +506,64 @@ mod tests {
             assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
         }
         assert!(journal.records().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_of_a_performance_plan_is_left_alone() {
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let users = TempScheme::new();
+        let target = TempScheme::new();
+        // As `powercfg -duplicatescheme` of Ultimate Performance would make:
+        // a new GUID with the High performance personality.
+        let guid = users.scheme.guid();
+        // SAFETY: valid GUID pointers that outlive the call.
+        let written = unsafe {
+            PowerWriteACValueIndex(
+                None,
+                &guid,
+                Some(&NO_SUBGROUP as *const GUID),
+                Some(&PERSONALITY as *const GUID),
+                PERSONALITY_HIGH_PERFORMANCE,
+            )
+        };
+        assert_eq!(written, ERROR_SUCCESS);
+        assert_eq!(favours_performance(users.scheme), Some(true));
+        users.activate(users.scheme);
+        let dir = temp_dir("power-e");
+        let mut journal = Journal::open(Some(&dir));
+        let outcome = switch_to(&mut journal, 1, target.scheme);
+        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+        assert_eq!(active(), users.scheme);
+        assert!(journal.records().is_empty());
+        drop(target);
+        drop(users);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_original_plan_is_not_restorable_and_not_retried() {
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let users = TempScheme::new();
+        users.activate(users.scheme);
+        let mut target = TempScheme::new(); // its original is the user's copy
+        let dir = temp_dir("power-f");
+        let mut journal = Journal::open(Some(&dir));
+        assert!(matches!(
+            switch_to(&mut journal, 1, target.scheme),
+            ApplyOutcome::Applied { .. }
+        ));
+        // The user deletes their plan during the game; it is not active.
+        let guid = users.scheme.guid();
+        // SAFETY: a valid GUID of a plan this test created.
+        assert_eq!(unsafe { PowerDeleteScheme(None, &guid) }, ERROR_SUCCESS);
+        let summary = journal.restore_incomplete(&[&OperationRestorer(PowerScheme)]);
+        assert_eq!((summary.not_restorable, summary.remaining), (1, 0));
+        assert_eq!(active(), target.scheme, "nothing else was guessed");
+        // Clean up: back to the plan the test started on.
+        target.original = users.original;
+        drop(target);
+        drop(users);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

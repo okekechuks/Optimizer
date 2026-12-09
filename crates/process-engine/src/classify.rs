@@ -87,12 +87,17 @@ fn protection(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Option
     if process.key.pid == ctx.own_pid {
         return protect(Category::Product, "this is Game Optimizer itself".into());
     }
-    let rule = rules::by_name(name).or_else(|| rules::by_folder(&path));
-    if let Some((category, detail)) = &rule
-        && category.critical()
+    // A critical rule wins whether it matched the name or the folder: a
+    // launcher-named program in an anti-cheat folder is anti-cheat.
+    let (by_name, by_folder) = (rules::by_name(name), rules::by_folder(&path));
+    if let Some((category, detail)) = [&by_name, &by_folder]
+        .into_iter()
+        .flatten()
+        .find(|(category, _)| category.critical())
     {
         return protect(*category, detail.clone());
     }
+    let rule = by_name.or(by_folder);
     if path.in_windows_folder() {
         return protect(
             Category::WindowsCore,
@@ -351,6 +356,8 @@ mod tests {
             (r"C:\Program Files\Foo\wudfhost.exe", Category::Driver),
             (r"D:\Games\Foo\BEService.exe", Category::AntiCheat),
             (r"C:\Program Files\Foo\steam.exe", Category::Launcher),
+            // A critical folder outranks a name rule that is not critical.
+            (r"D:\Games\BattlEye\steam.exe", Category::AntiCheat),
             (r"C:\Windows\System32\svchost.exe", Category::WindowsCore),
             (r"C:\Windows\explorer.exe", Category::WindowsCore),
             (r"C:\Foo\game-optimizer-service.exe", Category::Product),

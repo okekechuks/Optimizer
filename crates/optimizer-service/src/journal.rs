@@ -407,7 +407,8 @@ impl Journal {
         if self.incomplete().count() >= MAX_INCOMPLETE {
             return Err(JournalError::TooMany);
         }
-        if new.session_id > MAX_ID {
+        // The same limit as on load, so a saved journal always loads again.
+        if new.session_id >= MAX_ID {
             return Err(JournalError::OutOfRange("session number"));
         }
 
@@ -709,6 +710,10 @@ fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
     out.sync_all()?;
     drop(out);
     replace(&tmp, file)?;
+    // Microsoft only documents MOVEFILE_WRITE_THROUGH for a move done as copy
+    // and delete. Flushing the renamed file makes NTFS commit its metadata,
+    // the rename included, before this returns.
+    OpenOptions::new().write(true).open(file)?.sync_all()?;
     Ok(())
 }
 
@@ -1006,10 +1011,12 @@ mod tests {
             journal.begin(new_record(1, "a")),
             Err(JournalError::OutOfRange("record number"))
         ));
-        assert!(matches!(
-            journal.begin(new_record(MAX_ID + 1, "a")),
-            Err(JournalError::OutOfRange("session number"))
-        ));
+        for session in [MAX_ID, MAX_ID + 1] {
+            assert!(matches!(
+                journal.begin(new_record(session, "a")),
+                Err(JournalError::OutOfRange("session number"))
+            ));
+        }
         assert!(journal.records().is_empty());
         assert_eq!(fs::read_to_string(dir.join(FILE_NAME)).unwrap(), text);
         fs::remove_dir_all(&dir).unwrap();

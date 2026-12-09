@@ -145,6 +145,8 @@ struct BackgroundPass {
     tracker: ProcessTracker,
     profiles: ProfileSet,
     foreground: Foreground,
+    /// Seen as changed when the UI reports a new foreground during the pass.
+    foreground_changes: watch::Receiver<Option<(u64, ForegroundReport)>>,
     user_session: u32,
 }
 
@@ -572,10 +574,11 @@ impl Shared {
     }
 
     /// Applies the background policy to the candidates of one pass, if the
-    /// session may still change things. False if the pass could not run
-    /// (audio unreadable, or the session is restoring), so the candidates
-    /// are tried again later.
-    fn background_pass(&self, pass: &BackgroundPass) -> bool {
+    /// session may still change things. Returns the candidates it looked at.
+    /// It stops early if the foreground changes, so the rest are looked at
+    /// with the new one. `None` if the pass could not run (audio unreadable,
+    /// or the session is restoring), so the candidates are tried again later.
+    fn background_pass(&self, pass: &BackgroundPass) -> Option<Vec<ProcessKey>> {
         let session_id = pass.session_id;
         let audio = match process_engine::audio::sessions() {
             Ok(audio) => audio,
@@ -583,7 +586,7 @@ impl Shared {
                 log_warn!(
                     "session {session_id}: background policy waits: audio sessions unreadable: {err}"
                 );
-                return false;
+                return None;
             }
         };
         let ctx = Context {
@@ -594,14 +597,22 @@ impl Shared {
             user_session: Some(pass.user_session),
             audio: Some(&audio),
         };
+        let mut done = Vec::new();
         let outcomes = {
             let gate = lock(&self.applying);
             if *gate != Some(session_id) {
-                return false;
+                return None;
             }
             let mut journal = lock(&self.journal);
             let mut outcomes = Vec::new();
             for process in &pass.candidates {
+                // Each change takes journal writes, so the foreground may move
+                // during a pass. The program the user switched to is never
+                // changed with the old answer.
+                if pass.foreground_changes.has_changed().unwrap_or(true) {
+                    break;
+                }
+                done.push(process.key);
                 let facts = process_engine::probe(process);
                 outcomes.extend(background::apply(
                     &mut journal,
@@ -620,9 +631,18 @@ impl Shared {
             for (action, outcome) in &outcomes {
                 results.record(*action, outcome);
             }
+            // A change that failed and could not be put back waits in the
+            // journal: the UI asks for Restore, as after a failed start.
+            if outcomes
+                .iter()
+                .any(|(_, outcome)| matches!(outcome, ApplyOutcome::NeedsRestore { .. }))
+                && core.machine.change_failed().is_ok()
+            {
+                log_warn!("session {session_id}: a background change needs Restore");
+            }
             self.publish(&core);
         }
-        true
+        Some(done)
     }
 
     fn add_game(&self, display_name: &str, executable: &str) -> Outcome {
@@ -748,12 +768,10 @@ async fn follow_game(
             && let Some((_, report)) = report
         {
             // Without a known foreground nothing is applied: a process the
-            // user is working in must never be throttled (ADR-024).
-            let known = if report.pid == 0 {
-                Some(Foreground::Nothing)
-            } else {
-                foreground_key.map(Foreground::Process)
-            };
+            // user is working in must never be throttled (ADR-024). A report
+            // of 0 means no window or that the UI could not tell whose it
+            // is, so it waits too, for the next report.
+            let known = foreground_key.map(Foreground::Process);
             let candidates = background::candidates(&tracker, &seen);
             if let Some(known) = known
                 && !candidates.is_empty()
@@ -764,14 +782,15 @@ async fn follow_game(
                     tracker: tracker.clone(),
                     profiles: lock(&shared.games).profiles().clone(),
                     foreground: known,
+                    foreground_changes: foreground.clone(),
                     user_session: report.session_id,
                 };
-                let keys: Vec<ProcessKey> = pass.candidates.iter().map(|p| p.key).collect();
                 let worker = shared.clone();
                 // Journal writes and Windows calls block, so the pass runs
-                // off the runtime thread.
+                // off the runtime thread. Candidates it did not reach, after
+                // a foreground change, are looked at on the next turn.
                 match tokio::task::spawn_blocking(move || worker.background_pass(&pass)).await {
-                    Ok(true) => seen.extend(keys),
+                    Ok(Some(done)) => seen.extend(done),
                     // Tried again after a pause, not on every event.
                     _ => next_pass = Instant::now() + BACKGROUND_RETRY,
                 }
@@ -1294,8 +1313,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Start takes the journal only for the power plan (ADR-025), which
+    /// this test leaves off. Waiting there is fine: a restore holds the
+    /// journal only while Restoring, when Start answers Busy, or at startup
+    /// before clients are served.
     #[test]
-    fn start_does_not_wait_for_a_restore_that_holds_the_journal() {
+    fn a_start_without_the_power_plan_does_not_take_the_journal() {
         let s = shared(true);
         let guard = lock(&s.journal);
         let (done, answer) = std::sync::mpsc::channel();
@@ -1409,6 +1432,7 @@ mod tests {
     // The journal is held on purpose so the stop waits after Restoring.
     #[allow(clippy::await_holding_lock)]
     async fn a_client_sees_restoring_while_its_own_stop_runs() {
+        use std::cell::Cell;
         use tokio::net::windows::named_pipe::ClientOptions;
         use tokio::time::{Duration, timeout};
 
@@ -1450,18 +1474,23 @@ mod tests {
             .unwrap();
         until(&mut reader, state_is(SessionState::Restoring)).await;
         drop(journal);
+        // Then the answer and the Idle status, in either order.
+        let (answered, idle) = (Cell::new(false), Cell::new(false));
         until(&mut reader, |m| {
-            matches!(
-                m,
+            match m {
                 ServerMessage::Response {
                     request_id: 2,
-                    outcome: Outcome::Accepted,
+                    outcome,
                     ..
+                } => answered.set(*outcome == Outcome::Accepted),
+                ServerMessage::Status { status, .. } => {
+                    idle.set(idle.get() || status.state == SessionState::Idle)
                 }
-            )
+                _ => {}
+            }
+            answered.get() && idle.get()
         })
         .await;
-        until(&mut reader, state_is(SessionState::Idle)).await;
     }
 
     #[test]

@@ -7,8 +7,10 @@
 //!
 //! The service treats a report as a hint. It checks the process against its
 //! own process list and this client's Windows session, and never ends a
-//! session because of it. Failures here (no foreground window, a process
-//! whose times cannot be read) are reported as 0 and handled there.
+//! session because of it. No foreground window, or one whose process
+//! cannot be read, is reported as 0; the service then changes nothing until
+//! a report names a process. A process whose times cannot be read is
+//! reported with a creation time of 0 and matched by PID and session.
 
 use std::cell::RefCell;
 

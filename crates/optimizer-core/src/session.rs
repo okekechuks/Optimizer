@@ -121,6 +121,19 @@ impl SessionMachine {
         Ok(())
     }
 
+    /// Active -> AttentionRequired: a change made during the session failed
+    /// and could not be put back. The session goes on; Stop restores it.
+    pub fn change_failed(&mut self) -> Result<(), InvalidTransition> {
+        match self.state {
+            SessionState::Active => {
+                self.state = SessionState::AttentionRequired;
+                Ok(())
+            }
+            SessionState::AttentionRequired => Ok(()),
+            from => Err(InvalidTransition { from }),
+        }
+    }
+
     /// Active/AttentionRequired -> Restoring. Repeated stops are safe.
     pub fn begin_stop(&mut self) -> StopDecision {
         match (self.state, self.session_id) {
@@ -152,6 +165,24 @@ impl SessionMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_change_mid_session_needs_attention_and_stop_still_works() {
+        let mut m = SessionMachine::new();
+        assert!(m.change_failed().is_err(), "no session");
+        let StartDecision::Begin { session_id } = m.begin_start() else {
+            panic!("start from idle must begin");
+        };
+        assert!(m.change_failed().is_err(), "while preparing");
+        m.finish_start(true).unwrap();
+        m.change_failed().unwrap();
+        m.change_failed().unwrap();
+        assert_eq!(m.state(), SessionState::AttentionRequired);
+        assert_eq!(m.begin_stop(), StopDecision::Begin { session_id });
+        assert!(m.change_failed().is_err(), "while restoring");
+        m.finish_stop(true).unwrap();
+        assert_eq!(m.state(), SessionState::Idle);
+    }
 
     #[test]
     fn full_cycle() {
