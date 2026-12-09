@@ -107,6 +107,7 @@ The installed service keeps the game list (`profiles.json`) and its log in `%Pro
 
 ```text
 crates/game-detection/     Process tracking (ETW + snapshot), PID-reuse-safe identity, game profiles
+crates/network-engine/     Windows Filtering Platform wrapper that only sees and removes the product's own rules (M4, not used by the service yet)
 crates/optimizer-core/     Shared logic: IPC protocol, framing, session state machine
 crates/process-engine/     Protected-process classification: which processes may never be touched, and why
 crates/optimizer-service/  Windows Service: pipe server, session owner, recovery journal, the

@@ -421,3 +421,29 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 - High performance (GO-036) may itself raise the minimum processor state on some PCs. ADR-011 and §5 allow switching to an existing plan, so ADR-025 stands. But the product owner should confirm that a built-in plan's own values are not "forcing" the setting, or GO-036 should be limited to PCs where the plan's minimum state is below 100%.
 - **Decision needed from the product owner:** go or no-go for each of the three items above, and confirmation on the High performance point. Toggles that end as no-go are removed from the UI (ADR-011).
+
+## ADR-027 — WFP engine wrapper and ownership (GO-040)
+
+- **Status:** Decided (9 December 2026); GO-040. First step of M4.
+- **Date:** 9 December 2026
+- **Context:** Network rules are the riskiest change in the product. A filter that matches too much can cut off the PC, and a cleanup that removes the wrong filter can disable a firewall or a security product. OPTIMIZATION_SAFETY §2.3 asks for a unique provider and sublayer, dynamic sessions, transactions, and no change to unrelated filters. GO-040 asks that only product-owned objects can be enumerated or removed by the module.
+- **Decision:**
+  - **Crate.** `network-engine`, module `wfp`. The service does not use it yet; GO-041 adds the session manager that holds an engine for the length of a session.
+  - **Dynamic session only.** `Engine::open` opens a session with `FWPM_SESSION_FLAG_DYNAMIC`. Windows removes everything the session added when its handle closes, and that includes a crash of the service. Nothing is persistent, so a filter of this product cannot survive a reboot or an uninstall. Beginning a transaction waits at most 5 s (Windows' default is 15 s) while another session holds one, then fails with an error, so a stuck transaction elsewhere cannot hang the service.
+  - **Fixed provider and sublayer.** Two keys fixed in the code (`PROVIDER_KEY`, `SUBLAYER_KEY`). `open` registers both in one transaction, so a failure leaves neither. Only one session of this product can hold them. A second `open` while the first lives fails with `AlreadyRegistered` and leaves the first as it was.
+  - **Ownership is enforced inside the wrapper.**
+    - Every filter comes through `add_filter`, which always sets the provider key and the sublayer. There is no way to pass a provider.
+    - Listing asks Windows for this provider's filters only, one layer at a time over the layers the product can add to (Windows refuses an empty layer key), and checks each answer's provider key again.
+    - `delete_filter` reads the filter first, inside a transaction, and refuses one that is not this product's with `NotProductOwned`. A key that does not exist gives `NotFound`.
+    - `remove_all_filters` removes this product's filters in one transaction, all or none. It leaves the provider and sublayer in place until the session closes.
+    - No function takes a raw handle, and none lists or deletes by a caller's provider or key without these checks.
+  - **A filter must say what it matches.** `add_filter` refuses a filter with no conditions, because it would match all traffic. Conditions so far: remote port. Application identity comes with GO-043. Actions are Permit and Block. Layers are outbound connect for IPv4 and IPv6.
+  - **BFE not running.** `WfpError::is_unavailable` is true when the Base Filtering Engine service is down, so a caller never claims rules are active (ARCHITECTURE §6). `is_access_denied` is true for a caller that is not an administrator.
+  - **Sublayer weight.** 0x2000, in the lower half of the range, so rules of security products that use higher weights are evaluated first. It is a starting value. GO-047 tests it against Windows Firewall and third-party products and may change it.
+- **Not decided here:** transactions that group several adds (GO-042), application matching (GO-043), which apps are blocked (GO-044), and the emergency path in the UI (GO-046).
+- **Tested:** 7 tests. The 5 that touch WFP need administrator rights. Run normally they skip and print why, which looks like a pass, so setting `NETWORK_ENGINE_REQUIRE_ELEVATED=1` makes them fail instead of skip. All 5 passed elevated on the development PC (Windows build 26200) with that variable set. They cover: registration of both objects; a second session refused while the first lives and accepted after it closes; a session's filters gone after it closes; a filter with no conditions refused; and a filter owned by no provider, added next to the product's own, which is not listed, not deleted by `delete_filter` (refused with `NotProductOwned`), not removed by `remove_all_filters`, and still present afterwards. All test filters are Permit filters on one remote port, and they live in a dynamic session, so a crashed test cannot leave a rule behind.
+- **Review of its own first run:** the first elevated run found that Windows refuses to list filters with an empty layer key (error `FWP_E_LAYER_NOT_FOUND`). Listing was changed to go layer by layer. The unelevated run had passed, because the tests skip, which is why the environment variable exists.
+- **Consequences:**
+  - A layer added to `Layer` is listed and cleaned up automatically, because listing walks `Layer::ALL`. A filter this product creates at a layer outside that list would be invisible to it, so there is none.
+  - Another WFP client that tags its own filters with this provider key could make them appear as the product's. The key is fixed and published in this repository. Windows does not stop a program from using any provider key, so this is not a security boundary. It protects against mistakes, not against a hostile administrator.
+  - Tests that need administrator rights cannot run in a normal CI job. They need an elevated runner (GO-047, GO-073).

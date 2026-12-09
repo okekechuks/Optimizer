@@ -2935,6 +2935,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "network-engine"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

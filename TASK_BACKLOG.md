@@ -174,6 +174,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ## M4 — Network engine
 
 ### GO-040 — Create WFP provider/sublayer wrapper
+- **Status:** Implemented (`network-engine::wfp`, ADR-027). A dynamic WFP session with the product's own provider and sublayer. Listing, adding and removing go through ownership checks. A filter owned by another provider is never listed, never removed, and was shown to survive `remove_all_filters`. 5 elevated tests passed. They skip when not administrator unless `NETWORK_ENGINE_REQUIRE_ELEVATED=1`. Not used by the service yet (GO-041).
 - Implement lifecycle and product-owned object identification.
 - **Acceptance:** only product-owned objects can be enumerated/removed by the module.
 

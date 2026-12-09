@@ -1,0 +1,839 @@
+//! The WFP engine session and the product's own objects (GO-040, ADR-027).
+//!
+//! One [`Engine`] is one dynamic WFP session. Windows removes everything a
+//! dynamic session added when its handle closes, including when the owning
+//! process crashes, so no filter of this product can outlive the service.
+//!
+//! Ownership is enforced here, not left to callers:
+//! - The provider and sublayer have fixed keys of this product.
+//! - Every filter added through [`Engine::add_filter`] carries the provider
+//!   key, and a filter with no conditions (which would match all traffic)
+//!   is refused.
+//! - Listing asks Windows for this provider's filters only, and each answer
+//!   is checked again against the provider key.
+//! - Deleting reads the filter first, inside a transaction, and refuses one
+//!   that is not this product's.
+//!
+//! No function takes a raw handle or an arbitrary key to enumerate or delete.
+
+use std::ffi::c_void;
+use std::fmt;
+use std::ptr;
+
+use windows::Win32::Foundation::{
+    FWP_E_ALREADY_EXISTS, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND,
+    FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
+};
+use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_FILTER_ENUM_OVERLAPPING,
+    FWP_MATCH_EQUAL, FWP_UINT16, FWPM_ACTION0, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
+    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
+    FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
+    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0, FwpmFreeMemory0,
+    FwpmProviderAdd0, FwpmProviderGetByKey0, FwpmSubLayerAdd0, FwpmSubLayerGetByKey0,
+    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+};
+use windows::Win32::System::Com::CoCreateGuid;
+use windows::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
+use windows::core::{GUID, PCWSTR, PWSTR};
+
+/// The product's WFP provider. Fixed, so every object this product adds can
+/// be told from every other program's.
+pub const PROVIDER_KEY: GUID = GUID::from_u128(0xdf0f60c3_8020_416f_b0ca_b963f1ae932e);
+/// The product's sublayer, owned by [`PROVIDER_KEY`].
+pub const SUBLAYER_KEY: GUID = GUID::from_u128(0x2caf73f8_b7aa_4f4e_afd2_caf528a879ad);
+
+const DISPLAY_NAME: &str = "Game Optimizer";
+const PROVIDER_DESCRIPTION: &str = "Temporary network rules made during an optimisation session";
+const SUBLAYER_DESCRIPTION: &str = "Game Optimizer session rules";
+/// The sublayer's priority among all sublayers. Deliberately in the middle
+/// of the range: this product's rules neither override a security product's
+/// nor are overridden by every other rule. Tested against Windows Firewall
+/// and third-party products in GO-047.
+const SUBLAYER_WEIGHT: u16 = 0x2000;
+/// How long this session waits to begin a transaction while another session
+/// holds one, instead of Windows' default of 15 s. The wait ends in an error,
+/// so a stuck transaction elsewhere cannot hang the service.
+const TRANSACTION_TIMEOUT_MS: u32 = 5_000;
+/// Filters read per call when listing.
+const BATCH: u32 = 100;
+
+const ERROR_ACCESS_DENIED: u32 = 5;
+/// The Base Filtering Engine service is not running.
+const RPC_S_SERVER_UNAVAILABLE: u32 = 1722;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WfpError {
+    /// Windows refused or failed a call.
+    Call { call: &'static str, code: u32 },
+    /// Another engine session of this product holds the provider. Only one
+    /// may at a time.
+    AlreadyRegistered,
+    /// No filter has that key.
+    NotFound,
+    /// A filter has that key, but it is not this product's. It was left
+    /// alone.
+    NotProductOwned,
+    /// A filter must say which traffic it matches. One with no conditions
+    /// would match everything.
+    NoConditions,
+}
+
+impl WfpError {
+    /// The Base Filtering Engine is not running (ARCHITECTURE §6: the
+    /// caller must not claim rules are active).
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Call { code, .. } if *code == RPC_S_SERVER_UNAVAILABLE)
+    }
+
+    /// The caller is not an administrator.
+    pub fn is_access_denied(&self) -> bool {
+        matches!(self, Self::Call { code, .. } if *code == ERROR_ACCESS_DENIED)
+    }
+}
+
+impl fmt::Display for WfpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call { call, code } => write!(f, "{call} failed with code {code:#010x}"),
+            Self::AlreadyRegistered => {
+                f.write_str("another network session of this product is already open")
+            }
+            Self::NotFound => f.write_str("no such network rule"),
+            Self::NotProductOwned => f.write_str("that network rule is not this product's"),
+            Self::NoConditions => f.write_str("a network rule needs at least one condition"),
+        }
+    }
+}
+
+impl std::error::Error for WfpError {}
+
+fn check(call: &'static str, code: u32) -> Result<(), WfpError> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(WfpError::Call { call, code })
+    }
+}
+
+/// An HRESULT as the unsigned code the WFP functions return.
+fn code_of(hresult: windows::core::HRESULT) -> u32 {
+    hresult.0 as u32
+}
+
+/// Where a filter applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// An application connecting out over IPv4.
+    ConnectV4,
+    /// An application connecting out over IPv6.
+    ConnectV6,
+}
+
+impl Layer {
+    /// Every layer a filter of this product can be added to. Listing walks
+    /// these, so a layer added to the enum is listed without further work.
+    const ALL: [Self; 2] = [Self::ConnectV4, Self::ConnectV6];
+
+    fn key(self) -> GUID {
+        match self {
+            Self::ConnectV4 => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            Self::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        }
+    }
+
+    fn from_key(key: &GUID) -> Option<Self> {
+        Self::ALL.into_iter().find(|layer| layer.key() == *key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Permit,
+    Block,
+}
+
+impl Action {
+    fn kind(self) -> FWP_ACTION_TYPE {
+        match self {
+            Self::Permit => FWP_ACTION_PERMIT,
+            Self::Block => FWP_ACTION_BLOCK,
+        }
+    }
+
+    fn from_kind(kind: FWP_ACTION_TYPE) -> Option<Self> {
+        [Self::Permit, Self::Block]
+            .into_iter()
+            .find(|action| action.kind() == kind)
+    }
+}
+
+/// What a filter matches. Application identity is added with GO-043.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    RemotePort(u16),
+}
+
+/// A filter to add. All of its conditions must match.
+#[derive(Clone, Copy, Debug)]
+pub struct FilterSpec<'a> {
+    pub name: &'a str,
+    pub layer: Layer,
+    pub action: Action,
+    pub conditions: &'a [Condition],
+}
+
+/// A filter of this product, as Windows lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedFilter {
+    pub key: GUID,
+    /// Windows' run-time id, for diagnostics.
+    pub id: u64,
+    pub name: String,
+    pub layer: Option<Layer>,
+    pub action: Option<Action>,
+}
+
+/// Which of the product's registration objects exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub provider: bool,
+    pub sublayer: bool,
+}
+
+/// One dynamic WFP session with the product's provider and sublayer.
+///
+/// Dropping it closes the session, and Windows removes everything it added.
+pub struct Engine {
+    handle: HANDLE,
+}
+
+// SAFETY: a WFP engine handle may be used from any thread. It is not `Sync`:
+// a transaction belongs to the handle, so two threads using one handle
+// could end up inside each other's transaction.
+unsafe impl Send for Engine {}
+
+impl Engine {
+    /// Opens a dynamic session and registers the provider and sublayer.
+    ///
+    /// Fails with [`WfpError::AlreadyRegistered`] if another session of this
+    /// product holds them, and with an error whose
+    /// [`is_unavailable`](WfpError::is_unavailable) is true if the Base
+    /// Filtering Engine is not running.
+    pub fn open() -> Result<Self, WfpError> {
+        let mut name = wide(DISPLAY_NAME);
+        let session = FWPM_SESSION0 {
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(name.as_mut_ptr()),
+                description: PWSTR::null(),
+            },
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            txnWaitTimeoutInMSec: TRANSACTION_TIMEOUT_MS,
+            ..Default::default()
+        };
+        let mut handle = HANDLE::default();
+        // SAFETY: `session` and `name` outlive the call, and `handle` is a
+        // valid out-parameter.
+        let code = unsafe {
+            FwpmEngineOpen0(
+                PCWSTR::null(),
+                RPC_C_AUTHN_DEFAULT as u32,
+                None,
+                Some(&session),
+                &mut handle,
+            )
+        };
+        check("FwpmEngineOpen0", code)?;
+        // From here, dropping closes the session on any failure.
+        let engine = Self { handle };
+        engine.register()?;
+        Ok(engine)
+    }
+
+    /// Adds the provider and sublayer in one transaction, so a failure
+    /// leaves neither.
+    fn register(&self) -> Result<(), WfpError> {
+        let transaction = Transaction::begin(self.handle)?;
+        let mut provider_name = wide(DISPLAY_NAME);
+        let mut provider_description = wide(PROVIDER_DESCRIPTION);
+        let provider = FWPM_PROVIDER0 {
+            providerKey: PROVIDER_KEY,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(provider_name.as_mut_ptr()),
+                description: PWSTR(provider_description.as_mut_ptr()),
+            },
+            // Not persistent: the session is dynamic.
+            flags: 0,
+            ..Default::default()
+        };
+        // SAFETY: the structures and the strings they point to outlive the
+        // calls.
+        let code = unsafe { FwpmProviderAdd0(self.handle, &provider, None) };
+        if code == code_of(FWP_E_ALREADY_EXISTS) {
+            return Err(WfpError::AlreadyRegistered);
+        }
+        check("FwpmProviderAdd0", code)?;
+
+        let mut sublayer_name = wide(DISPLAY_NAME);
+        let mut sublayer_description = wide(SUBLAYER_DESCRIPTION);
+        let mut provider_key = PROVIDER_KEY;
+        let sublayer = FWPM_SUBLAYER0 {
+            subLayerKey: SUBLAYER_KEY,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(sublayer_name.as_mut_ptr()),
+                description: PWSTR(sublayer_description.as_mut_ptr()),
+            },
+            flags: 0,
+            providerKey: &mut provider_key,
+            weight: SUBLAYER_WEIGHT,
+            ..Default::default()
+        };
+        // SAFETY: as above.
+        check("FwpmSubLayerAdd0", unsafe {
+            FwpmSubLayerAdd0(self.handle, &sublayer, None)
+        })?;
+        transaction.commit()
+    }
+
+    /// Whether the product's provider and sublayer exist in this session.
+    pub fn registration(&self) -> Result<Registration, WfpError> {
+        let mut provider: *mut FWPM_PROVIDER0 = ptr::null_mut();
+        // SAFETY: valid key and out-pointer; the result is freed below.
+        let code = unsafe { FwpmProviderGetByKey0(self.handle, &PROVIDER_KEY, &mut provider) };
+        let provider_found = found("FwpmProviderGetByKey0", code, FWP_E_PROVIDER_NOT_FOUND)?;
+        if provider_found {
+            free(provider);
+        }
+        let mut sublayer: *mut FWPM_SUBLAYER0 = ptr::null_mut();
+        // SAFETY: as above.
+        let code = unsafe { FwpmSubLayerGetByKey0(self.handle, &SUBLAYER_KEY, &mut sublayer) };
+        let sublayer_found = found("FwpmSubLayerGetByKey0", code, FWP_E_SUBLAYER_NOT_FOUND)?;
+        if sublayer_found {
+            free(sublayer);
+        }
+        Ok(Registration {
+            provider: provider_found,
+            sublayer: sublayer_found,
+        })
+    }
+
+    /// Adds a filter that belongs to this product. Returns its key.
+    pub fn add_filter(&mut self, spec: &FilterSpec<'_>) -> Result<GUID, WfpError> {
+        if spec.conditions.is_empty() {
+            return Err(WfpError::NoConditions);
+        }
+        let key = new_key()?;
+        add_filter_raw(self.handle, Some(PROVIDER_KEY), SUBLAYER_KEY, key, spec)?;
+        Ok(key)
+    }
+
+    /// The filters of this product, and no others.
+    pub fn owned_filters(&self) -> Result<Vec<OwnedFilter>, WfpError> {
+        owned_filters(self.handle)
+    }
+
+    /// Removes one filter of this product. Another program's filter is left
+    /// alone and reported as [`WfpError::NotProductOwned`].
+    pub fn delete_filter(&mut self, key: GUID) -> Result<(), WfpError> {
+        // The transaction holds the filter database still between the
+        // ownership check and the delete.
+        let transaction = Transaction::begin(self.handle)?;
+        let mut filter: *mut FWPM_FILTER0 = ptr::null_mut();
+        // SAFETY: valid key and out-pointer; the result is freed below.
+        let code = unsafe { FwpmFilterGetByKey0(self.handle, &key, &mut filter) };
+        if !found("FwpmFilterGetByKey0", code, FWP_E_FILTER_NOT_FOUND)? {
+            return Err(WfpError::NotFound);
+        }
+        // SAFETY: Windows returned a filter, valid until freed.
+        let ours = unsafe { is_ours(&*filter) };
+        free(filter);
+        if !ours {
+            return Err(WfpError::NotProductOwned);
+        }
+        // SAFETY: valid key.
+        check("FwpmFilterDeleteByKey0", unsafe {
+            FwpmFilterDeleteByKey0(self.handle, &key)
+        })?;
+        transaction.commit()
+    }
+
+    /// Removes every filter of this product in one transaction: all or
+    /// none. Returns how many. Nothing else is touched, and the provider and
+    /// sublayer stay until the session closes.
+    pub fn remove_all_filters(&mut self) -> Result<usize, WfpError> {
+        let transaction = Transaction::begin(self.handle)?;
+        let filters = owned_filters(self.handle)?;
+        for filter in &filters {
+            // SAFETY: the key came from this product's own listing.
+            check("FwpmFilterDeleteByKey0", unsafe {
+                FwpmFilterDeleteByKey0(self.handle, &filter.key)
+            })?;
+        }
+        transaction.commit()?;
+        Ok(filters.len())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened by `open` and is closed once. Windows
+        // removes the session's objects.
+        let _ = unsafe { FwpmEngineClose0(self.handle) };
+    }
+}
+
+/// A WFP transaction, aborted unless committed.
+struct Transaction {
+    handle: HANDLE,
+    open: bool,
+}
+
+impl Transaction {
+    fn begin(handle: HANDLE) -> Result<Self, WfpError> {
+        // SAFETY: a valid engine handle.
+        check("FwpmTransactionBegin0", unsafe {
+            FwpmTransactionBegin0(handle, 0)
+        })?;
+        Ok(Self { handle, open: true })
+    }
+
+    fn commit(mut self) -> Result<(), WfpError> {
+        self.open = false;
+        // SAFETY: a transaction is open on this handle.
+        let code = unsafe { FwpmTransactionCommit0(self.handle) };
+        if code != 0 {
+            // SAFETY: as above.
+            let _ = unsafe { FwpmTransactionAbort0(self.handle) };
+        }
+        check("FwpmTransactionCommit0", code)
+    }
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        if self.open {
+            // SAFETY: a transaction is open on this handle.
+            let _ = unsafe { FwpmTransactionAbort0(self.handle) };
+        }
+    }
+}
+
+/// An open filter enumeration, closed on drop.
+struct FilterEnum {
+    engine: HANDLE,
+    handle: HANDLE,
+}
+
+impl Drop for FilterEnum {
+    fn drop(&mut self) {
+        // SAFETY: created by `FwpmFilterCreateEnumHandle0` on this engine.
+        let _ = unsafe { FwpmFilterDestroyEnumHandle0(self.engine, self.handle) };
+    }
+}
+
+fn owned_filters(engine: HANDLE) -> Result<Vec<OwnedFilter>, WfpError> {
+    let mut found = Vec::new();
+    // Windows has no all-layers listing: an empty layer key is refused.
+    for layer in Layer::ALL {
+        owned_filters_in(engine, layer, &mut found)?;
+    }
+    Ok(found)
+}
+
+fn owned_filters_in(
+    engine: HANDLE,
+    layer: Layer,
+    found: &mut Vec<OwnedFilter>,
+) -> Result<(), WfpError> {
+    let mut provider = PROVIDER_KEY;
+    let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+        providerKey: &mut provider,
+        layerKey: layer.key(),
+        enumType: FWP_FILTER_ENUM_OVERLAPPING,
+        // Without a mask no filter matches.
+        actionMask: u32::MAX,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    // SAFETY: the template and the key it points to outlive the call.
+    check("FwpmFilterCreateEnumHandle0", unsafe {
+        FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut handle)
+    })?;
+    let enumeration = FilterEnum { engine, handle };
+
+    loop {
+        let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
+        let mut returned = 0u32;
+        // SAFETY: valid handles and out-pointers; `entries` is freed below.
+        check("FwpmFilterEnum0", unsafe {
+            FwpmFilterEnum0(
+                engine,
+                enumeration.handle,
+                BATCH,
+                &mut entries,
+                &mut returned,
+            )
+        })?;
+        for index in 0..returned as usize {
+            // SAFETY: Windows returned `returned` valid filter pointers.
+            let filter = unsafe { &**entries.add(index) };
+            // The template is a request, not a guarantee.
+            // SAFETY: the provider key pointer is null or valid.
+            if !unsafe { is_ours(filter) } {
+                continue;
+            }
+            found.push(OwnedFilter {
+                key: filter.filterKey,
+                id: filter.filterId,
+                name: read_name(filter.displayData.name),
+                layer: Layer::from_key(&filter.layerKey),
+                action: Action::from_kind(filter.action.r#type),
+            });
+        }
+        if !entries.is_null() {
+            free(entries);
+        }
+        if returned < BATCH {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether a filter carries this product's provider key.
+///
+/// # Safety
+/// `filter.providerKey` must be null or valid, as it is in anything Windows
+/// returned.
+unsafe fn is_ours(filter: &FWPM_FILTER0) -> bool {
+    // SAFETY: the caller guarantees the pointer.
+    !filter.providerKey.is_null() && unsafe { *filter.providerKey } == PROVIDER_KEY
+}
+
+/// Adds a filter under `provider` in `sublayer`. Every filter of this
+/// product comes through [`Engine::add_filter`], which passes the product's
+/// provider. Tests also use it for another program's filter.
+fn add_filter_raw(
+    engine: HANDLE,
+    provider: Option<GUID>,
+    sublayer: GUID,
+    key: GUID,
+    spec: &FilterSpec<'_>,
+) -> Result<(), WfpError> {
+    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = spec
+        .conditions
+        .iter()
+        .map(|condition| match *condition {
+            Condition::RemotePort(port) => {
+                let mut c = FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                    matchType: FWP_MATCH_EQUAL,
+                    ..Default::default()
+                };
+                c.conditionValue.r#type = FWP_UINT16;
+                c.conditionValue.Anonymous.uint16 = port;
+                c
+            }
+        })
+        .collect();
+    let mut name = wide(spec.name);
+    let mut provider = provider;
+    let filter = FWPM_FILTER0 {
+        filterKey: key,
+        displayData: FWPM_DISPLAY_DATA0 {
+            name: PWSTR(name.as_mut_ptr()),
+            description: PWSTR::null(),
+        },
+        providerKey: provider
+            .as_mut()
+            .map_or(ptr::null_mut(), |p| p as *mut GUID),
+        layerKey: spec.layer.key(),
+        subLayerKey: sublayer,
+        // The weight is left empty: Windows assigns one.
+        numFilterConditions: conditions.len() as u32,
+        filterCondition: conditions.as_mut_ptr(),
+        action: FWPM_ACTION0 {
+            r#type: spec.action.kind(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the filter and everything it points to outlive the call.
+    check("FwpmFilterAdd0", unsafe {
+        FwpmFilterAdd0(engine, &filter, None, None)
+    })
+}
+
+/// Reads a get-by-key answer: `Ok(true)` if found, `Ok(false)` if Windows
+/// says the object does not exist, an error otherwise.
+fn found(
+    call: &'static str,
+    code: u32,
+    not_found: windows::core::HRESULT,
+) -> Result<bool, WfpError> {
+    if code == 0 {
+        Ok(true)
+    } else if code == code_of(not_found) {
+        Ok(false)
+    } else {
+        Err(WfpError::Call { call, code })
+    }
+}
+
+/// Frees memory Windows allocated for an answer.
+fn free<T>(memory: *mut T) {
+    let mut p = memory.cast::<c_void>();
+    // SAFETY: `memory` came from a WFP call that allocates with
+    // `FwpmFreeMemory0`, and is freed once.
+    unsafe { FwpmFreeMemory0(&mut p) };
+}
+
+fn new_key() -> Result<GUID, WfpError> {
+    // SAFETY: no preconditions.
+    unsafe { CoCreateGuid() }.map_err(|e| WfpError::Call {
+        call: "CoCreateGuid",
+        code: e.code().0 as u32,
+    })
+}
+
+/// A null-terminated UTF-16 copy for a Windows call.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+fn read_name(name: PWSTR) -> String {
+    if name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: Windows returns null-terminated strings.
+        unsafe { name.to_string() }.unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_UNIVERSAL;
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// Setting this fails the tests that need administrator rights instead
+    /// of skipping them.
+    const REQUIRE_ELEVATED: &str = "NETWORK_ENGINE_REQUIRE_ELEVATED";
+
+    /// One provider key exists, so only one engine may be open at a time.
+    static ONE_ENGINE: Mutex<()> = Mutex::new(());
+
+    fn elevated() -> bool {
+        let mut token = HANDLE::default();
+        // SAFETY: valid out-parameters, and the token is closed below.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut length = 0u32;
+            let read = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&raw mut elevation).cast::<c_void>()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut length,
+            );
+            let _ = CloseHandle(token);
+            read.is_ok() && elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// The lock for the test, or `None` to skip it when not elevated.
+    fn start() -> Option<MutexGuard<'static, ()>> {
+        let guard = ONE_ENGINE.lock().unwrap_or_else(|p| p.into_inner());
+        if elevated() {
+            return Some(guard);
+        }
+        assert!(
+            std::env::var_os(REQUIRE_ELEVATED).is_none(),
+            "this test needs administrator rights"
+        );
+        eprintln!("skipped: not running as administrator");
+        None
+    }
+
+    fn open() -> Engine {
+        Engine::open().expect("the Base Filtering Engine should answer")
+    }
+
+    fn spec<'a>(name: &'a str, conditions: &'a [Condition]) -> FilterSpec<'a> {
+        FilterSpec {
+            name,
+            layer: Layer::ConnectV4,
+            // Permit: a test filter must never block anything.
+            action: Action::Permit,
+            conditions,
+        }
+    }
+
+    /// A filter owned by no provider, as another program's would be.
+    fn add_foreign(engine: &Engine) -> GUID {
+        let key = new_key().unwrap();
+        let conditions = [Condition::RemotePort(9)];
+        add_filter_raw(
+            engine.handle,
+            None,
+            FWPM_SUBLAYER_UNIVERSAL,
+            key,
+            &spec("Game Optimizer test: another program's filter", &conditions),
+        )
+        .expect("adding a foreign filter");
+        key
+    }
+
+    fn exists(engine: &Engine, key: GUID) -> bool {
+        let mut filter: *mut FWPM_FILTER0 = ptr::null_mut();
+        // SAFETY: valid key and out-pointer.
+        let code = unsafe { FwpmFilterGetByKey0(engine.handle, &key, &mut filter) };
+        let present = found("FwpmFilterGetByKey0", code, FWP_E_FILTER_NOT_FOUND).unwrap();
+        if present {
+            free(filter);
+        }
+        present
+    }
+
+    #[test]
+    fn errors_are_told_apart() {
+        let call = |code| WfpError::Call { call: "x", code };
+        assert!(call(ERROR_ACCESS_DENIED).is_access_denied());
+        assert!(call(RPC_S_SERVER_UNAVAILABLE).is_unavailable());
+        assert!(!call(RPC_S_SERVER_UNAVAILABLE).is_access_denied());
+        assert!(!WfpError::NotFound.is_unavailable());
+        assert!(WfpError::NotProductOwned.to_string().contains("not this"));
+    }
+
+    #[test]
+    fn keys_and_layers_round_trip() {
+        for layer in [Layer::ConnectV4, Layer::ConnectV6] {
+            assert_eq!(Layer::from_key(&layer.key()), Some(layer));
+        }
+        for action in [Action::Permit, Action::Block] {
+            assert_eq!(Action::from_kind(action.kind()), Some(action));
+        }
+        assert_eq!(Layer::from_key(&GUID::zeroed()), None);
+        assert_ne!(PROVIDER_KEY, SUBLAYER_KEY);
+    }
+
+    #[test]
+    fn a_filter_with_no_conditions_is_refused() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        assert_eq!(
+            engine.add_filter(&spec("matches everything", &[])),
+            Err(WfpError::NoConditions)
+        );
+        assert!(engine.owned_filters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn opening_registers_the_provider_and_sublayer() {
+        let Some(_one) = start() else { return };
+        let engine = open();
+        assert_eq!(
+            engine.registration().unwrap(),
+            Registration {
+                provider: true,
+                sublayer: true
+            }
+        );
+        assert!(engine.owned_filters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_second_session_waits_for_the_first_and_the_first_is_unharmed() {
+        let Some(_one) = start() else { return };
+        let mut first = open();
+        let key = first
+            .add_filter(&spec("Game Optimizer test", &[Condition::RemotePort(9)]))
+            .unwrap();
+        assert_eq!(Engine::open().err(), Some(WfpError::AlreadyRegistered));
+        // The refused session did not disturb the first.
+        assert_eq!(first.owned_filters().unwrap().len(), 1);
+        assert!(exists(&first, key));
+        drop(first);
+        // Closing the first released the provider.
+        let second = open();
+        assert!(second.owned_filters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn closing_the_session_removes_its_filters() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        engine
+            .add_filter(&spec("Game Optimizer test", &[Condition::RemotePort(9)]))
+            .unwrap();
+        drop(engine);
+        let engine = open();
+        assert!(engine.owned_filters().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_products_filters_are_listed_and_removed() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        let foreign = add_foreign(&engine);
+        let conditions = [Condition::RemotePort(9)];
+        let first = engine
+            .add_filter(&spec("Game Optimizer test 1", &conditions))
+            .unwrap();
+        let second = engine
+            .add_filter(&spec("Game Optimizer test 2", &conditions))
+            .unwrap();
+
+        // Listing shows ours and not the other program's.
+        let listed = engine.owned_filters().unwrap();
+        let mut keys: Vec<u128> = listed.iter().map(|f| f.key.to_u128()).collect();
+        keys.sort_unstable();
+        let mut expected = vec![first.to_u128(), second.to_u128()];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        let one = listed.iter().find(|f| f.key == first).unwrap();
+        assert_eq!(one.name, "Game Optimizer test 1");
+        assert_eq!(one.layer, Some(Layer::ConnectV4));
+        assert_eq!(one.action, Some(Action::Permit));
+
+        // Deleting the other program's filter is refused and changes nothing.
+        assert_eq!(
+            engine.delete_filter(foreign),
+            Err(WfpError::NotProductOwned)
+        );
+        assert!(exists(&engine, foreign));
+        // An unknown key is reported, not ignored.
+        assert_eq!(
+            engine.delete_filter(new_key().unwrap()),
+            Err(WfpError::NotFound)
+        );
+
+        // Deleting ours works, once.
+        engine.delete_filter(first).unwrap();
+        assert!(!exists(&engine, first));
+        assert_eq!(engine.delete_filter(first), Err(WfpError::NotFound));
+
+        // Removing all takes ours and leaves the other program's.
+        assert_eq!(engine.remove_all_filters(), Ok(1));
+        assert!(engine.owned_filters().unwrap().is_empty());
+        assert!(exists(&engine, foreign));
+        assert_eq!(engine.remove_all_filters(), Ok(0));
+        // The registration stays until the session closes.
+        assert_eq!(
+            engine.registration().unwrap(),
+            Registration {
+                provider: true,
+                sublayer: true
+            }
+        );
+    }
+}
