@@ -282,9 +282,9 @@ fn version(protocol_version: u32) -> Result<(), End> {
     }
 }
 
-/// Applies one message; `Err` ends the connection.
-/// ollowing is set from each status: whether the service follows a game,
-/// so audio reports are wanted.
+/// Applies one message; `Err` ends the connection. `following` is set
+/// from each status: whether the service follows a game, so audio reports
+/// are wanted.
 fn apply_message(
     ui: &Weak<MainWindow>,
     message: ServerMessage,
