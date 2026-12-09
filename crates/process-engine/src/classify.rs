@@ -367,6 +367,76 @@ mod tests {
         }
     }
 
+    /// Every program on the product owner's protected list ("Game Optimizer
+    /// — Protected Windows Processes & Services Whitelist.md", 9 December
+    /// 2026), at the path it runs from, is protected as a critical category.
+    /// The facts are those of an ordinary program of the user, so the
+    /// protection comes from the name and folder rules alone.
+    #[test]
+    fn the_owners_protected_list_is_covered() {
+        let world = World::new();
+        let sys = |name: &str| format!(r"C:\Windows\System32\{name}");
+        let mut images: Vec<String> = [
+            "smss.exe",
+            "csrss.exe",
+            "wininit.exe",
+            "services.exe",
+            "lsass.exe",
+            "LsaIso.exe",
+            "winlogon.exe",
+            "LogonUI.exe",
+            "svchost.exe",
+            "dwm.exe",
+            "fontdrvhost.exe",
+            "sihost.exe",
+            "RuntimeBroker.exe",
+            "ctfmon.exe",
+            "audiodg.exe",
+            "conhost.exe",
+            r"wbem\WmiPrvSE.exe",
+            "taskhostw.exe",
+            "Taskmgr.exe",
+            "SecurityHealthService.exe",
+            "SecurityHealthSystray.exe",
+            "atieclxx.exe",
+            "igfxEM.exe",
+        ]
+        .into_iter()
+        .map(sys)
+        .collect();
+        images.extend(
+            [
+                r"C:\Windows\explorer.exe",
+                r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+                r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.25110.5-0\MsMpEng.exe",
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.25110.5-0\NisSrv.exe",
+                r"C:\Program Files\NVIDIA Corporation\NvContainer\nvcontainer.exe",
+                r"C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_amd64_0\Display.NvContainer\NVDisplay.Container.exe",
+                r"C:\Program Files\AMD\CNext\CNext\amdrsserv.exe",
+                r"C:\Program Files (x86)\EasyAntiCheat\EasyAntiCheat.exe",
+                r"C:\Program Files (x86)\EasyAntiCheat_EOS\EasyAntiCheat_EOS.exe",
+                r"C:\Program Files (x86)\Common Files\BattlEye\BEService.exe",
+                r"C:\Program Files\Riot Vanguard\vgc.exe",
+                r"C:\Program Files\Game Optimizer\game-optimizer.exe",
+                r"C:\Program Files\Game Optimizer\game-optimizer-service.exe",
+            ]
+            .map(String::from),
+        );
+        for image in &images {
+            let c = world.classify(&app(100, image), &Facts::ordinary());
+            let p = c
+                .protection()
+                .unwrap_or_else(|| panic!("{image} not protected"));
+            assert!(p.critical(), "{image}: {p}");
+        }
+        // The kernel's own processes, which have no file.
+        for name in ["System", "Registry"] {
+            let p = world.classify(&info(4, 0, 0, Some(0), name), &Facts::default());
+            assert!(p.protection().unwrap().critical(), "{name}");
+        }
+    }
+
     #[test]
     fn the_game_list_protects_games_and_their_dependencies() {
         let world = World::new();
