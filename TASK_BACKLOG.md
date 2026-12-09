@@ -194,6 +194,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** correct process identity is matched for IPv4/IPv6 connection scenarios in the supported matrix.
 
 ### GO-044 — Implement Network Blocklist Mode
+- **Input:** docs/RESEARCH_NETWORK_BLOCKING.md (9 December 2026). Recommends blocking named programs only, no service stopping in v1, and Delivery Optimization limits for update traffic. Product owner decisions are listed in its section 7.
 - Restrict explicitly selected background applications only.
 - **Acceptance:** game connectivity and system networking remain intact in test profiles; failures are visible.
 
