@@ -985,12 +985,33 @@ async fn handle_client(
         let message = tokio::select! {
             request = request_rx.recv() => {
                 let Some(request) = request else { break };
-                // Requests can block (ETW, file writes, later the modules),
-                // so they run off the runtime thread that serves every client.
-                let handled = {
+                // Requests can block (ETW, file writes, the modules), so they
+                // run off the runtime thread that serves every client.
+                let mut handler = {
                     let (shared, request) = (shared.clone(), request.clone());
-                    tokio::task::spawn_blocking(move || shared.handle(&request, client)).await
+                    tokio::task::spawn_blocking(move || shared.handle(&request, client))
                 };
+                // Status changes made while the request runs, such as
+                // Preparing and Restoring, reach this client as they happen,
+                // so its UI shows them until the request is done (GO-037).
+                let handled = loop {
+                    tokio::select! {
+                        handled = &mut handler => break handled,
+                        changed = status_rx.changed(), if connected => {
+                            if changed.is_err() {
+                                connected = false;
+                                continue;
+                            }
+                            let status = status_rx.borrow_and_update().clone();
+                            connected = frame::write(&mut writer, &ServerMessage::status(status))
+                                .await
+                                .is_ok();
+                        }
+                    }
+                };
+                if !connected {
+                    break;
+                }
                 let outcome = match handled {
                     Ok(outcome) => outcome,
                     Err(err) => {
@@ -1380,6 +1401,67 @@ mod tests {
         };
         assert_eq!(outcome, Outcome::Accepted);
         assert_eq!(s.lock().machine.state(), SessionState::Active);
+    }
+
+    /// GO-037: a UI that pressed Stop shows Restoring until the service is
+    /// done, so the status must reach that client while its request runs.
+    #[tokio::test]
+    // The journal is held on purpose so the stop waits after Restoring.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_client_sees_restoring_while_its_own_stop_runs() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::time::{Duration, timeout};
+
+        let s = shared(true);
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
+        let name = format!(r"\\.\pipe\go-server-test-stop-{}", std::process::id());
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .unwrap();
+        let pipe = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let (_shutdown_tx, shutdown) = watch::channel(false);
+        tokio::spawn(handle_client(server, CLIENT, s.clone(), shutdown));
+        let (mut reader, mut writer) = tokio::io::split(pipe);
+
+        // Reads messages until `want` matches one, failing after a while.
+        async fn until(
+            reader: &mut (impl tokio::io::AsyncRead + Unpin),
+            want: impl Fn(&ServerMessage) -> bool,
+        ) {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let message = frame::read::<_, ServerMessage>(reader).await.unwrap();
+                    if want(&message) {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("the message never came");
+        }
+        let state_is = |state: SessionState| move |m: &ServerMessage| matches!(m, ServerMessage::Status { status, .. } if status.state == state);
+        until(&mut reader, state_is(SessionState::Active)).await;
+
+        let journal = lock(&s.journal);
+        frame::write(&mut writer, &Request::new(2, Command::StopSession))
+            .await
+            .unwrap();
+        until(&mut reader, state_is(SessionState::Restoring)).await;
+        drop(journal);
+        until(&mut reader, |m| {
+            matches!(
+                m,
+                ServerMessage::Response {
+                    request_id: 2,
+                    outcome: Outcome::Accepted,
+                    ..
+                }
+            )
+        })
+        .await;
+        until(&mut reader, state_is(SessionState::Idle)).await;
     }
 
     #[test]

@@ -168,6 +168,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-037 — Add active-session Stop/Restore UI control
 - Add a visible action while optimisation is active.
 - **Acceptance:** Stop initiates service restoration and UI remains in Restoring until confirmation.
+- **Status:** Done. While a session is active the main button reads "STOP OPTIMISATION" and sends `StopSession`; in Attention Required it reads "RESTORE SETTINGS" and retries the restore. Tray Exit also restores first. The button shows the state the service reports, never its own guess, and is disabled while Preparing or Restoring. Fixed: the service did not send status updates to a client while that client's own request ran, so the UI that pressed Stop jumped from Active to Idle without showing Restoring. Status changes now reach every client during its request, covered by a test over a real pipe that holds the restore and checks that Restoring arrives before the answer.
 
 ## M4 — Network engine
 
