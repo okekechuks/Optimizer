@@ -164,6 +164,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - Reopened by ADR-011. For each item, document what changes, the measured benefit, risks (battery, thermals, stability), the saved state and the restore path, then decide go or no-go.
 - **Acceptance:** written decision per item in docs/DECISIONS.md; no code path enabled before approval.
 - **Dependency:** GO-030, GO-031, GO-036.
+- **Status:** Review written (ADR-026); go or no-go pending the product owner. Recommendations: standby purge no-go (it cannot be restored); Ultimate Performance no-go for creating the plan, replaced by the GO-036 High performance toggle; disk sleep conditional go, narrowed to "Turn off hard disk after" on AC for rotating disks, once a benchmark shows a benefit. No code path is enabled: the three toggles stay unwired and the power module refuses Ultimate Performance. Benefit was not measured, as no benchmark harness exists yet.
 
 ### GO-037 — Add active-session Stop/Restore UI control
 - Add a visible action while optimisation is active.

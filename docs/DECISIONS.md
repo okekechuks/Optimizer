@@ -378,3 +378,39 @@ Record decisions here before implementation hardens them into code. Each entry s
   - On modern-standby PCs the toggle does nothing and says so. The development PC is one, so the real High performance switch has not been run as the service here.
   - Unplugging during a session does not switch back. The plan returns at Stop. Following AC changes during a session is a possible later change.
   - The active plan is shared with other power tools. A tool that changes it during a session wins, as the user's choice does.
+
+## ADR-026 — Safety review: standby purge, Ultimate Performance plan, disk sleep (GO-038)
+
+- **Status:** Review written (9 December 2026). **Go or no-go is pending the product owner.** Until then all three stay prohibited in code: the three toggles default to off and are not sent to the service, and the power module refuses Ultimate Performance (ADR-025).
+- **Date:** 9 December 2026
+- **Context:** ADR-011 reopened three toggles that PROJECT_GUIDELINE §3.2 and §7.3 and OPTIMIZATION_SAFETY §5 prohibit: "Purge standby RAM on start", "Ultimate Performance CPU plan" and "Disable SSD/HDD sleep states". Each review must record what changes in Windows, the measured benefit, the risks, the saved state and restore path, and a recovery test.
+- **Measured benefit, all three:** none measured. The benchmark protocol (TESTING_RELEASE §5) has no harness yet, and the development PC is a laptop with modern standby and only NVMe and USB storage, so it cannot show the disk or plan cases. No item below should be approved on claimed benefit alone.
+
+### 1. Purge standby RAM on start
+
+- **What changes:** the service would call `NtSetSystemInformation` with `SystemMemoryListInformation` and the `MemoryPurgeStandbyList` command. This is an undocumented ntdll interface and needs `SeProfileSingleProcessPrivilege`. Windows drops every cached page on the standby lists: file data and what SysMain prefetched.
+- **Benefit:** Windows already counts standby memory as available and gives it to a program that needs memory at no extra cost. Reports of smoother games after purging are anecdotal and mostly from older Windows 10 builds. Nothing here shows a benefit on Windows 11 24H2.
+- **Risks:** files the game and Windows need are read from disk again. That means more hard page faults, longer loads, and possibly the stutter the toggle claims to fix. The interface is undocumented and can change in any release.
+- **Saved state and restore:** none possible. The cache contents are gone and cannot be put back, and Windows only refills the cache as files are read again. That fails the governing rule (OPTIMIZATION_SAFETY §1) and ADR-011's condition that the original state is saved and restored.
+- **Recommendation: no-go.** Remove the toggle. No safe equivalent is proposed, because Windows' own memory management already does this job.
+
+### 2. Ultimate Performance CPU plan
+
+- **What changes:** Windows hides the plan (`e9a42b02-d5df-448d-aa00-03f14749eb61`) on most editions. Using it means creating it, as `powercfg -duplicatescheme` does with `PowerDuplicateScheme`. That adds a new plan the user sees in Control Panel, and then makes it active. Microsoft describes it as removing the micro-latencies of fine-grained power management, for workstations. On the development PC the stored defaults set "Turn off hard disk after" to never on AC and battery, with the battery personality Balanced. Other settings come from the platform's defaults and need `powercfg /query` on test hardware to list.
+- **Benefit:** no evidence of a gain for games over High performance, which GO-036 already offers where Windows provides it.
+- **Risks:** higher idle power and heat. That can lower boost clocks on thin laptops, and on battery it drains faster. The plan may raise the minimum processor state, which §5 and §7.3 say not to force to 100%. The plan created stays behind after a crash until recovery deletes it.
+- **Saved state and restore:** possible, as two journaled changes. "Create plan" is restored by deleting the plan, only if it is the one the service created and is not active. "Set active plan" is restored as in ADR-025. Restore must undo them in reverse order. A recovery test would kill the service after each step and check that the plan list and the active plan match the starting state.
+- **Recommendation: no-go for creating the plan.** Replace the toggle with the GO-036 "High Performance power plan (plugged in)" toggle, which uses only a plan Windows already provides. A user who chose Ultimate Performance is already left on it (ADR-025).
+
+### 3. Disable SSD/HDD sleep states
+
+- **What changes:** the plain form is the power setting "Turn off hard disk after" (subgroup `0012ee47-9041-4b5d-9b77-535fba8b1442`, setting `6738e2c4-e8a5-4a42-b16a-e040e769756e`) set to 0, meaning never, in the active plan. On the development PC it is 20 minutes on AC and 15 on battery. Broader forms change AHCI link power management or NVMe power states (APST and idle timeouts). Those are the "generic NVMe/APST modifications" that §3.2 rules out, and they are not proposed.
+- **Benefit:** only for rotating disks. A hard disk that has spun down takes seconds to spin up, which shows as a pause when a game on it loads data after the disk has been idle for the timeout. A game that is reading keeps the disk awake, so the case is narrow. For SSDs this setting does little: NVMe power states change in milliseconds and are governed by APST. The toggle's wording, "SSD/HDD", promises more than it can do.
+- **Risks:** a little more power and heat while plugged in. No stability risk is known for the plain setting. The broader NVMe and AHCI changes carry the known risks of drives that misbehave in some power states, which is why they stay prohibited.
+- **Saved state and restore:** reversible. Read the active plan's AC value with `PowerReadACValueIndex`, journal it, write 0 with `PowerWriteACValueIndex`, and apply it with `PowerSetActiveScheme`. Restore writes the recorded value back, only while the value is still 0. Unlike ADR-025, this edits a value inside the user's plan, so a failed restore leaves the change in that plan until recovery succeeds. A recovery test would kill the service mid-session and check that the value comes back after restart.
+- **Recommendation: conditional go, narrowed.** Allowed only as the "Turn off hard disk after" value, on AC, for the session, when the PC has at least one rotating disk. A benchmark must first show a real pause that the change removes. Rename the toggle to describe hard disks only, for example "Keep hard disks spinning during play". Never AHCI or NVMe settings. Without that benchmark, no-go.
+
+### Found during the review
+
+- High performance (GO-036) may itself raise the minimum processor state on some PCs. ADR-011 and §5 allow switching to an existing plan, so ADR-025 stands. But the product owner should confirm that a built-in plan's own values are not "forcing" the setting, or GO-036 should be limited to PCs where the plan's minimum state is below 100%.
+- **Decision needed from the product owner:** go or no-go for each of the three items above, and confirmation on the High performance point. Toggles that end as no-go are removed from the UI (ADR-011).
