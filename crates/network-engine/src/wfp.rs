@@ -19,6 +19,8 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr;
 
 use windows::Win32::Foundation::{
@@ -26,15 +28,16 @@ use windows::Win32::Foundation::{
     FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_FILTER_ENUM_OVERLAPPING,
-    FWP_MATCH_EQUAL, FWP_UINT16, FWPM_ACTION0, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+    FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL, FWP_UINT16, FWPM_ACTION0,
+    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
     FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
     FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
     FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
     FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0, FwpmFreeMemory0,
-    FwpmProviderAdd0, FwpmProviderGetByKey0, FwpmSubLayerAdd0, FwpmSubLayerGetByKey0,
-    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderGetByKey0, FwpmSubLayerAdd0,
+    FwpmSubLayerGetByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
@@ -177,10 +180,15 @@ impl Action {
     }
 }
 
-/// What a filter matches. Application identity is added with GO-043.
+/// What a filter matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Condition {
+pub enum Condition<'a> {
     RemotePort(u16),
+    /// Connections made by this program file (GO-043). Windows turns the
+    /// path into the file's device path (its app ID), so the same file
+    /// matches however it was started, and a copy of it elsewhere does not.
+    /// The file must exist when the filter is added.
+    App(&'a Path),
 }
 
 /// A filter to add. All of its conditions must match.
@@ -189,7 +197,7 @@ pub struct FilterSpec<'a> {
     pub name: &'a str,
     pub layer: Layer,
     pub action: Action,
-    pub conditions: &'a [Condition],
+    pub conditions: &'a [Condition<'a>],
 }
 
 /// A filter of this product, as Windows lists it.
@@ -386,16 +394,16 @@ impl Engine {
         specs: &[FilterSpec<'_>],
         keys: Vec<GUID>,
     ) -> Result<Vec<GUID>, WfpError> {
-        // Checked before anything is added.
-        if specs.iter().any(|spec| spec.conditions.is_empty()) {
-            return Err(WfpError::NoConditions);
-        }
+        // Every filter is checked and built before anything is added, so a
+        // filter that would match everything, or a program path Windows
+        // cannot resolve, stops the set with nothing added.
+        let mut prepared = specs.iter().map(prepare).collect::<Result<Vec<_>, _>>()?;
         if specs.is_empty() {
             return Ok(keys);
         }
         let transaction = Transaction::begin(self.handle)?;
-        for (spec, key) in specs.iter().zip(&keys) {
-            add_filter_raw(self.handle, Some(PROVIDER_KEY), SUBLAYER_KEY, *key, spec)?;
+        for (filter, key) in prepared.iter_mut().zip(&keys) {
+            add_prepared(self.handle, Some(PROVIDER_KEY), SUBLAYER_KEY, *key, filter)?;
         }
         transaction.commit()?;
 
@@ -626,50 +634,105 @@ unsafe fn is_ours(filter: &FWPM_FILTER0) -> bool {
     !filter.providerKey.is_null() && unsafe { *filter.providerKey } == PROVIDER_KEY
 }
 
-/// Adds a filter under `provider` in `sublayer`. Every filter of this
-/// product comes through [`Engine::add_filter`], which passes the product's
-/// provider. Tests also use it for another program's filter.
-fn add_filter_raw(
+/// A program's app ID, as Windows built it. Freed on drop.
+struct AppId(*mut FWP_BYTE_BLOB);
+
+impl AppId {
+    fn of(path: &Path) -> Result<Self, WfpError> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
+        // SAFETY: a null-terminated path and a valid out-pointer.
+        check("FwpmGetAppIdFromFileName0", unsafe {
+            FwpmGetAppIdFromFileName0(PCWSTR(wide.as_ptr()), &mut blob)
+        })?;
+        Ok(Self(blob))
+    }
+}
+
+impl Drop for AppId {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            free(self.0);
+        }
+    }
+}
+
+/// A filter in Windows' form, built before any transaction begins.
+struct Prepared {
+    name: Vec<u16>,
+    layer: GUID,
+    action: FWP_ACTION_TYPE,
+    conditions: Vec<FWPM_FILTER_CONDITION0>,
+    /// The app IDs the conditions point to, kept alive with them.
+    _app_ids: Vec<AppId>,
+}
+
+/// Checks a filter and builds its Windows form. Refuses one with no
+/// conditions, which would match all traffic.
+fn prepare(spec: &FilterSpec<'_>) -> Result<Prepared, WfpError> {
+    if spec.conditions.is_empty() {
+        return Err(WfpError::NoConditions);
+    }
+    let mut app_ids = Vec::new();
+    let mut conditions = Vec::with_capacity(spec.conditions.len());
+    for condition in spec.conditions {
+        let mut c = FWPM_FILTER_CONDITION0 {
+            matchType: FWP_MATCH_EQUAL,
+            ..Default::default()
+        };
+        match *condition {
+            Condition::RemotePort(port) => {
+                c.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                c.conditionValue.r#type = FWP_UINT16;
+                c.conditionValue.Anonymous.uint16 = port;
+            }
+            Condition::App(path) => {
+                let app = AppId::of(path)?;
+                c.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+                c.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+                // Windows' allocation does not move when `app` does.
+                c.conditionValue.Anonymous.byteBlob = app.0;
+                app_ids.push(app);
+            }
+        }
+        conditions.push(c);
+    }
+    Ok(Prepared {
+        name: wide(spec.name),
+        layer: spec.layer.key(),
+        action: spec.action.kind(),
+        conditions,
+        _app_ids: app_ids,
+    })
+}
+
+/// Adds a prepared filter under `provider` in `sublayer`. Every filter of
+/// this product comes through [`Engine::add_filters`], which passes the
+/// product's provider. Tests also use it for another program's filter.
+fn add_prepared(
     engine: HANDLE,
     provider: Option<GUID>,
     sublayer: GUID,
     key: GUID,
-    spec: &FilterSpec<'_>,
+    prepared: &mut Prepared,
 ) -> Result<(), WfpError> {
-    let mut conditions: Vec<FWPM_FILTER_CONDITION0> = spec
-        .conditions
-        .iter()
-        .map(|condition| match *condition {
-            Condition::RemotePort(port) => {
-                let mut c = FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
-                    matchType: FWP_MATCH_EQUAL,
-                    ..Default::default()
-                };
-                c.conditionValue.r#type = FWP_UINT16;
-                c.conditionValue.Anonymous.uint16 = port;
-                c
-            }
-        })
-        .collect();
-    let mut name = wide(spec.name);
     let mut provider = provider;
     let filter = FWPM_FILTER0 {
         filterKey: key,
         displayData: FWPM_DISPLAY_DATA0 {
-            name: PWSTR(name.as_mut_ptr()),
+            name: PWSTR(prepared.name.as_mut_ptr()),
             description: PWSTR::null(),
         },
         providerKey: provider
             .as_mut()
             .map_or(ptr::null_mut(), |p| p as *mut GUID),
-        layerKey: spec.layer.key(),
+        layerKey: prepared.layer,
         subLayerKey: sublayer,
         // The weight is left empty: Windows assigns one.
-        numFilterConditions: conditions.len() as u32,
-        filterCondition: conditions.as_mut_ptr(),
+        numFilterConditions: prepared.conditions.len() as u32,
+        filterCondition: prepared.conditions.as_mut_ptr(),
         action: FWPM_ACTION0 {
-            r#type: spec.action.kind(),
+            r#type: prepared.action,
             ..Default::default()
         },
         ..Default::default()
@@ -736,7 +799,7 @@ mod tests {
         Engine::open().expect("the Base Filtering Engine should answer")
     }
 
-    fn spec<'a>(name: &'a str, conditions: &'a [Condition]) -> FilterSpec<'a> {
+    fn spec<'a>(name: &'a str, conditions: &'a [Condition<'a>]) -> FilterSpec<'a> {
         FilterSpec {
             name,
             layer: Layer::ConnectV4,
@@ -750,12 +813,17 @@ mod tests {
     fn add_foreign(engine: &Engine) -> GUID {
         let key = new_key().unwrap();
         let conditions = [Condition::RemotePort(9)];
-        add_filter_raw(
+        let mut filter = prepare(&spec(
+            "Game Optimizer test: another program's filter",
+            &conditions,
+        ))
+        .unwrap();
+        add_prepared(
             engine.handle,
             None,
             FWPM_SUBLAYER_UNIVERSAL,
             key,
-            &spec("Game Optimizer test: another program's filter", &conditions),
+            &mut filter,
         )
         .expect("adding a foreign filter");
         key
@@ -1018,5 +1086,160 @@ mod tests {
         assert!(owned_keys(&engine).is_empty());
         assert!(exists(&engine, foreign));
         assert_eq!(engine.delete_filters(&[]), Ok(()));
+    }
+
+    /// Set in the child process of the identity test: the addresses to try.
+    const CONNECT_TO: &str = "NETWORK_ENGINE_CONNECT_TO";
+    const CONNECT_MARK: &str = "network-engine connect";
+
+    /// Runs only as a child of the identity test: tries each address and
+    /// prints the result.
+    #[test]
+    fn connect_child() {
+        let Some(targets) = std::env::var_os(CONNECT_TO) else {
+            return;
+        };
+        for target in targets.to_string_lossy().split(',') {
+            let address: std::net::SocketAddr = target.parse().unwrap();
+            let result =
+                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3));
+            let outcome = match result {
+                Ok(_) => "ok".to_owned(),
+                Err(e) => format!("refused {}", e.raw_os_error().unwrap_or(-1)),
+            };
+            println!("{CONNECT_MARK} {target} {outcome}");
+        }
+    }
+
+    /// Runs `program` (a copy of this test binary) as a connect child, and
+    /// returns which targets it reached.
+    fn reach(program: &Path, targets: &[std::net::SocketAddr]) -> Vec<bool> {
+        let list: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+        let output = std::process::Command::new(program)
+            .args([
+                "--exact",
+                "wfp::tests::connect_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CONNECT_TO, list.join(","))
+            .output()
+            .expect("running the connect child");
+        let text = String::from_utf8_lossy(&output.stdout);
+        list.iter()
+            .map(|target| {
+                let line = text
+                    .lines()
+                    .find(|l| l.contains(&format!("{CONNECT_MARK} {target} ")))
+                    .unwrap_or_else(|| panic!("no result for {target}: {text}"));
+                line.trim_end().ends_with(" ok")
+            })
+            .collect()
+    }
+
+    /// Connects from this process.
+    fn reach_here(targets: &[std::net::SocketAddr]) -> Vec<bool> {
+        targets
+            .iter()
+            .map(|t| {
+                std::net::TcpStream::connect_timeout(t, std::time::Duration::from_secs(3)).is_ok()
+            })
+            .collect()
+    }
+
+    /// A folder for the test's program copies, removed afterwards.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_rule_matches_the_program_it_names_and_no_other() {
+        let Some(_one) = start() else { return };
+        // Two copies of this test binary: one the rule names, one it does
+        // not. Same content, different files.
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-identity-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let named = scratch.0.join("named-helper.exe");
+        let other = scratch.0.join("other-helper.exe");
+        std::fs::copy(&exe, &named).unwrap();
+        std::fs::copy(&exe, &other).unwrap();
+
+        // Loopback listeners on both IP versions. Connections queue in the
+        // backlog, so nothing needs to accept them.
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = std::net::TcpListener::bind("[::1]:0").expect("IPv6 loopback");
+        let targets = [v4.local_addr().unwrap(), v6.local_addr().unwrap()];
+
+        // Without rules, everyone connects.
+        assert_eq!(reach(&named, &targets), [true, true]);
+
+        // Block the named copy, on the listeners' ports only.
+        let mut engine = open();
+        let v4_conditions = [
+            Condition::App(&named),
+            Condition::RemotePort(targets[0].port()),
+        ];
+        let v6_conditions = [
+            Condition::App(&named),
+            Condition::RemotePort(targets[1].port()),
+        ];
+        let keys = engine
+            .add_filters(&[
+                FilterSpec {
+                    name: "Game Optimizer test: block one program, IPv4",
+                    layer: Layer::ConnectV4,
+                    action: Action::Block,
+                    conditions: &v4_conditions,
+                },
+                FilterSpec {
+                    name: "Game Optimizer test: block one program, IPv6",
+                    layer: Layer::ConnectV6,
+                    action: Action::Block,
+                    conditions: &v6_conditions,
+                },
+            ])
+            .unwrap();
+
+        // The named program is blocked on both IP versions.
+        assert_eq!(reach(&named, &targets), [false, false]);
+        // A copy of the same file elsewhere is not.
+        assert_eq!(reach(&other, &targets), [true, true]);
+        // Nor is this process.
+        assert_eq!(reach_here(&targets), [true, true]);
+
+        // Removing the rules lets the named program through again.
+        engine.delete_filters(&keys).unwrap();
+        assert_eq!(reach(&named, &targets), [true, true]);
+    }
+
+    #[test]
+    fn a_program_path_windows_cannot_resolve_stops_the_set() {
+        let Some(_one) = start() else { return };
+        let mut engine = open();
+        let missing = Path::new(r"C:\go-network-engine-test\no-such-program.exe");
+        let good = [Condition::RemotePort(9)];
+        let bad = [Condition::App(missing), Condition::RemotePort(9)];
+        let result = engine.add_filters(&[
+            spec("Game Optimizer test ok", &good),
+            spec("Game Optimizer test missing program", &bad),
+        ]);
+        assert!(
+            matches!(
+                result,
+                Err(WfpError::Call {
+                    call: "FwpmGetAppIdFromFileName0",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(engine.owned_filters().unwrap().is_empty());
     }
 }

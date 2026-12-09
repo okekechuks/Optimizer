@@ -189,6 +189,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** failed transaction leaves no partial active rule set.
 
 ### GO-043 — Implement ALE application-identity matching
+- **Status:** Implemented (`Condition::App`, ADR-030). A filter can name one program file through its Windows app ID. Live test as administrator: a copied helper was blocked on IPv4 and IPv6 loopback, while the same file at another path and the test process were not, and it connected again once the rule was removed. Covered so far: outbound TCP over loopback. UDP and remote hosts come with GO-044 and GO-047.
 - Build/test application-specific rules using supported identity data.
 - **Acceptance:** correct process identity is matched for IPv4/IPv6 connection scenarios in the supported matrix.
 
