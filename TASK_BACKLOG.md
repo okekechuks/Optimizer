@@ -154,6 +154,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - Add allowlisted app actions and skip explanations.
 - **Acceptance:** no arbitrary process kill/suspend; every action is reversible or app-supported.
 - **Status:** Implemented (`optimizer-service::background`, ADR-024). A fixed list of background helpers (sync clients, updaters, helpers), each allowing EcoQoS and Below Normal priority, the only two actions, both reversible with registered restorers. Applied during a session to listed processes as they appear, once the foreground is confirmed, behind the shared gates; every skip is logged and counted. The UI's "Throttle idle apps (EcoQoS)" toggle is sent with Start (protocol 6) and the UI reports what was changed. Tested live on the installed service, including restore by Stop and recovery after the service was killed mid-session.
+- **Changed 9 December 2026 (ADR-032):** the owner replaced the fixed list with a blanket throttle. Every program in the user's session that the classifier does not protect gets EcoQoS and Below Normal. Every process of the foreground program and of programs with an audio session is skipped. A throttled program the user switches to, or that starts sound, gets its changes back at once. Changes of a process that exits are closed in the journal. At most 384 processes at a time; the journal holds 1024 open records. Unit tests pass. **Not yet run live** on the installed service with the new policy.
 
 ### GO-036 — Implement power-scheme discovery and restore
 - Read current scheme, select approved alternative, and restore exact prior scheme.
@@ -195,12 +196,12 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 
 ### GO-044 — Implement Network Allowlist Mode, step 1 (computed block list)
 - **Changed 9 December 2026 (ADR-031):** the owner chose an allowlist over a block list. Design and open decisions: docs/REVIEW_NETWORK_ALLOWLIST.md. Earlier input: docs/RESEARCH_NETWORK_BLOCKING.md.
-- **Waiting for:** the owner's answers D1 to D7 in the review's section 8.
+- **Ready:** the owner accepted D1 to D7 on 9 December 2026 (ADR-031). This step comes first (D1). The foreground program and programs playing sound are blocked like any other (D3). WebView2 stays online and Widgets is blocked (D4). No service is stopped (D7).
 - Decide each program file of the user: kept online (Windows folder, critical classifier category, game list and programs a running game started, launcher, keep-online list, unverified) or blocked. Add one Block per IP version for each blocked file at Start, and for each program that starts during the session. Wire `NetworkSession` into Start, Stop, shutdown and recovery. Add a network option to `StartSession`.
 - **Acceptance:** programs that are not kept online cannot connect out during a session; services, the game, its launcher and anti-cheat are unaffected in test profiles; every Block is gone after Stop and after a killed service; failures are visible.
 
 ### GO-045 — Implement exceptions and dependency profiles
-- With ADR-031 this is the keep-online list: voice chat (by default if decision D2 is accepted), VPN programs the classifier does not already protect as networking software, programs the user adds (D6), and the list shown before Start of the programs that will lose network access. DNS and DHCP need no exception: they are services under service accounts and are not expected to match (test T3 confirms it).
+- With ADR-031 this is the keep-online list: voice chat by default (D2, accepted), VPN programs the classifier does not already protect as networking software, programs the user adds (D6, accepted), and the list shown before Start of the programs that will lose network access. DNS and DHCP need no exception: they are services under service accounts and are not expected to match (test T3 confirms it).
 - Add user-approved launcher, anti-cheat, DNS/DHCP, voice/VPN, and game service exceptions as applicable.
 - **Acceptance:** unknown dependencies are surfaced rather than silently blocked.
 
@@ -213,7 +214,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** conflicts are detected/reported; the app does not disable another firewall.
 
 ### GO-048 — Strict Allowlist feasibility and safety review
-- **Status:** Review written (docs/REVIEW_NETWORK_ALLOWLIST.md, 9 December 2026): conditional go. Step 1 waits for the owner's decisions. Step 2 (strict default-deny) also needs the wrapper changes of section 4 and tests T1 to T10 of section 7.
+- **Status:** Review written (docs/REVIEW_NETWORK_ALLOWLIST.md, 9 December 2026): conditional go. The owner accepted all of section 8, so Step 1 (GO-044) may be built. Step 2 (strict default-deny) also needs the wrapper changes of section 4 and tests T1 to T10 of section 7.
 - Also covers the "Game-only internet isolation" toggle (ADR-011).
 - Evaluate shared service hosts, DNS/DHCP, launchers, anti-cheat, and failure modes.
 - **Acceptance:** written go/no-go decision; no strict mode ships without passing the review.

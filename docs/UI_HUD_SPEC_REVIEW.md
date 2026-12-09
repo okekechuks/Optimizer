@@ -25,6 +25,7 @@
 - **Dragging.** Use `WindowMoveArea { }` as the first child of the header instead of the hand-written drag callback. It is available in 1.19.1. Live behaviour on Windows 11 is not yet checked.
 - **Settings.** Keep `settings-error`, `games-note`, `games-available` and `game-exit-grace`, and `GameRow { id, name, executable }` with `remove-game-requested(id)`. Do not use `GameEntry.path` or a list index: no path crosses the pipe (ADR-017). Keep the `ListView` with elided names. Disable Add and Remove while the service is not connected.
 - **Network card.** Leave its three toggles display-only. The network mode changed to an allowlist (ADR-031), and its controls will need a warning and a confirmation. Keep the card as its own component so its contents can be replaced later. Do not add a `StartSession` field.
+- **Toggle labels (owner decision D5, ADR-031).** Rename "Pause Windows & app updates" to "Limit Windows & app updates". It stays display-only until the Delivery Optimization cap is built. "Throttle idle apps (EcoQoS)" now throttles every unprotected program, not a list (ADR-032). Keep the label. The status line that reports what was changed works as it is.
 
 ## 4. Slint and layout fixes
 

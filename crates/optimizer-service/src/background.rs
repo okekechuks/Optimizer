@@ -1,29 +1,38 @@
-//! The background-app policy (GO-035, ADR-024, docs/OPTIMIZATION_SAFETY.md §3).
+//! The background-app policy (GO-035, ADR-024, ADR-032,
+//! docs/OPTIMIZATION_SAFETY.md §3).
 //!
 //! Which processes the per-process modules may change during a session, and
-//! how. The policy is a fixed list of background helpers: sync clients,
-//! updaters and similar programs whose work can wait while a game runs. Each
-//! entry names the changes it allows. Nothing else is touched.
+//! how. By the owner's decision (ADR-032) the policy throttles every program
+//! in the user's session that the classifier does not protect (ADR-021).
+//! Protected means, among others: Windows itself, security, audio, display,
+//! input, network and storage software, drivers, anti-cheat, the games in
+//! the list and the programs they start, launchers, this product, other
+//! users' programs, and any process the service could not verify. The
+//! program in the foreground and programs with an audio session are left
+//! alone too, and so is every other process of the same program.
 //!
 //! Every action is reversible and recorded first: EcoQoS (ADR-023) and Below
 //! Normal priority (ADR-022). There is no action that ends, suspends or
 //! pauses a process, and none can be added without a new variant here, an
 //! operation with a restorer, and a review.
 //!
-//! Being on the list is necessary, not sufficient. Each process still passes
-//! the shared gates (`process_target`): known start time, not protected by
-//! the classifier (ADR-021), and in the state the module may start from.
+//! A throttled program the user switches to, or that opens an audio
+//! session, gets its changes put back at once and is left alone for the rest
+//! of the session. The changes of a throttled process that exits are closed
+//! in the journal, so a long session does not fill it.
+
+use std::collections::{HashMap, HashSet};
 
 use game_detection::{ProcessInfo, ProcessKey, ProcessTracker};
 use optimizer_core::protocol::{ModuleId, ModuleReport};
-use process_engine::{Context, Facts};
+use process_engine::{AudioSessions, Context, Facts};
 
 use crate::ecoqos;
 use crate::journal::Journal;
 use crate::log::log_info;
 use crate::operation::ApplyOutcome;
 use crate::priority;
-use crate::process_target::Approved;
+use crate::process_target::{self, Approved};
 
 /// A reversible change the policy may ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,110 +54,66 @@ impl Action {
     }
 }
 
-/// One background helper the policy may change.
-pub struct Entry {
-    /// File name, lowercase.
-    pub executable: &'static str,
-    /// What it is, for the log and for review of the list.
-    pub what: &'static str,
-    pub actions: &'static [Action],
-}
-
 use Action::{EcoQos, LowerPriority};
 
-const BOTH: &[Action] = &[EcoQos, LowerPriority];
+/// The most processes throttled at a time in one session. Each takes up to
+/// two journal records; this keeps a quarter of the journal free for the
+/// other modules. Processes beyond it are left alone, and the log says so.
+pub const MAX_THROTTLED: usize = 384;
 
-/// The list. Each entry runs in the user's session, has no work the user is
-/// waiting on during a game, and is not protected by the classifier's
-/// lists (a test checks that). Sync clients keep syncing, only slower.
-pub const ENTRIES: &[Entry] = &[
-    Entry {
-        executable: "onedrive.exe",
-        what: "Microsoft OneDrive file sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "dropbox.exe",
-        what: "Dropbox file sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "googledrivefs.exe",
-        what: "Google Drive for desktop file sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "iclouddrive.exe",
-        what: "iCloud Drive file sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "icloudphotos.exe",
-        what: "iCloud Photos sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "megasync.exe",
-        what: "MEGA file sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "coresync.exe",
-        what: "Adobe Creative Cloud file sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "ccxprocess.exe",
-        what: "Adobe Creative Cloud background helper",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "adobecollabsync.exe",
-        what: "Adobe Acrobat document sync",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "adobearm.exe",
-        what: "Adobe Acrobat updater",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "jusched.exe",
-        what: "Java update scheduler",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "sdxhelper.exe",
-        what: "Microsoft Office background helper",
-        actions: BOTH,
-    },
-    Entry {
-        executable: "microsoftstartfeedprovider.exe",
-        what: "Windows widgets news feed",
-        actions: BOTH,
-    },
-];
-
-/// The entry for a file name, if the policy lists it.
-pub fn entry(file_name: &str) -> Option<&'static Entry> {
-    let name = file_name.to_lowercase();
-    ENTRIES.iter().find(|e| e.executable == name)
+/// A program, for "same program" checks: its image path, lowercase. Empty
+/// for kernel pseudo-processes, which are never candidates.
+pub fn program(process: &ProcessInfo) -> String {
+    process.image.to_lowercase()
 }
 
-/// Listed processes the session has not looked at yet.
+/// The programs in use: the one in the foreground and those with an audio
+/// session. Every process of such a program is left alone, so a browser's
+/// helper processes are not throttled while its window is in use.
+pub fn in_use(
+    tracker: &ProcessTracker,
+    foreground: Option<ProcessKey>,
+    audio: Option<&AudioSessions>,
+) -> HashSet<String> {
+    let foreground = foreground.and_then(|key| tracker.get(key));
+    let audio = audio
+        .into_iter()
+        .flat_map(|a| a.iter())
+        .filter_map(|(pid, _)| tracker.get_by_pid(pid));
+    foreground
+        .into_iter()
+        .chain(audio)
+        .map(program)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Processes in the user's session that the session has not looked at yet
+/// and whose program is not in use. Whether each may be changed is decided
+/// later, by the classifier, in [`apply`].
 pub fn candidates(
     tracker: &ProcessTracker,
-    seen: &std::collections::HashSet<ProcessKey>,
+    seen: &HashSet<ProcessKey>,
+    user_session: u32,
+    in_use: &HashSet<String>,
 ) -> Vec<ProcessInfo> {
     tracker
         .iter()
-        .filter(|p| !seen.contains(&p.key) && entry(p.file_name()).is_some())
+        .filter(|p| {
+            !seen.contains(&p.key)
+                && p.session_id == Some(user_session)
+                && !p.image.is_empty()
+                && !in_use.contains(&program(p))
+        })
         .cloned()
         .collect()
 }
 
-/// Applies the entry's actions to one listed process. Each action goes
-/// through its module, gates and journal record included.
+/// Applies both actions to one process, if the classifier leaves it
+/// unprotected. Each action goes through its module, gates and journal
+/// record included. A protected process gets no outcome at all: most
+/// processes are protected, and counting or logging each would hide what
+/// the policy did.
 pub fn apply(
     journal: &mut Journal,
     session_id: u64,
@@ -156,18 +121,17 @@ pub fn apply(
     facts: &Facts,
     ctx: &Context<'_>,
 ) -> Vec<(Action, ApplyOutcome)> {
-    let Some(entry) = entry(process.file_name()) else {
+    // The policy approves this process by name; the classifier decides.
+    let approved = Approved::new([process.file_name()]);
+    if process_target::check(process, facts, ctx, &approved).is_err() {
         return Vec::new();
-    };
+    }
     log_info!(
-        "background policy: {} ({}) is {}",
+        "background policy: throttling {} ({})",
         process.file_name(),
-        process.key.pid,
-        entry.what
+        process.key.pid
     );
-    let approved = Approved::new([entry.executable]);
-    entry
-        .actions
+    Action::ALL
         .iter()
         .map(|&action| {
             let outcome = match action {
@@ -179,6 +143,67 @@ pub fn apply(
             (action, outcome)
         })
         .collect()
+}
+
+/// A process the policy changed in this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Throttled {
+    pub program: String,
+    pub file_name: String,
+    /// The journal records of its changes.
+    pub records: Vec<u64>,
+}
+
+impl Throttled {
+    /// What `apply` did to `process`, if it changed anything.
+    pub fn from_outcomes(
+        process: &ProcessInfo,
+        outcomes: &[(Action, ApplyOutcome)],
+    ) -> Option<Self> {
+        let records: Vec<u64> = outcomes
+            .iter()
+            .filter_map(|(_, outcome)| match outcome {
+                ApplyOutcome::Applied { record } => Some(*record),
+                _ => None,
+            })
+            .collect();
+        (!records.is_empty()).then(|| Self {
+            program: program(process),
+            file_name: process.file_name().to_owned(),
+            records,
+        })
+    }
+}
+
+/// Why a throttled process's changes are put back during the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// Its program came into the foreground or opened an audio session.
+    InUse,
+    /// It exited; its records are closed.
+    Exited,
+}
+
+/// The throttled processes whose changes should be put back now.
+pub fn to_release(
+    throttled: &HashMap<ProcessKey, Throttled>,
+    tracker: &ProcessTracker,
+    in_use: &HashSet<String>,
+) -> Vec<(ProcessKey, Release)> {
+    let mut found: Vec<(ProcessKey, Release)> = throttled
+        .iter()
+        .filter_map(|(key, t)| {
+            if tracker.get(*key).is_none() {
+                Some((*key, Release::Exited))
+            } else if in_use.contains(&t.program) {
+                Some((*key, Release::InUse))
+            } else {
+                None
+            }
+        })
+        .collect();
+    found.sort_unstable_by_key(|(key, _)| key.pid);
+    found
 }
 
 /// What the policy did in one session, per module.
@@ -215,25 +240,7 @@ mod tests {
     use crate::journal::{NewRecord, Restorer};
     use crate::process_target::testing::{Sleeper, temp_dir, with_context};
     use optimizer_core::protocol::ModuleOutcome;
-    use std::collections::HashSet;
-
-    #[test]
-    fn the_list_is_well_formed_and_never_names_a_protected_program() {
-        let mut seen = HashSet::new();
-        for e in ENTRIES {
-            assert!(e.executable.ends_with(".exe"), "{}", e.executable);
-            assert_eq!(e.executable, e.executable.to_lowercase());
-            assert!(seen.insert(e.executable), "{} listed twice", e.executable);
-            assert!(!e.actions.is_empty() && !e.what.is_empty());
-            assert!(
-                process_engine::rules::by_name(e.executable).is_none(),
-                "{} is on a protected list",
-                e.executable
-            );
-        }
-        assert_eq!(entry("OneDrive.EXE").unwrap().executable, "onedrive.exe");
-        assert!(entry("game.exe").is_none());
-    }
+    use process_engine::AudioState;
 
     #[test]
     fn every_action_is_reversible_by_a_registered_restorer() {
@@ -271,6 +278,12 @@ mod tests {
     }
 
     #[test]
+    fn the_cap_fits_in_the_journal_with_room_to_spare() {
+        let per_process = Action::ALL.len();
+        assert!(MAX_THROTTLED * per_process <= crate::journal::MAX_INCOMPLETE * 3 / 4);
+    }
+
+    #[test]
     fn results_count_per_module() {
         let mut r = Results::default();
         let reports = r.reports();
@@ -302,9 +315,9 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_background_helper_gets_both_changes_and_both_are_restored() {
-        // A harmless process under a listed name.
-        let sleeper = Sleeper::start_as("jusched.exe");
+    fn an_unknown_program_gets_both_changes_and_both_are_restored() {
+        // Any name: the policy has no list.
+        let sleeper = Sleeper::start("bg-unknown");
         let dir = temp_dir("bg-apply");
         let mut journal = Journal::open(Some(&dir));
         let info = sleeper.info();
@@ -317,26 +330,92 @@ mod tests {
                 "{action:?}: {outcome:?}"
             );
         }
+        let throttled = Throttled::from_outcomes(&info, &outcomes).unwrap();
+        assert_eq!(throttled.records.len(), 2);
         assert_eq!(journal.incomplete().count(), 2);
+        // Put back by record, as when the user switches to it.
         let restorers = crate::server::restorers();
         let refs: Vec<&dyn Restorer> = restorers.iter().map(|r| r.as_ref()).collect();
-        let summary = journal.restore_incomplete(&refs);
+        let summary = journal.restore(&throttled.records, &refs);
         assert_eq!((summary.restored, summary.remaining), (2, 0));
+        assert_eq!(journal.incomplete().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn candidates_are_listed_processes_not_yet_seen() {
-        let sleeper = Sleeper::start_as("sdxhelper.exe");
-        let other = Sleeper::start("bg-other");
+    fn a_protected_process_gets_no_outcome() {
+        // This test process runs in the session being optimised, but it is
+        // the foreground here, which the classifier protects.
+        let sleeper = Sleeper::start("bg-foreground");
+        let dir = temp_dir("bg-protected");
+        let mut journal = Journal::open(Some(&dir));
+        let info = sleeper.info();
+        let facts = process_engine::probe(&info);
+        let outcomes = with_context(|ctx| {
+            let ctx = Context {
+                foreground: process_engine::Foreground::Process(info.key),
+                ..*ctx
+            };
+            apply(&mut journal, 1, &info, &facts, &ctx)
+        });
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert_eq!(journal.incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn candidates_skip_seen_other_sessions_and_programs_in_use() {
+        let a = Sleeper::start_as("bg-a.exe");
+        let b = Sleeper::start_as("bg-b.exe");
         let mut tracker = ProcessTracker::new();
-        tracker.apply_start(sleeper.info());
-        tracker.apply_start(other.info());
+        tracker.apply_start(a.info());
+        tracker.apply_start(b.info());
+        let session = a.info().session_id.unwrap();
         let mut seen = HashSet::new();
-        let found = candidates(&tracker, &seen);
+        let none = HashSet::new();
+        assert_eq!(candidates(&tracker, &seen, session, &none).len(), 2);
+        assert!(candidates(&tracker, &seen, session + 1, &none).is_empty());
+        seen.insert(a.info().key);
+        let found = candidates(&tracker, &seen, session, &none);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].key, sleeper.info().key);
-        seen.insert(found[0].key);
-        assert!(candidates(&tracker, &seen).is_empty());
+        assert_eq!(found[0].key, b.info().key);
+        // b in the foreground: its program is in use.
+        let used = in_use(&tracker, Some(b.info().key), None);
+        assert!(candidates(&tracker, &seen, session, &used).is_empty());
+    }
+
+    #[test]
+    fn programs_in_use_cover_every_process_of_the_program() {
+        let main = Sleeper::start_as("bg-browser.exe");
+        let mut tracker = ProcessTracker::new();
+        let mut helper = main.info();
+        helper.key.pid += 100_000;
+        tracker.apply_start(main.info());
+        tracker.apply_start(helper.clone());
+        let mut audio = AudioSessions::default();
+        audio.insert(helper.key.pid, AudioState::Active);
+        let used = in_use(&tracker, None, Some(&audio));
+        assert_eq!(used, HashSet::from([program(&main.info())]));
+        // The main process was throttled; the helper's sound releases it.
+        let mut throttled = HashMap::new();
+        throttled.insert(
+            main.info().key,
+            Throttled {
+                program: program(&main.info()),
+                file_name: "bg-browser.exe".into(),
+                records: vec![1, 2],
+            },
+        );
+        assert_eq!(
+            to_release(&throttled, &tracker, &used),
+            vec![(main.info().key, Release::InUse)]
+        );
+        assert!(to_release(&throttled, &tracker, &HashSet::new()).is_empty());
+        // Once it exits, its records are closed.
+        tracker.apply_stop(main.info().key, &main.info().image);
+        assert_eq!(
+            to_release(&throttled, &tracker, &HashSet::new()),
+            vec![(main.info().key, Release::Exited)]
+        );
     }
 }

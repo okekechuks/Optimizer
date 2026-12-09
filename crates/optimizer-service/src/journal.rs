@@ -64,7 +64,10 @@ pub const FILE_NAME: &str = "journal.json";
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Records that still need restoring. New operations are refused beyond it.
-const MAX_INCOMPLETE: usize = 256;
+/// The background policy uses up to two per program it throttles (ADR-032),
+/// at most `background::MAX_THROTTLED` programs at a time, which leaves a
+/// quarter of this for everything else.
+pub const MAX_INCOMPLETE: usize = 1024;
 /// Finished records kept for diagnostics; older ones are dropped on save.
 const KEEP_FINISHED: usize = 64;
 /// Each of a record's target, original and desired state, as compact JSON.
@@ -306,7 +309,7 @@ pub struct RestoreSummary {
     /// Restored, but the new status could not be saved. Restoring is
     /// repeated at the next recovery.
     pub unsaved: usize,
-    /// Records still incomplete afterwards.
+    /// Records it was asked to restore that are still incomplete afterwards.
     pub remaining: usize,
 }
 
@@ -512,8 +515,21 @@ impl Journal {
     /// Restores every incomplete record, newest first, with the restorer
     /// that knows it. Records nobody knows stay incomplete.
     pub fn restore_incomplete(&mut self, restorers: &[&dyn Restorer]) -> RestoreSummary {
+        let ids: Vec<u64> = self.incomplete().map(|r| r.id).collect();
+        self.restore(&ids, restorers)
+    }
+
+    /// Restores the given records that are still incomplete, newest first,
+    /// with the restorer that knows each. Used during a session for one
+    /// program's changes; other records are left as they are.
+    pub fn restore(&mut self, wanted: &[u64], restorers: &[&dyn Restorer]) -> RestoreSummary {
+        let wanted: HashSet<u64> = wanted.iter().copied().collect();
         let mut summary = RestoreSummary::default();
-        let mut ids: Vec<u64> = self.incomplete().map(|r| r.id).collect();
+        let mut ids: Vec<u64> = self
+            .incomplete()
+            .map(|r| r.id)
+            .filter(|id| wanted.contains(id))
+            .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         for id in ids {
             let Some(record) = self.contents.records.iter().find(|r| r.id == id).cloned() else {
@@ -560,7 +576,7 @@ impl Journal {
                 summary.unsaved += 1;
             }
         }
-        summary.remaining = self.incomplete().count();
+        summary.remaining = self.incomplete().filter(|r| wanted.contains(&r.id)).count();
         summary
     }
 }
@@ -1265,6 +1281,34 @@ mod tests {
         );
         let summary = retry.restore_incomplete(&[&restorer]);
         assert_eq!(summary.restored, 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_targeted_restore_touches_only_the_records_named() {
+        let dir = temp_dir("targeted");
+        let state = dir.join("state.txt");
+        let mut journal = Journal::open(Some(&dir));
+        let kept = journal.begin(new_record(6, "kept")).unwrap();
+        let undone = journal.begin(new_record(6, "undone")).unwrap();
+        journal.mark_applied(undone).unwrap();
+        let restorer = FileRestorer(state.clone());
+        // A finished record or an unknown ID named again is ignored.
+        let summary = journal.restore(&[undone, 999], &[&restorer]);
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
+        let summary = journal.restore(&[undone], &[&restorer]);
+        assert_eq!(summary, RestoreSummary::default());
+        let status = |id: u64| {
+            journal
+                .records()
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status(undone), Status::Restored);
+        assert_eq!(status(kept), Status::Recorded);
+        assert_eq!(fs::read_to_string(&state).unwrap(), "undone");
         fs::remove_dir_all(&dir).unwrap();
     }
 

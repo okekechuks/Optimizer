@@ -9,7 +9,7 @@
 //! (TESTING_RELEASE §4: "Game exits unexpectedly"). Detection never starts
 //! a session (ADR-013).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -180,6 +180,17 @@ struct BackgroundPass {
     /// Seen as changed when the UI reports different audio sessions.
     audio_changes: watch::Receiver<Option<AudioReport>>,
     user_session: u32,
+    /// How many more processes may be throttled (`background::MAX_THROTTLED`).
+    room: usize,
+}
+
+/// What one background pass did.
+#[derive(Default)]
+struct PassResult {
+    /// The candidates it looked at.
+    done: Vec<ProcessKey>,
+    /// The processes it changed.
+    throttled: Vec<(ProcessKey, background::Throttled)>,
 }
 
 /// What the follow task needs, handed over when a session starts.
@@ -662,11 +673,13 @@ impl Shared {
     }
 
     /// Applies the background policy to the candidates of one pass, if the
-    /// session may still change things. Returns the candidates it looked at.
-    /// It stops early if the foreground or the audio sessions change, so the
-    /// rest are looked at with the new ones. `None` if the session is
-    /// restoring, so the candidates are tried again later.
-    fn background_pass(&self, pass: &BackgroundPass) -> Option<Vec<ProcessKey>> {
+    /// session may still change things. Returns the candidates it looked at
+    /// and the processes it changed. It stops early if the foreground or the
+    /// audio sessions change, so the rest are looked at with the new ones,
+    /// and when it reaches `room` changed processes. `None` if the session
+    /// is restoring before it started, so the candidates are tried again
+    /// later.
+    fn background_pass(&self, pass: &BackgroundPass) -> Option<PassResult> {
         let session_id = pass.session_id;
         let ctx = Context {
             profiles: &pass.profiles,
@@ -676,36 +689,39 @@ impl Shared {
             user_session: Some(pass.user_session),
             audio: Some(&pass.audio),
         };
-        let mut done = Vec::new();
-        let outcomes = {
+        let mut result = PassResult::default();
+        let mut outcomes = Vec::new();
+        for process in &pass.candidates {
+            // Each change takes journal writes, so the foreground may move
+            // during a pass. The program the user switched to, or one that
+            // just opened an audio session, is never changed with the old
+            // answer.
+            if pass.foreground_changes.has_changed().unwrap_or(true)
+                || pass.audio_changes.has_changed().unwrap_or(true)
+                || result.throttled.len() >= pass.room
+            {
+                break;
+            }
+            let facts = process_engine::probe(process);
+            // The gate and the journal are taken for one process at a time,
+            // so Stop never waits for a whole pass.
             let gate = lock(&self.applying);
             if *gate != Some(session_id) {
-                return None;
+                break;
             }
             let mut journal = lock(&self.journal);
-            let mut outcomes = Vec::new();
-            for process in &pass.candidates {
-                // Each change takes journal writes, so the foreground may move
-                // during a pass. The program the user switched to, or one that
-                // just opened an audio session, is never changed with the old
-                // answer.
-                if pass.foreground_changes.has_changed().unwrap_or(true)
-                    || pass.audio_changes.has_changed().unwrap_or(true)
-                {
-                    break;
-                }
-                done.push(process.key);
-                let facts = process_engine::probe(process);
-                outcomes.extend(background::apply(
-                    &mut journal,
-                    session_id,
-                    process,
-                    &facts,
-                    &ctx,
-                ));
+            let applied = background::apply(&mut journal, session_id, process, &facts, &ctx);
+            drop(journal);
+            drop(gate);
+            result.done.push(process.key);
+            if let Some(throttled) = background::Throttled::from_outcomes(process, &applied) {
+                result.throttled.push((process.key, throttled));
             }
-            outcomes
-        };
+            outcomes.extend(applied);
+        }
+        if result.done.is_empty() && !pass.candidates.is_empty() {
+            return None;
+        }
         let mut core = self.lock();
         if core.follows(session_id)
             && let Some(results) = core.background.as_mut()
@@ -724,7 +740,28 @@ impl Shared {
             }
             self.publish(&core);
         }
-        Some(done)
+        Some(result)
+    }
+
+    /// Puts back the changes of throttled processes during the session: the
+    /// user switched to their program, or they exited. False if the session
+    /// is restoring, which puts back everything anyway.
+    fn release(&self, session_id: u64, records: &[u64]) -> bool {
+        let gate = lock(&self.applying);
+        if *gate != Some(session_id) {
+            return false;
+        }
+        let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
+        let summary = lock(&self.journal).restore(records, &refs);
+        drop(gate);
+        if summary.remaining > 0 {
+            // Left for Stop, which restores everything still incomplete.
+            log_warn!(
+                "session {session_id}: {} background change(s) could not be put back yet",
+                summary.remaining
+            );
+        }
+        true
     }
 
     fn add_game(&self, display_name: &str, executable: &str) -> Outcome {
@@ -770,8 +807,12 @@ async fn follow_game(
         mut foreground,
         mut audio,
     } = follow;
-    // Listed background processes already looked at in this session.
+    // Processes the background policy already looked at in this session.
     let mut seen: HashSet<ProcessKey> = HashSet::new();
+    // Processes it changed whose changes are not put back yet.
+    let mut throttled: HashMap<ProcessKey, background::Throttled> = HashMap::new();
+    // Whether reaching `background::MAX_THROTTLED` was logged.
+    let mut cap_logged = false;
     // Whether "waiting for an audio report" was logged in this session.
     let mut audio_wait_logged = false;
     let mut next_pass = Instant::now();
@@ -852,6 +893,41 @@ async fn follow_game(
                 follower.choosing(),
             );
         }
+        // The programs in use, from the latest reports whatever their age:
+        // to put changes back, any sign of use is enough.
+        let used = if throttle_background && !update.restore_due {
+            let audio = audio.borrow();
+            background::in_use(
+                &tracker,
+                foreground_key,
+                audio.as_ref().map(|a| &a.sessions),
+            )
+        } else {
+            HashSet::new()
+        };
+        if throttle_background && !update.restore_due && !throttled.is_empty() {
+            let release = background::to_release(&throttled, &tracker, &used);
+            let mut records = Vec::new();
+            for (key, why) in release {
+                if let Some(t) = throttled.remove(&key) {
+                    if why == background::Release::InUse {
+                        log_info!(
+                            "session {session_id}: {} ({}) is in use; putting its changes back",
+                            t.file_name,
+                            key.pid
+                        );
+                    }
+                    records.extend(t.records);
+                }
+            }
+            // Released processes stay in `seen`, so they are left alone for
+            // the rest of the session.
+            if !records.is_empty() {
+                let worker = shared.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || worker.release(session_id, &records)).await;
+            }
+        }
         if throttle_background
             && !update.restore_due
             && Instant::now() >= next_pass
@@ -862,7 +938,20 @@ async fn follow_game(
             // of 0 means no window or that the UI could not tell whose it
             // is, so it waits too, for the next report.
             let known = foreground_key.map(Foreground::Process);
-            let candidates = background::candidates(&tracker, &seen);
+            let room = background::MAX_THROTTLED.saturating_sub(throttled.len());
+            if room == 0 && !cap_logged {
+                cap_logged = true;
+                log_info!(
+                    "session {session_id}: {} processes are throttled, the most at a time; \
+                     new ones are left alone until some exit",
+                    background::MAX_THROTTLED
+                );
+            }
+            let candidates = if room == 0 {
+                Vec::new()
+            } else {
+                background::candidates(&tracker, &seen, report.session_id, &used)
+            };
             // Without a recent audio report from the user's desktop session
             // nothing is applied either (ADR-021).
             let audio_now = audio
@@ -893,13 +982,17 @@ async fn follow_game(
                     audio: audio_now,
                     audio_changes: audio.clone(),
                     user_session: report.session_id,
+                    room,
                 };
                 let worker = shared.clone();
                 // Journal writes and Windows calls block, so the pass runs
                 // off the runtime thread. Candidates it did not reach, after
                 // a foreground change, are looked at on the next turn.
                 match tokio::task::spawn_blocking(move || worker.background_pass(&pass)).await {
-                    Ok(Some(done)) => seen.extend(done),
+                    Ok(Some(result)) => {
+                        seen.extend(result.done);
+                        throttled.extend(result.throttled);
+                    }
                     // Tried again after a pause, not on every event.
                     _ => next_pass = Instant::now() + BACKGROUND_RETRY,
                 }

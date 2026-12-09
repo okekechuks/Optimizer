@@ -56,8 +56,8 @@ pub enum Command {
     GetStatus,
     /// Start a session with the options the user has turned on.
     StartSession {
-        /// The background-app policy: EcoQoS and lower priority for the
-        /// built-in list of background helpers (ADR-024).
+        /// The background-app policy: EcoQoS and lower priority for every
+        /// program the classifier does not protect (ADR-024, ADR-032).
         throttle_background: bool,
         /// Switch to the High performance power plan while plugged in, if
         /// the PC has it (ADR-025).

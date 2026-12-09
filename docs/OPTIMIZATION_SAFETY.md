@@ -77,7 +77,7 @@ In order of preference:
 - No arbitrary process termination.
 - No arbitrary process suspension.
 - No blanket “disable all non-Microsoft services” behaviour.
-- No blanket EcoQoS application to all non-game processes.
+- No blanket EcoQoS application to all non-game processes. *Reopened by the product owner (ADR-032):* when the user turns on "Throttle idle apps", EcoQoS and Below Normal priority apply to every program in the user's session that the classifier does not protect (§3.3, ADR-021). The protected categories, the foreground program and programs with an audio session are still skipped, and a program the user switches to gets its changes back at once.
 - No blanket low priority for audio, input, display, driver, security, network, storage, or anti-cheat components.
 - No direct alteration of another app's threads to force MMCSS game classification.
 

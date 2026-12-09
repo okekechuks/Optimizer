@@ -223,10 +223,6 @@ const PREFIXES: &[(&str, Category)] = &[
     ("armoury", Driver),
     ("dragoncenter", Driver),
     ("msicenter", Driver),
-    // HP OMEN Gaming Hub and Command Center, which installs as a packaged
-    // app under WindowsApps, where the vendor folder rule does not reach.
-    ("hp.omen", Driver),
-    ("omencommandcenter", Driver),
     ("easyanticheat", AntiCheat),
     ("battleye", AntiCheat),
     ("eaanticheat", AntiCheat),
@@ -293,7 +289,6 @@ const VENDOR_FOLDERS: &[(&str, Category)] = &[
     ("asus", Driver),
     ("armoury crate", Driver),
     ("msi", Driver),
-    ("hp", Driver),
 ];
 
 /// Folder names anywhere in the path that mark anti-cheat software, which
@@ -400,11 +395,6 @@ mod tests {
         assert_eq!(by_name("gameinputredistservice.exe").unwrap().0, Input);
         assert_eq!(by_name("tabtip.exe").unwrap().0, Input);
         assert_eq!(by_name("xboxservice.exe").unwrap().0, Launcher);
-        assert_eq!(by_name("hp.omen.omencommandcenter.exe").unwrap().0, Driver);
-        assert_eq!(
-            by_name("omencommandcenterbackground.exe").unwrap().0,
-            Driver
-        );
         for client in [
             "fortniteclient-win64-shipping_eac_eos.exe",
             "fortniteclient-win64-shipping_eac.exe",
@@ -417,6 +407,7 @@ mod tests {
         assert!(by_name("game_beta.exe").is_none());
         assert!(by_name("eac_tool_x.exe").is_none());
         assert!(by_name("notepad.exe").is_none());
+        assert!(by_name("hp.omen.omencommandcenter.exe").is_none());
         assert!(by_name("").is_none());
     }
 
@@ -443,11 +434,12 @@ mod tests {
             folder(r"C:\Program Files\AntiCheatExpert\ACE-Service64.exe"),
             Some(AntiCheat)
         );
+        // Ordinary programs and games are not matched. The owner chose not
+        // to protect HP OMEN Gaming Hub, which this product replaces.
         assert_eq!(
             folder(r"C:\Program Files\HP\Overlay\OverlayHelper.exe"),
-            Some(Driver)
+            None
         );
-        // Ordinary programs and games are not matched.
         assert_eq!(
             folder(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
             None

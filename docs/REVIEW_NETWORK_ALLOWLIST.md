@@ -1,7 +1,7 @@
 # Review: network allowlist mode (GO-048)
 
 **Date:** 9 December 2026
-**Status:** Conditional go for the design. Nothing is built or switched on. Step 1 needs the product owner's answers in section 8. Step 2 also needs the tests in section 7.
+**Status:** Conditional go for the design. Nothing is built or switched on. On 9 December 2026 the product owner accepted every recommendation in section 8, so Step 1 (GO-044) may be built. Step 2 also needs the tests in section 7.
 **Audience:** the product owner, and the engineers who build GO-044 and GO-045.
 **Inputs:** the owner's direction of 9 December 2026; "Game Optimizer — Protected Windows Processes & Services Whitelist.md" (the whitelist file); docs/RESEARCH_NETWORK_BLOCKING.md; a read-only dry run on the development PC; Microsoft's Windows Filtering Platform (WFP) documentation, listed in section 9.
 
@@ -22,10 +22,10 @@
 
 | Part of the file | Finding | What was done |
 | --- | --- | --- |
-| Process list (section 1 and `PROTECTED_PROCESSES`) | Every entry is already protected by the classifier, by name, folder or Windows folder, in a critical category that has no override. The classifier also covers what the file misses, such as Defender's platform folder, packaged Xbox components and the kernel pseudo-processes. | Test `the_owners_protected_list_is_covered` checks every entry at its real path. Two gaps found on the development PC were added: HP OMEN utilities, found by the dry run (the HP vendor folder, and the file-name prefixes `hp.omen` and `omencommandcenter` for the packaged app under WindowsApps), and the ACE anti-cheat folder, found by the service check. |
+| Process list (section 1 and `PROTECTED_PROCESSES`) | Every entry is already protected by the classifier, by name, folder or Windows folder, in a critical category that has no override. The classifier also covers what the file misses, such as Defender's platform folder, packaged Xbox components and the kernel pseudo-processes. | Test `the_owners_protected_list_is_covered` checks every entry at its real path. The ACE anti-cheat folder, a gap found by the service check, was added. HP OMEN utilities, found by the dry run, were added and then removed at the owner's direction: OMEN Gaming Hub is the optimiser this product replaces. |
 | Service list (section 2 and `PROTECTED_SERVICES`) | Not used by network rules (section 1). No feature stops services (research section 6.5). About ten descriptions are wrong, two entries are drivers rather than services, and more than fifty relevant services are missing. | Corrected and extended in appendix B, kept as the reference for any future service feature. No code. |
 | Rust helper (`is_process_protected`, `is_service_protected`) | Fails open when the path is unknown. Hardcodes `C:\Windows`, misses device-path forms, matches names in any folder, misses per-user services. | Not adopted. The classifier does this correctly and fails closed (ADR-021). |
-| "Throttle unknown apps with EcoQoS and Idle priority" (section 4) | A blanket throttle of every program outside the list. OPTIMIZATION_SAFETY §3.2 forbids that ("no blanket EcoQoS application to all non-game processes"), and Idle priority with EcoQoS can starve a program. | Not adopted. The background module keeps its fixed list (ADR-024). If the owner wants the blanket throttle, that is a separate policy decision: it reopens OPTIMIZATION_SAFETY §3.2 and needs the documented review and decision that ADR-011 and OPTIMIZATION_SAFETY §1 require. |
+| "Throttle unknown apps with EcoQoS and Idle priority" (section 4) | A blanket throttle of every program outside the list. OPTIMIZATION_SAFETY §3.2 forbids that ("no blanket EcoQoS application to all non-game processes"), and Idle priority with EcoQoS can starve a program. | Not adopted at first. The owner then chose the blanket throttle, with EcoQoS and Below Normal only, never Idle (ADR-032). |
 
 ## 3. Which programs keep network access
 
@@ -121,6 +121,8 @@ Tests T1 to T8 use filters that name a temporary copy of the test program and a 
 Step 1 needs tests of its own when it is built: the service applies, re-checks and removes per-program Blocks for real background programs, and recovery after a killed service leaves nothing.
 
 ## 8. Decisions needed from the product owner
+
+**Answered 9 December 2026: every recommendation below was accepted** (recorded in ADR-031). For D5 the toggle becomes "Limit Windows & app updates".
 
 - **D1.** Build Step 1 (computed block list) first, and Step 2 (strict default-deny) later as opt-in? Recommended: yes.
 - **D2.** Should voice chat (Discord, TeamSpeak, Mumble) be kept online by default, or only when the user adds it? Recommended: by default.

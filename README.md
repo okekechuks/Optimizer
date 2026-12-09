@@ -1,7 +1,7 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 implemented: a recovery journal records every change before it is made and restores unfinished changes after a crash or restart. A session can lower the priority of and set EcoQoS on a fixed list of background helpers ("Throttle idle apps", on by default), and switch to the High performance power plan while plugged in (off by default). Stop restores everything. The other toggles are not applied yet; three of them await a product decision (ADR-026).  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 implemented: a recovery journal records every change before it is made and restores unfinished changes after a crash or restart. A session can lower the priority of and set EcoQoS on every program the classifier does not protect, except the one in use ("Throttle idle apps", on by default, ADR-032), and switch to the High performance power plan while plugged in (off by default). Stop restores everything. The other toggles are not applied yet; three of them await a product decision (ADR-026).  
 **Last updated:** 9 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
