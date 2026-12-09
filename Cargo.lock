@@ -3350,6 +3350,7 @@ name = "optimizer-ui"
 version = "0.1.0"
 dependencies = [
  "optimizer-core",
+ "process-engine",
  "raw-window-handle",
  "serde",
  "serde_json",

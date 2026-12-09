@@ -1,4 +1,4 @@
-//! UI <-> service IPC protocol, version 7 (docs/ARCHITECTURE.md §4).
+//! UI <-> service IPC protocol, version 8 (docs/ARCHITECTURE.md §4).
 //!
 //! The UI may only send the fixed commands below. There is no way to pass
 //! paths, command lines or other free-form instructions to the service.
@@ -14,13 +14,20 @@
 //! added the `UnrestorableChanges` issue. Version 6 added the session option
 //! `throttle_background` to `StartSession`, the `process_priority` module,
 //! and counts in module reports (ADR-024). Version 7 added the session
-//! option `high_performance_power` (ADR-025).
+//! option `high_performance_power` (ADR-025). Version 8 added audio reports
+//! (`ReportAudio`): the service in session 0 cannot see the user's audio
+//! sessions (ADR-021).
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
+
+/// The most audio sessions one report may list. Far above any real desktop;
+/// a longer report is rejected rather than cut, so nothing is silently
+/// left unprotected.
+pub const MAX_AUDIO_SESSIONS: usize = 1024;
 
 /// Local named pipe. Remote clients are rejected by the server.
 /// The `v1` names the pipe, not the protocol: versions are checked per
@@ -76,6 +83,23 @@ pub enum Command {
         pid: u32,
         create_time: u64,
     },
+    /// Every program with an audio session in the sender's desktop session,
+    /// read by the UI because the service cannot see them (ADR-021). Sent
+    /// by the UI every few seconds during a session. The service protects
+    /// these programs from the background policy, and applies the policy
+    /// only while a recent report is at hand.
+    ReportAudio {
+        sessions: Vec<AudioUse>,
+    },
+}
+
+/// One program's audio session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioUse {
+    pub pid: u32,
+    /// Playing or recording now, rather than an open idle session.
+    pub playing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,12 +329,12 @@ mod tests {
         let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":7,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#
+            r#"{"protocol_version":8,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#
         );
         // The option must be stated: an older UI's bare Start does not parse.
-        let bare = r#"{"protocol_version":7,"request_id":7,"command":"start_session"}"#;
+        let bare = r#"{"protocol_version":8,"request_id":7,"command":"start_session"}"#;
         assert!(serde_json::from_str::<Request>(bare).is_err());
-        let empty = r#"{"protocol_version":7,"request_id":7,"command":{"start_session":{}}}"#;
+        let empty = r#"{"protocol_version":8,"request_id":7,"command":{"start_session":{}}}"#;
         assert!(serde_json::from_str::<Request>(empty).is_err());
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -318,7 +342,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":7,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":8,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -326,22 +350,32 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":7,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":8,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+        );
+        let audio = Command::ReportAudio {
+            sessions: vec![AudioUse {
+                pid: 42,
+                playing: true,
+            }],
+        };
+        assert_eq!(
+            serde_json::to_string(&Request::new(10, audio)).unwrap(),
+            r#"{"protocol_version":8,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":7,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":8,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":7,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":8,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":7,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":8,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 

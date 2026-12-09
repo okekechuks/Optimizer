@@ -10,19 +10,25 @@ use std::time::Duration;
 
 use optimizer_core::frame;
 use optimizer_core::protocol::{
-    Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, Outcome, PIPE_NAME,
-    PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue, ServiceStatus,
+    AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, Outcome,
+    PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue, ServiceStatus,
 };
 use optimizer_core::session::SessionState as CoreState;
+use process_engine::{AudioSessions, AudioState};
 use slint::{ModelRc, VecModel, Weak};
+use tokio::io::WriteHalf;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 
 use crate::{GameRow, MainWindow, SessionState};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
+/// How often the audio sessions are reported during a session. The service
+/// stops using a report after 6 s (ADR-021).
+const AUDIO_REPORT_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct ServiceClient {
     commands: mpsc::UnboundedSender<Command>,
@@ -85,7 +91,7 @@ impl Answer {
     fn for_command(command: &Command) -> Self {
         match command {
             Command::AddGame { .. } | Command::RemoveGame { .. } => Self::Games,
-            Command::ReportForeground { .. } => Self::Silent,
+            Command::ReportForeground { .. } | Command::ReportAudio { .. } => Self::Silent,
             _ => Self::Home,
         }
     }
@@ -181,22 +187,51 @@ async fn run_session(
         }
     });
 
-    let mut next_request_id = 1u64;
-    let mut pending: HashMap<u64, Answer> = HashMap::new();
+    let mut requests = Requests {
+        next_id: 1,
+        pending: HashMap::new(),
+    };
+    // Audio sessions are reported while the service follows a game: it runs
+    // in session 0 and cannot read them itself (ADR-021). Each read runs on
+    // a blocking thread, one at a time, so a stuck audio service stalls
+    // only the reports, and the service then waits instead of guessing.
+    let mut following = false;
+    let mut audio_tick = tokio::time::interval(AUDIO_REPORT_INTERVAL);
+    audio_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (audio_tx, mut audio_reads) = mpsc::unbounded_channel();
+    let mut reading_audio = false;
     let end = loop {
         tokio::select! {
             message = messages.recv() => {
                 let Some(message) = message else { break End::Lost };
-                if let Err(end) = apply_message(ui, message, &mut pending) {
+                let was_following = following;
+                if let Err(end) = apply_message(ui, message, &mut requests.pending, &mut following) {
                     break end;
+                }
+                if following && !was_following {
+                    audio_tick.reset_immediately();
                 }
             }
             command = commands.recv() => {
                 let Some(command) = command else { break End::UiClosed };
-                pending.insert(next_request_id, Answer::for_command(&command));
-                let request = Request::new(next_request_id, command);
-                next_request_id += 1;
-                if frame::write(&mut writer, &request).await.is_err() {
+                if requests.send(&mut writer, command).await.is_err() {
+                    break End::Lost;
+                }
+            }
+            _ = audio_tick.tick(), if following && !reading_audio => {
+                reading_audio = true;
+                let audio_tx = audio_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = audio_tx.send(process_engine::audio::sessions());
+                });
+            }
+            Some(read) = audio_reads.recv() => {
+                reading_audio = false;
+                // A failed read sends nothing: the service waits.
+                if following
+                    && let Ok(found) = read
+                    && requests.send(&mut writer, audio_report(&found)).await.is_err()
+                {
                     break End::Lost;
                 }
             }
@@ -204,6 +239,39 @@ async fn run_session(
     };
     reader_task.abort();
     end
+}
+
+/// Requests sent on one connection, and where to show each answer.
+struct Requests {
+    next_id: u64,
+    pending: HashMap<u64, Answer>,
+}
+
+impl Requests {
+    async fn send(
+        &mut self,
+        writer: &mut WriteHalf<NamedPipeClient>,
+        command: Command,
+    ) -> Result<(), frame::FrameError> {
+        self.pending
+            .insert(self.next_id, Answer::for_command(&command));
+        let request = Request::new(self.next_id, command);
+        self.next_id += 1;
+        frame::write(writer, &request).await
+    }
+}
+
+/// The audio sessions as a report for the service.
+fn audio_report(found: &AudioSessions) -> Command {
+    let mut sessions: Vec<AudioUse> = found
+        .iter()
+        .map(|(pid, state)| AudioUse {
+            pid,
+            playing: state == AudioState::Active,
+        })
+        .collect();
+    sessions.sort_by_key(|s| s.pid);
+    Command::ReportAudio { sessions }
 }
 
 fn version(protocol_version: u32) -> Result<(), End> {
@@ -215,10 +283,13 @@ fn version(protocol_version: u32) -> Result<(), End> {
 }
 
 /// Applies one message; `Err` ends the connection.
+/// ollowing is set from each status: whether the service follows a game,
+/// so audio reports are wanted.
 fn apply_message(
     ui: &Weak<MainWindow>,
     message: ServerMessage,
     pending: &mut HashMap<u64, Answer>,
+    following: &mut bool,
 ) -> Result<(), End> {
     match message {
         ServerMessage::Status {
@@ -226,6 +297,7 @@ fn apply_message(
             status,
         } => {
             version(protocol_version)?;
+            *following = follows_game(status.state);
             let _ = ui.upgrade_in_event_loop(move |ui| apply_status(&ui, &status));
         }
         ServerMessage::Games {
@@ -412,16 +484,19 @@ fn games_problem(issues: &[ServiceIssue]) -> Option<&'static str> {
     }
 }
 
+/// Whether the service follows a game in this state, so foreground and
+/// audio reports are wanted.
+fn follows_game(state: CoreState) -> bool {
+    matches!(state, CoreState::Active | CoreState::AttentionRequired)
+}
+
 fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     ui.set_service_connected(true);
     ui.set_os_supported(status.os_supported);
     ui.set_session_state(ui_state(status.state));
     ui.set_restore_blocked(status.issues.contains(&ServiceIssue::UnrestorableChanges));
     // Foreground context only while the service follows a game (ADR-018).
-    let following = matches!(
-        status.state,
-        CoreState::Active | CoreState::AttentionRequired
-    );
+    let following = follows_game(status.state);
     crate::foreground::watch_for(status.session_id.filter(|_| following));
     ui.set_status_detail(status_text(status).into());
     match games_problem(&status.issues) {
@@ -618,9 +693,50 @@ mod tests {
             protocol_version: 1,
             status: ServiceStatus::idle(true),
         };
+        let mut following = true;
         assert_eq!(
-            apply_message(&Weak::default(), message, &mut pending),
+            apply_message(&Weak::default(), message, &mut pending, &mut following),
             Err(End::VersionMismatch)
+        );
+    }
+
+    #[test]
+    fn audio_is_reported_while_a_game_is_followed() {
+        let mut pending = HashMap::new();
+        let mut following = false;
+        let mut status = ServiceStatus::idle(true);
+        for (state, expected) in [
+            (CoreState::Active, true),
+            (CoreState::AttentionRequired, true),
+            (CoreState::Restoring, false),
+            (CoreState::Idle, false),
+        ] {
+            status.state = state;
+            let message = ServerMessage::status(status.clone());
+            apply_message(&Weak::default(), message, &mut pending, &mut following).unwrap();
+            assert_eq!(following, expected, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn audio_reports_list_every_session_in_order() {
+        let mut found = AudioSessions::default();
+        found.insert(30, AudioState::Idle);
+        found.insert(10, AudioState::Active);
+        assert_eq!(
+            audio_report(&found),
+            Command::ReportAudio {
+                sessions: vec![
+                    AudioUse {
+                        pid: 10,
+                        playing: true
+                    },
+                    AudioUse {
+                        pid: 30,
+                        playing: false
+                    },
+                ]
+            }
         );
     }
 

@@ -5,6 +5,10 @@
 //! recording device. A program that is playing, recording, or merely has an
 //! open session counts: lowering the priority of a voice chat that is idle
 //! right now would still hurt when it speaks.
+//!
+//! Read as SYSTEM in session 0 the list misses the programs the user runs
+//! (seen on Windows 11 build 26200), so the service never reads it itself:
+//! the UI reads it in the user's session and reports it (ADR-021).
 
 use std::collections::HashMap;
 use std::io;
@@ -28,7 +32,7 @@ pub enum AudioState {
 }
 
 /// Audio sessions by process ID.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioSessions {
     by_pid: HashMap<u32, AudioState>,
 }
@@ -44,6 +48,11 @@ impl AudioSessions {
 
     pub fn state(&self, pid: u32) -> Option<AudioState> {
         self.by_pid.get(&pid).copied()
+    }
+
+    /// Every process with a session, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, AudioState)> + '_ {
+        self.by_pid.iter().map(|(&pid, &state)| (pid, state))
     }
 
     pub fn len(&self) -> usize {

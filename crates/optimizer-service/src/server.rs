@@ -23,12 +23,12 @@ use game_detection::{
 };
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
-    Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, Outcome, PIPE_NAME,
-    PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue, ServiceStatus,
-    SessionGame,
+    AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, MAX_AUDIO_SESSIONS, ModuleId,
+    ModuleReport, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage,
+    ServiceIssue, ServiceStatus, SessionGame,
 };
 use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
-use process_engine::{Context, Foreground};
+use process_engine::{AudioSessions, AudioState, Context, Foreground};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows::Win32::Foundation::HANDLE;
@@ -54,6 +54,10 @@ const GAME_EXIT_GRACE: Duration = Duration::from_secs(GAME_EXIT_GRACE_SECS);
 const LOST_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a background pass that could not run waits before trying again.
 const BACKGROUND_RETRY: Duration = Duration::from_secs(30);
+/// How old the UI's audio report may be for a background pass to use it.
+/// The UI sends one every 2 s (`optimizer-ui` `AUDIO_REPORT_INTERVAL`), so
+/// this allows two to go missing.
+const AUDIO_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
 /// How long shutdown waits for a start or stop in progress to finish.
 /// Within the 30 s pre-shutdown timeout set by the installer.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
@@ -136,6 +140,31 @@ struct Tracing {
     /// The latest foreground report and the client that sent it (ADR-018).
     /// A watch channel, so a burst of reports wakes the follow task once.
     foreground: watch::Sender<Option<(u64, ForegroundReport)>>,
+    /// The latest audio report (ADR-021). Receivers are woken only when its
+    /// content changes; a repeat only refreshes its time.
+    audio: watch::Sender<Option<AudioReport>>,
+}
+
+/// The audio sessions a UI reported, read in its desktop session.
+#[derive(Clone, Debug)]
+struct AudioReport {
+    client: u64,
+    /// The sender's Windows session, read from the pipe by the kernel.
+    windows_session: u32,
+    at: Instant,
+    sessions: AudioSessions,
+}
+
+impl AudioReport {
+    /// The sessions, if this report is recent and from the user's desktop
+    /// session. Anything else means audio use is unknown, and the background
+    /// policy waits: a program playing sound must never be throttled
+    /// because the service could not see it.
+    fn usable(&self, user_session: u32, now: Instant) -> Option<&AudioSessions> {
+        (self.windows_session == user_session
+            && now.saturating_duration_since(self.at) <= AUDIO_REPORT_MAX_AGE)
+            .then_some(&self.sessions)
+    }
 }
 
 /// One background pass, handed to a blocking thread.
@@ -147,6 +176,9 @@ struct BackgroundPass {
     foreground: Foreground,
     /// Seen as changed when the UI reports a new foreground during the pass.
     foreground_changes: watch::Receiver<Option<(u64, ForegroundReport)>>,
+    audio: AudioSessions,
+    /// Seen as changed when the UI reports different audio sessions.
+    audio_changes: watch::Receiver<Option<AudioReport>>,
     user_session: u32,
 }
 
@@ -156,6 +188,7 @@ struct Follow {
     events: mpsc::UnboundedReceiver<TraceEvent>,
     cancel: oneshot::Receiver<()>,
     foreground: watch::Receiver<Option<(u64, ForegroundReport)>>,
+    audio: watch::Receiver<Option<AudioReport>>,
 }
 
 /// A connected pipe client.
@@ -311,7 +344,51 @@ impl Shared {
             Command::ReportForeground { pid, create_time } => {
                 self.report_foreground(client, *pid, *create_time)
             }
+            Command::ReportAudio { sessions } => self.report_audio(client, sessions),
         }
+    }
+
+    /// Keeps a UI's audio report for the session's background passes
+    /// (ADR-021). Ignored without a session, without process tracing, or if
+    /// the client's Windows session is unknown.
+    fn report_audio(&self, client: Client, sessions: &[AudioUse]) -> Outcome {
+        if sessions.len() > MAX_AUDIO_SESSIONS {
+            return Outcome::Rejected(RejectReason::Invalid(format!(
+                "an audio report may list at most {MAX_AUDIO_SESSIONS} sessions"
+            )));
+        }
+        let Some(windows_session) = client.session_id else {
+            return Outcome::NoChange;
+        };
+        let core = self.lock();
+        let Some(tracing) = &core.tracing else {
+            return Outcome::NoChange;
+        };
+        let mut found = AudioSessions::default();
+        for session in sessions {
+            let state = if session.playing {
+                AudioState::Active
+            } else {
+                AudioState::Idle
+            };
+            found.insert(session.pid, state);
+        }
+        let report = AudioReport {
+            client: client.id,
+            windows_session,
+            at: Instant::now(),
+            sessions: found,
+        };
+        tracing.audio.send_if_modified(|current| {
+            let changed = current.as_ref().is_none_or(|c| {
+                c.client != report.client
+                    || c.windows_session != report.windows_session
+                    || c.sessions != report.sessions
+            });
+            *current = Some(report);
+            changed
+        });
+        Outcome::Accepted
     }
 
     /// Passes a UI's foreground report to the session's follow task, which
@@ -335,7 +412,8 @@ impl Shared {
         Outcome::Accepted
     }
 
-    /// Forgets the foreground report of a client that disconnected.
+    /// Forgets the foreground and audio reports of a client that
+    /// disconnected.
     fn client_gone(&self, client: Client) {
         let core = self.lock();
         if let Some(tracing) = &core.tracing {
@@ -348,6 +426,13 @@ impl Shared {
                     }
                     _ => false,
                 });
+            tracing.audio.send_if_modified(|current| match current {
+                Some(report) if report.client == client.id => {
+                    *current = None;
+                    true
+                }
+                _ => false,
+            });
         }
     }
 
@@ -460,16 +545,19 @@ impl Shared {
         tracker.reconcile(snapshot);
         let (cancel_tx, cancel) = oneshot::channel();
         let (foreground_tx, foreground) = watch::channel(None);
+        let (audio_tx, audio) = watch::channel(None);
         let tracing = Tracing {
             trace,
             _cancel: cancel_tx,
             foreground: foreground_tx,
+            audio: audio_tx,
         };
         let follow = Follow {
             tracker,
             events,
             cancel,
             foreground,
+            audio,
         };
         Ok(Some((tracing, follow)))
     }
@@ -575,27 +663,18 @@ impl Shared {
 
     /// Applies the background policy to the candidates of one pass, if the
     /// session may still change things. Returns the candidates it looked at.
-    /// It stops early if the foreground changes, so the rest are looked at
-    /// with the new one. `None` if the pass could not run (audio unreadable,
-    /// or the session is restoring), so the candidates are tried again later.
+    /// It stops early if the foreground or the audio sessions change, so the
+    /// rest are looked at with the new ones. `None` if the session is
+    /// restoring, so the candidates are tried again later.
     fn background_pass(&self, pass: &BackgroundPass) -> Option<Vec<ProcessKey>> {
         let session_id = pass.session_id;
-        let audio = match process_engine::audio::sessions() {
-            Ok(audio) => audio,
-            Err(err) => {
-                log_warn!(
-                    "session {session_id}: background policy waits: audio sessions unreadable: {err}"
-                );
-                return None;
-            }
-        };
         let ctx = Context {
             profiles: &pass.profiles,
             tracker: &pass.tracker,
             foreground: pass.foreground,
             own_pid: std::process::id(),
             user_session: Some(pass.user_session),
-            audio: Some(&audio),
+            audio: Some(&pass.audio),
         };
         let mut done = Vec::new();
         let outcomes = {
@@ -607,9 +686,12 @@ impl Shared {
             let mut outcomes = Vec::new();
             for process in &pass.candidates {
                 // Each change takes journal writes, so the foreground may move
-                // during a pass. The program the user switched to is never
-                // changed with the old answer.
-                if pass.foreground_changes.has_changed().unwrap_or(true) {
+                // during a pass. The program the user switched to, or one that
+                // just opened an audio session, is never changed with the old
+                // answer.
+                if pass.foreground_changes.has_changed().unwrap_or(true)
+                    || pass.audio_changes.has_changed().unwrap_or(true)
+                {
                     break;
                 }
                 done.push(process.key);
@@ -686,9 +768,12 @@ async fn follow_game(
         mut events,
         mut cancel,
         mut foreground,
+        mut audio,
     } = follow;
     // Listed background processes already looked at in this session.
     let mut seen: HashSet<ProcessKey> = HashSet::new();
+    // Whether "waiting for an audio report" was logged in this session.
+    let mut audio_wait_logged = false;
     let mut next_pass = Instant::now();
     let mut lost = shared.lost_count().unwrap_or(0);
     let mut lost_check = tokio::time::interval(LOST_CHECK_INTERVAL);
@@ -705,6 +790,11 @@ async fn follow_game(
             changed = foreground.changed() => {
                 // Closed only when the session's tracing is dropped, which
                 // also cancels this task.
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = audio.changed() => {
                 if changed.is_err() {
                     return;
                 }
@@ -773,7 +863,24 @@ async fn follow_game(
             // is, so it waits too, for the next report.
             let known = foreground_key.map(Foreground::Process);
             let candidates = background::candidates(&tracker, &seen);
+            // Without a recent audio report from the user's desktop session
+            // nothing is applied either (ADR-021).
+            let audio_now = audio
+                .borrow_and_update()
+                .as_ref()
+                .and_then(|a| a.usable(report.session_id, Instant::now()).cloned());
+            if known.is_some()
+                && !candidates.is_empty()
+                && audio_now.is_none()
+                && !audio_wait_logged
+            {
+                audio_wait_logged = true;
+                log_info!(
+                    "session {session_id}: background policy waits for the UI's audio report"
+                );
+            }
             if let Some(known) = known
+                && let Some(audio_now) = audio_now
                 && !candidates.is_empty()
             {
                 let pass = BackgroundPass {
@@ -783,6 +890,8 @@ async fn follow_game(
                     profiles: lock(&shared.games).profiles().clone(),
                     foreground: known,
                     foreground_changes: foreground.clone(),
+                    audio: audio_now,
+                    audio_changes: audio.clone(),
                     user_session: report.session_id,
                 };
                 let worker = shared.clone();
@@ -1106,6 +1215,52 @@ mod tests {
         assert_eq!(s.handle(&request(report), unknown), Outcome::NoChange);
         s.client_gone(unknown);
         assert_eq!(s.lock().machine.state(), SessionState::Active);
+    }
+
+    #[test]
+    fn audio_reports_need_a_traced_session_and_a_bounded_list() {
+        let s = shared(true);
+        let one = AudioUse {
+            pid: 10,
+            playing: true,
+        };
+        let report = Command::ReportAudio {
+            sessions: vec![one],
+        };
+        assert_eq!(s.handle_test(&request(report.clone())), Outcome::NoChange);
+        s.handle_test(&request(start()));
+        assert_eq!(s.handle_test(&request(report)), Outcome::NoChange);
+        let too_long = Command::ReportAudio {
+            sessions: vec![one; MAX_AUDIO_SESSIONS + 1],
+        };
+        assert!(matches!(
+            s.handle_test(&request(too_long)),
+            Outcome::Rejected(RejectReason::Invalid(_))
+        ));
+        assert_eq!(s.lock().machine.state(), SessionState::Active);
+    }
+
+    #[test]
+    fn only_a_recent_audio_report_from_the_users_session_is_used() {
+        let now = Instant::now();
+        let mut sessions = AudioSessions::default();
+        sessions.insert(10, AudioState::Active);
+        let report = AudioReport {
+            client: 1,
+            windows_session: 1,
+            at: now,
+            sessions: sessions.clone(),
+        };
+        assert_eq!(report.usable(1, now), Some(&sessions));
+        assert_eq!(
+            report.usable(1, now + AUDIO_REPORT_MAX_AGE),
+            Some(&sessions)
+        );
+        // Too old: the UI stopped reporting.
+        let late = now + AUDIO_REPORT_MAX_AGE + Duration::from_millis(1);
+        assert_eq!(report.usable(1, late), None);
+        // From another desktop session than the foreground's.
+        assert_eq!(report.usable(2, now), None);
     }
 
     /// A usable journal that has never recorded anything: its folder does not

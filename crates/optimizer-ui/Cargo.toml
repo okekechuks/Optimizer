@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 optimizer-core = { path = "../optimizer-core" }
+# Reads the user's audio sessions for the service (ADR-021).
+process-engine = { path = "../process-engine" }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "time", "macros", "io-util"] }
 windows-service = "0.8"
 # Software renderer: no OpenGL/GPU context, keeps the hidden tray host small.
