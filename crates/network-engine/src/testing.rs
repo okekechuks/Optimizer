@@ -1,4 +1,4 @@
-﻿//! Helpers shared by the tests that need administrator rights.
+//! Helpers shared by the tests that need administrator rights.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};

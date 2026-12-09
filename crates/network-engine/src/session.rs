@@ -211,6 +211,19 @@ mod tests {
         assert_eq!(unread, Release::Unverified(Problem::EngineNotRunning));
     }
 
+    /// The opposite of the elevated tests: runs only without administrator
+    /// rights, to check what Windows really answers then.
+    #[test]
+    fn a_standard_user_is_told_access_is_denied() {
+        if crate::testing::elevated() {
+            eprintln!("skipped: running as administrator");
+            return;
+        }
+        let mut session = NetworkSession::default();
+        assert_eq!(session.start(), Err(Problem::AccessDenied));
+        assert!(!session.is_open());
+    }
+
     #[test]
     fn a_session_that_never_opened_is_released_without_asking_windows() {
         let mut session = NetworkSession::default();
