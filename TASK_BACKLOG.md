@@ -179,6 +179,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** only product-owned objects can be enumerated/removed by the module.
 
 ### GO-041 — Implement WFP dynamic session manager
+- **Status:** Implemented (`network-engine::session`, ADR-028). `NetworkSession` holds one dynamic engine, always releases it on stop, and checks afterwards that nothing of the product is left. Start failures are named, including a stopped Base Filtering Engine. A real crash test kills a process holding a session and a filter and sees both removed. 14 tests, 8 of them elevated, all passed. Not wired into the service yet: the first rule that needs it (GO-042, GO-044) does that.
 - Use dynamic session objects for temporary rules.
 - **Acceptance:** closing the session releases test filters; crash tests verify cleanup.
 

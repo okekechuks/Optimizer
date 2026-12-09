@@ -203,6 +203,41 @@ pub struct Registration {
     pub sublayer: bool,
 }
 
+/// What of this product exists in WFP right now, whichever session made it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    pub registration: Registration,
+    pub filters: Vec<OwnedFilter>,
+}
+
+impl Inventory {
+    /// Nothing of this product is left.
+    pub fn is_empty(&self) -> bool {
+        !self.registration.provider && !self.registration.sublayer && self.filters.is_empty()
+    }
+}
+
+/// Lists the product's objects without registering or changing anything:
+/// for diagnostics, and to check that a closed session left nothing behind.
+/// Needs no session of the product, so it works while another holds the
+/// provider.
+pub fn inventory() -> Result<Inventory, WfpError> {
+    // Not dynamic and not registered: this session adds nothing.
+    let engine = Engine::connect(0)?;
+    let registration = engine.registration()?;
+    // A filter needs its provider to exist, so without one there are none,
+    // and Windows would not list by a provider that is not there.
+    let filters = if registration.provider {
+        engine.owned_filters()?
+    } else {
+        Vec::new()
+    };
+    Ok(Inventory {
+        registration,
+        filters,
+    })
+}
+
 /// One dynamic WFP session with the product's provider and sublayer.
 ///
 /// Dropping it closes the session, and Windows removes everything it added.
@@ -223,13 +258,21 @@ impl Engine {
     /// [`is_unavailable`](WfpError::is_unavailable) is true if the Base
     /// Filtering Engine is not running.
     pub fn open() -> Result<Self, WfpError> {
+        // From here, dropping closes the session on any failure.
+        let engine = Self::connect(FWPM_SESSION_FLAG_DYNAMIC)?;
+        engine.register()?;
+        Ok(engine)
+    }
+
+    /// Opens a session without registering anything.
+    fn connect(flags: u32) -> Result<Self, WfpError> {
         let mut name = wide(DISPLAY_NAME);
         let session = FWPM_SESSION0 {
             displayData: FWPM_DISPLAY_DATA0 {
                 name: PWSTR(name.as_mut_ptr()),
                 description: PWSTR::null(),
             },
-            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            flags,
             txnWaitTimeoutInMSec: TRANSACTION_TIMEOUT_MS,
             ..Default::default()
         };
@@ -246,10 +289,7 @@ impl Engine {
             )
         };
         check("FwpmEngineOpen0", code)?;
-        // From here, dropping closes the session on any failure.
-        let engine = Self { handle };
-        engine.register()?;
-        Ok(engine)
+        Ok(Self { handle })
     }
 
     /// Adds the provider and sublayer in one transaction, so a failure
@@ -614,55 +654,8 @@ fn read_name(name: PWSTR) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-    use windows::Win32::Foundation::CloseHandle;
+    use crate::testing::start;
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_SUBLAYER_UNIVERSAL;
-    use windows::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    /// Setting this fails the tests that need administrator rights instead
-    /// of skipping them.
-    const REQUIRE_ELEVATED: &str = "NETWORK_ENGINE_REQUIRE_ELEVATED";
-
-    /// One provider key exists, so only one engine may be open at a time.
-    static ONE_ENGINE: Mutex<()> = Mutex::new(());
-
-    fn elevated() -> bool {
-        let mut token = HANDLE::default();
-        // SAFETY: valid out-parameters, and the token is closed below.
-        unsafe {
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-                return false;
-            }
-            let mut elevation = TOKEN_ELEVATION::default();
-            let mut length = 0u32;
-            let read = GetTokenInformation(
-                token,
-                TokenElevation,
-                Some((&raw mut elevation).cast::<c_void>()),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut length,
-            );
-            let _ = CloseHandle(token);
-            read.is_ok() && elevation.TokenIsElevated != 0
-        }
-    }
-
-    /// The lock for the test, or `None` to skip it when not elevated.
-    fn start() -> Option<MutexGuard<'static, ()>> {
-        let guard = ONE_ENGINE.lock().unwrap_or_else(|p| p.into_inner());
-        if elevated() {
-            return Some(guard);
-        }
-        assert!(
-            std::env::var_os(REQUIRE_ELEVATED).is_none(),
-            "this test needs administrator rights"
-        );
-        eprintln!("skipped: not running as administrator");
-        None
-    }
 
     fn open() -> Engine {
         Engine::open().expect("the Base Filtering Engine should answer")

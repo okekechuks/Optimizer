@@ -7,4 +7,8 @@
 //! delete another program's filters, so a bug cannot take down Windows
 //! Firewall or a third-party product's rules.
 
+pub mod session;
 pub mod wfp;
+
+#[cfg(test)]
+mod testing;
