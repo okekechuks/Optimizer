@@ -277,15 +277,22 @@ fn modules_text(modules: &[ModuleReport]) -> String {
     };
     let (eco, eco_failed) = count(ModuleId::ProcessEcoqos);
     let (priority, priority_failed) = count(ModuleId::ProcessPriority);
+    let (power, power_failed) = count(ModuleId::PowerScheme);
     let mut done = Vec::new();
+    if power > 0 {
+        done.push("High Performance power plan on".to_owned());
+    }
     if eco > 0 {
         done.push(format!("EcoQoS set on {}", apps(eco)));
     }
     if priority > 0 {
         done.push(format!("priority lowered on {}", apps(priority)));
     }
-    let mut text = if done.is_empty() {
+    let background_on = modules.iter().any(|m| m.module != ModuleId::PowerScheme);
+    let mut text = if done.is_empty() && background_on {
         "No background apps from the list needed throttling so far; any that start are throttled then.".to_owned()
+    } else if done.is_empty() {
+        "Nothing on the system needed changing.".to_owned()
     } else {
         let joined = done.join(", ");
         let mut chars = joined.chars();
@@ -295,7 +302,11 @@ fn modules_text(modules: &[ModuleReport]) -> String {
             .unwrap_or_default();
         format!("{first}{}.", chars.as_str())
     };
-    if eco_failed + priority_failed > 0 {
+    if modules.iter().any(|m| m.module == ModuleId::PowerScheme) && power == 0 && power_failed == 0
+    {
+        text.push_str(" The power plan was left as it is (see the service log for why).");
+    }
+    if eco_failed + priority_failed + power_failed > 0 {
         text.push_str(" Some changes could not be made; they were left as they were.");
     }
     text
@@ -501,6 +512,16 @@ mod tests {
         assert!(!text.contains("could not"));
         s.modules[1] = report(ModuleId::ProcessPriority, 1, 0, 1);
         assert!(status_text(&s).contains("Some changes could not be made"));
+
+        s.modules = vec![report(ModuleId::PowerScheme, 1, 0, 0)];
+        assert!(status_text(&s).contains("High Performance power plan on."));
+        s.modules = vec![report(ModuleId::PowerScheme, 0, 1, 0)];
+        let text = status_text(&s);
+        assert!(
+            text.contains("Nothing on the system needed changing."),
+            "{text}"
+        );
+        assert!(text.contains("power plan was left as it is"), "{text}");
     }
 
     #[test]

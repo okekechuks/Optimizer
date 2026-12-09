@@ -360,3 +360,21 @@ Record decisions here before implementation hardens them into code. Each entry s
   - A listed process looked at once and skipped (for example, in the foreground at that moment) is not looked at again in that session.
   - A listed process that later comes to the foreground keeps its change until the session ends. The list holds background programs whose windows are rarely opened during play for that reason.
   - The list will need updating as programs are renamed. An entry that no longer matches only means nothing is changed.
+
+## ADR-025 — Power scheme
+
+- **Status:** Decided (9 December 2026); GO-036
+- **Date:** 9 December 2026
+- **Context:** OPTIMIZATION_SAFETY §5 allows switching to an existing power scheme if the active one is recorded first and AC or battery status is respected. ADR-011 keeps the "Ultimate Performance CPU plan" toggle unwired until its review (GO-038), because that plan must usually be created and turns off more power saving. Windows hides the built-in High performance plan on PCs with modern standby (S0 low power idle), which includes the development PC.
+- **Decision:**
+  - **One target.** The module only switches to Windows' built-in High performance plan (`8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c`), and only if the plan already exists. It never creates, copies, edits or deletes a plan. Ultimate Performance is refused by the policy check, not only by omission.
+  - **Only on AC.** On battery, or when Windows cannot say and the PC has a battery, nothing is changed. A PC without a battery counts as on AC. The source is checked once, at Start.
+  - **The user's choice wins.** If High performance or Ultimate Performance is already active, nothing is changed. Restore only puts the recorded plan back while High performance is still active, so a plan the user picks during the session is kept. Restore refuses a recorded plan that no longer exists.
+  - **Through the journal.** `PowerScheme` ("set_active_scheme") is an ADR-020 operation. The user's plan GUID is recorded before the switch, verified after it, and restored by Stop, shutdown or recovery after a crash.
+  - **Off by default and separate.** A new toggle, "High Performance power plan (plugged in)", in the Hardware card defaults to off, because the active plan is a machine-wide setting. `StartSession` carries `high_performance_power` (protocol version 7). The "Ultimate Performance CPU plan" toggle stays unwired.
+  - **Reported.** The status shows "High Performance power plan on." only when the switch was made. When it was skipped, the status says the plan was left as it is, and the service log gives the reason.
+- **Tested:** 6 tests. Policy: AC, battery and unknown sources; a missing plan; Ultimate refused. On the real machine, with temporary copies of the active plan: the switch records the user's plan and a fresh journal restores it, as after a crash; a plan the user picks meanwhile is kept; a performance plan already active is left alone; a plan that does not exist is never written. The temporary plans are deleted afterwards.
+- **Consequences:**
+  - On modern-standby PCs the toggle does nothing and says so. The development PC is one, so the real High performance switch has not been run as the service here.
+  - Unplugging during a session does not switch back. The plan returns at Stop. Following AC changes during a session is a possible later change.
+  - The active plan is shared with other power tools. A tool that changes it during a session wins, as the user's choice does.

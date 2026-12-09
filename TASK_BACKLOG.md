@@ -158,6 +158,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-036 — Implement power-scheme discovery and restore
 - Read current scheme, select approved alternative, and restore exact prior scheme.
 - **Acceptance:** scheme restoration works after normal stop and service restart; AC/battery context is considered.
+- **Status:** Implemented (`optimizer-service::power`, ADR-025). Switches to the built-in High performance plan only if it exists, only on AC, and not when a performance plan is already active; never selects Ultimate Performance. The user's plan is journaled first and restored by Stop, shutdown or recovery, unless the user picked another plan meanwhile. Off by default behind a new Hardware toggle, sent with Start. 6 tests, 4 on the real machine with temporary plans, including restore from a fresh journal as after a crash. This PC has modern standby and no High performance plan, so the real switch has not been run as the service.
 
 ### GO-038 — Safety review: standby purge, Ultimate Performance plan, disk sleep
 - Reopened by ADR-011. For each item, document what changes, the measured benefit, risks (battery, thermals, stability), the saved state and the restore path, then decide go or no-go.

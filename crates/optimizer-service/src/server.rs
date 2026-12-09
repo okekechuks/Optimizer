@@ -23,8 +23,9 @@ use game_detection::{
 };
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
-    Command, GAME_EXIT_GRACE_SECS, GameSummary, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason,
-    Request, ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
+    Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, Outcome, PIPE_NAME,
+    PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue, ServiceStatus,
+    SessionGame,
 };
 use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
 use process_engine::{Context, Foreground};
@@ -39,8 +40,10 @@ use crate::ecoqos::ProcessEcoQos;
 use crate::games::GameStore;
 use crate::journal::{self, Journal, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
+use crate::operation::ApplyOutcome;
 use crate::operation::OperationRestorer;
 use crate::os_check;
+use crate::power::{self, PowerScheme};
 use crate::priority::ProcessPriority;
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
 
@@ -121,6 +124,8 @@ struct Core {
     /// What the background policy did in this session; `None` when the
     /// user did not turn it on.
     background: Option<background::Results>,
+    /// What the power-plan switch did; `None` when not turned on.
+    power: Option<ModuleReport>,
 }
 
 struct Tracing {
@@ -238,6 +243,7 @@ impl Shared {
             tracing: None,
             closing: false,
             background: None,
+            power: None,
         };
         let (status_tx, _) = watch::channel(ServiceStatus::idle(os_supported));
         let (games_tx, _) = watch::channel(games.summaries());
@@ -270,7 +276,10 @@ impl Shared {
                 .background
                 .as_ref()
                 .map(background::Results::reports)
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into_iter()
+                .chain(core.power.clone())
+                .collect(),
             game: core.game.clone(),
             issues: core.issues.iter().copied().collect(),
             choosing_game: core.choosing_game,
@@ -289,7 +298,8 @@ impl Shared {
             Command::GetStatus => Outcome::Accepted,
             Command::StartSession {
                 throttle_background,
-            } => self.start(*throttle_background),
+                high_performance_power,
+            } => self.start(*throttle_background, *high_performance_power),
             Command::StopSession => self.stop(None, "requested"),
             Command::AddGame {
                 display_name,
@@ -339,7 +349,7 @@ impl Shared {
         }
     }
 
-    fn start(self: &Arc<Self>, throttle_background: bool) -> Outcome {
+    fn start(self: &Arc<Self>, throttle_background: bool, high_performance_power: bool) -> Outcome {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
         }
@@ -383,10 +393,15 @@ impl Shared {
         if throttle_background {
             *lock(&self.applying) = Some(session_id);
         }
-        let all_applied = true;
+        // The power plan is one machine-wide change, made once at Start.
+        let power = high_performance_power
+            .then(|| power::use_high_performance(&mut lock(&self.journal), session_id));
+        // A change that failed and could not be put back needs Restore.
+        let all_applied = !matches!(power, Some(ApplyOutcome::NeedsRestore { .. }));
 
         let mut core = self.lock();
         core.background = throttle_background.then(background::Results::default);
+        core.power = power.as_ref().map(power_report);
         core.game = follower.game().map(session_game);
         core.choosing_game = follower.choosing();
         let follow = match started {
@@ -493,6 +508,7 @@ impl Shared {
         core.game = None;
         core.choosing_game = false;
         core.background = None;
+        core.power = None;
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
         if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
@@ -789,6 +805,16 @@ fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
     }
 }
 
+/// The power-plan outcome as a module report.
+fn power_report(outcome: &ApplyOutcome) -> ModuleReport {
+    let (changed, skipped, failed) = match outcome {
+        ApplyOutcome::Applied { .. } => (1, 0, 0),
+        ApplyOutcome::Skipped(_) => (0, 1, 0),
+        ApplyOutcome::Failed { .. } | ApplyOutcome::NeedsRestore { .. } => (0, 0, 1),
+    };
+    ModuleReport::from_counts(ModuleId::PowerScheme, changed, skipped, failed)
+}
+
 /// Everything left is a record no restorer here knows, so retrying cannot
 /// help. With a failure among them, Restore may still undo some.
 fn only_unrestorable_left(summary: &RestoreSummary) -> bool {
@@ -803,6 +829,7 @@ pub fn restorers() -> Vec<Box<dyn Restorer>> {
     vec![
         Box::new(OperationRestorer(ProcessPriority)),
         Box::new(OperationRestorer(ProcessEcoQos)),
+        Box::new(OperationRestorer(PowerScheme)),
     ]
 }
 
@@ -1270,6 +1297,7 @@ mod tests {
     fn start() -> Command {
         Command::StartSession {
             throttle_background: false,
+            high_performance_power: false,
         }
     }
 

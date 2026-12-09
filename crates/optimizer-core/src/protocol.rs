@@ -13,13 +13,14 @@
 //! journal's `JournalUnavailable` issue and rejection (ADR-019). Version 5
 //! added the `UnrestorableChanges` issue. Version 6 added the session option
 //! `throttle_background` to `StartSession`, the `process_priority` module,
-//! and process counts in module reports (ADR-024).
+//! and counts in module reports (ADR-024). Version 7 added the session
+//! option `high_performance_power` (ADR-025).
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Local named pipe. Remote clients are rejected by the server.
 /// The `v1` names the pipe, not the protocol: versions are checked per
@@ -51,6 +52,9 @@ pub enum Command {
         /// The background-app policy: EcoQoS and lower priority for the
         /// built-in list of background helpers (ADR-024).
         throttle_background: bool,
+        /// Switch to the High performance power plan while plugged in, if
+        /// the PC has it (ADR-025).
+        high_performance_power: bool,
     },
     StopSession,
     /// Add a game the user picked. `executable` is a file name such as
@@ -296,16 +300,17 @@ mod tests {
     fn request_wire_format() {
         let start = Command::StartSession {
             throttle_background: true,
+            high_performance_power: false,
         };
         let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":6,"request_id":7,"command":{"start_session":{"throttle_background":true}}}"#
+            r#"{"protocol_version":7,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#
         );
         // The option must be stated: an older UI's bare Start does not parse.
-        let bare = r#"{"protocol_version":6,"request_id":7,"command":"start_session"}"#;
+        let bare = r#"{"protocol_version":7,"request_id":7,"command":"start_session"}"#;
         assert!(serde_json::from_str::<Request>(bare).is_err());
-        let empty = r#"{"protocol_version":6,"request_id":7,"command":{"start_session":{}}}"#;
+        let empty = r#"{"protocol_version":7,"request_id":7,"command":{"start_session":{}}}"#;
         assert!(serde_json::from_str::<Request>(empty).is_err());
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -313,7 +318,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":6,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":7,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -321,22 +326,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":6,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":7,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":6,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":7,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":6,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":7,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":6,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":7,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 

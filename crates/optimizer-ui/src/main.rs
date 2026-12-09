@@ -69,9 +69,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         let ui = ui.as_weak();
         move || {
             // The session uses the options as they are when Start is pressed.
-            let throttle_background = ui.upgrade().is_some_and(|ui| ui.get_bg_ecoqos_apps());
+            let Some(ui) = ui.upgrade() else { return };
             client.send(Command::StartSession {
-                throttle_background,
+                throttle_background: ui.get_bg_ecoqos_apps(),
+                high_performance_power: ui.get_hw_high_perf_power(),
             })
         }
     });

@@ -19,6 +19,7 @@ mod journal;
 mod log;
 mod operation;
 mod os_check;
+mod power;
 mod priority;
 mod process_target;
 mod security;

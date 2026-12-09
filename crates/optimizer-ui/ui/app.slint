@@ -277,9 +277,9 @@ export component MainWindow inherits Window {
     // Set from optimizer_core::protocol::GAME_EXIT_GRACE_SECS.
     in property <int> game-exit-grace: 30;
 
-    // Individual optimisation toggles. Only bg-ecoqos-apps is wired: it is
-    // sent with Start as the background-app policy (ADR-024). The others are
-    // UI only until their modules or reviews land.
+    // Individual optimisation toggles. bg-ecoqos-apps (ADR-024) and
+    // hw-high-perf-power (ADR-025) are sent with Start. The others are UI
+    // only until their modules or reviews land.
     // Toggles that conflict with the safety policy (ADR-011) default to off.
     in-out property <bool> net-isolate-game: false;
     in-out property <bool> net-disable-nagle: false;
@@ -289,6 +289,8 @@ export component MainWindow inherits Window {
     in-out property <bool> bg-ecoqos-apps: true;
     in-out property <bool> bg-purge-standby: false;
 
+    // Off by default: a machine-wide change (ADR-025).
+    in-out property <bool> hw-high-perf-power: false;
     in-out property <bool> hw-ultimate-power: false;
     in-out property <bool> hw-high-perf-gpu: true;
     in-out property <bool> hw-prevent-disk-sleep: false;
@@ -656,6 +658,13 @@ export component MainWindow inherits Window {
                     if root.selected-category == 2 : VerticalLayout {
                         spacing: 4px;
                         Rectangle { height: 1px; background: root.border-subtle; }
+                        OptionToggle {
+                            title: "High Performance power plan (plugged in)";
+                            checked <=> root.hw-high-perf-power;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                        }
                         OptionToggle {
                             title: "Ultimate Performance CPU plan";
                             checked <=> root.hw-ultimate-power;

@@ -1,0 +1,485 @@
+//! Power scheme: switching to the High performance plan for a session and
+//! putting the user's plan back (GO-036, ADR-025, docs/OPTIMIZATION_SAFETY.md
+//! §5).
+//!
+//! This module is narrow on purpose:
+//!
+//! - The only plan it switches to is Windows' built-in High performance
+//!   plan, and only if it already exists. It never creates a plan. Windows
+//!   hides High performance on modern-standby PCs, where this module does
+//!   nothing and says why. Ultimate Performance is never selected: it is
+//!   under review (GO-038).
+//! - Only on AC power. On battery, or when the power source is unknown on a
+//!   PC with a battery, it does nothing.
+//! - It does not switch away from Ultimate Performance or High performance,
+//!   which already favour performance.
+//!
+//! The active scheme is one machine-wide value. The change goes through
+//! `operation::apply`, so the user's plan is in the journal first, and
+//! `OperationRestorer` puts it back after Stop, a crash or a restart. If the
+//! user picks another plan meanwhile, restore leaves their choice.
+
+use std::fmt;
+
+use optimizer_core::protocol::ModuleId;
+use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree, WIN32_ERROR};
+use windows::Win32::System::Power::{
+    ACCESS_SCHEME, GetSystemPowerStatus, PowerEnumerate, PowerGetActiveScheme,
+    PowerSetActiveScheme, SYSTEM_POWER_STATUS,
+};
+use windows::core::GUID;
+
+use crate::journal::{ErrorInfo, Journal};
+use crate::log::log_info;
+use crate::operation::{self, ApplyOutcome, OpError, Operation, Recorded};
+
+/// Windows' built-in High performance plan (`SCHEME_MIN`).
+pub const HIGH_PERFORMANCE: Scheme = Scheme(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
+/// The Ultimate Performance plan. Never selected (GO-038); a user who chose
+/// it is left on it.
+pub const ULTIMATE_PERFORMANCE: Scheme = Scheme(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
+
+/// A power scheme, by GUID. Recorded as the usual lowercase text form.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Scheme(u128);
+
+impl Scheme {
+    fn guid(self) -> GUID {
+        GUID::from_u128(self.0)
+    }
+
+    fn from_guid(guid: &GUID) -> Self {
+        Self(guid.to_u128())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let parts: Vec<&str> = text.split('-').collect();
+        let lengths: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+        if lengths != [8, 4, 4, 4, 12]
+            || !parts
+                .iter()
+                .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return None;
+        }
+        u128::from_str_radix(&parts.concat(), 16).ok().map(Self)
+    }
+}
+
+impl fmt::Display for Scheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex = format!("{:032x}", self.0);
+        write!(
+            f,
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        )
+    }
+}
+
+impl fmt::Debug for Scheme {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl Serialize for Scheme {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Scheme {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("not a power scheme GUID"))
+    }
+}
+
+/// The machine's active scheme: there is one, so the target has no fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveScheme {}
+
+/// Where the PC's power comes from, as far as Windows says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    /// Windows does not know, and the PC has a battery.
+    Unknown,
+}
+
+/// Reads the power source. A PC without a battery is on AC.
+pub fn power_source() -> PowerSource {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: one valid out-pointer.
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+        return PowerSource::Unknown;
+    }
+    source_from(status.ACLineStatus, status.BatteryFlag)
+}
+
+fn source_from(ac_line: u8, battery_flag: u8) -> PowerSource {
+    match ac_line {
+        1 => PowerSource::Ac,
+        0 => PowerSource::Battery,
+        // 128: no system battery, so mains power.
+        _ if battery_flag == 128 => PowerSource::Ac,
+        _ => PowerSource::Unknown,
+    }
+}
+
+/// Switches to High performance for `session_id`, if policy allows: on AC,
+/// the plan exists, and the user is not already on a performance plan.
+/// Skips, with the reason, anything else.
+pub fn use_high_performance(journal: &mut Journal, session_id: u64) -> ApplyOutcome {
+    let outcome = match check(power_source(), &schemes(), HIGH_PERFORMANCE) {
+        Ok(()) => switch_to(journal, session_id, HIGH_PERFORMANCE),
+        Err(why) => ApplyOutcome::Skipped(why),
+    };
+    log_info!("power scheme: {outcome:?}");
+    outcome
+}
+
+/// Policy, before anything is read from the active scheme.
+fn check(source: PowerSource, available: &[Scheme], target: Scheme) -> Result<(), String> {
+    match source {
+        PowerSource::Ac => {}
+        PowerSource::Battery => return Err("the PC is running on battery".into()),
+        PowerSource::Unknown => {
+            return Err("Windows cannot tell whether the PC is plugged in".into());
+        }
+    }
+    if target == ULTIMATE_PERFORMANCE {
+        return Err("the Ultimate Performance plan is under review and never selected".into());
+    }
+    if !available.contains(&target) {
+        return Err(
+            "this PC has no High performance power plan (Windows hides it on PCs with modern standby)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Applies `target` unless the user is already on a performance plan.
+fn switch_to(journal: &mut Journal, session_id: u64, target: Scheme) -> ApplyOutcome {
+    let op = PowerScheme;
+    match op.read(&ActiveScheme {}) {
+        Ok(current) if current == ULTIMATE_PERFORMANCE || current == HIGH_PERFORMANCE => {
+            return ApplyOutcome::Skipped("a high-performance power plan is already active".into());
+        }
+        Ok(_) => {}
+        Err(OpError::Gone(why)) => return ApplyOutcome::Skipped(why),
+        Err(OpError::Failed(error)) => {
+            return ApplyOutcome::Failed {
+                error,
+                record: None,
+            };
+        }
+    }
+    operation::apply(journal, session_id, &op, &ActiveScheme {}, &target)
+}
+
+/// The power schemes on this PC.
+pub fn schemes() -> Vec<Scheme> {
+    let mut found = Vec::new();
+    for index in 0.. {
+        let mut guid = GUID::zeroed();
+        let mut size = size_of::<GUID>() as u32;
+        // SAFETY: the buffer is one GUID and its size is passed.
+        let result = unsafe {
+            PowerEnumerate(
+                None,
+                None,
+                None,
+                ACCESS_SCHEME,
+                index,
+                Some((&mut guid as *mut GUID).cast()),
+                &mut size,
+            )
+        };
+        // ERROR_NO_MORE_ITEMS ends the list; any other error ends it too.
+        if result != ERROR_SUCCESS {
+            break;
+        }
+        found.push(Scheme::from_guid(&guid));
+    }
+    found
+}
+
+/// Reads and sets the machine's active power scheme.
+pub struct PowerScheme;
+
+impl Operation for PowerScheme {
+    type Target = ActiveScheme;
+    type State = Scheme;
+
+    fn module(&self) -> ModuleId {
+        ModuleId::PowerScheme
+    }
+
+    fn name(&self) -> &'static str {
+        "set_active_scheme"
+    }
+
+    fn read(&self, _target: &ActiveScheme) -> Result<Scheme, OpError> {
+        let mut active: *mut GUID = std::ptr::null_mut();
+        // SAFETY: one out-pointer; the GUID is freed below.
+        let result = unsafe { PowerGetActiveScheme(None, &mut active) };
+        if result != ERROR_SUCCESS || active.is_null() {
+            return Err(OpError::Failed(win32(
+                "reading the active power scheme",
+                result,
+            )));
+        }
+        // SAFETY: Windows returned a GUID it allocated with LocalAlloc.
+        let scheme = Scheme::from_guid(unsafe { &*active });
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(active.cast())));
+        }
+        Ok(scheme)
+    }
+
+    fn write(
+        &self,
+        _recorded: &Recorded,
+        _target: &ActiveScheme,
+        scheme: &Scheme,
+    ) -> Result<(), OpError> {
+        if !schemes().contains(scheme) {
+            return Err(OpError::Failed(ErrorInfo::new(
+                None,
+                format!("the power scheme {scheme} no longer exists"),
+            )));
+        }
+        let guid = scheme.guid();
+        // SAFETY: a valid GUID that outlives the call.
+        let result = unsafe { PowerSetActiveScheme(None, Some(&guid)) };
+        if result != ERROR_SUCCESS {
+            return Err(OpError::Failed(win32(
+                "setting the active power scheme",
+                result,
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn win32(what: &str, code: WIN32_ERROR) -> ErrorInfo {
+    ErrorInfo::new(
+        Some(code.0),
+        format!(
+            "{what} failed: {}",
+            windows::core::Error::from(code.to_hresult()).message()
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::Status;
+    use crate::operation::OperationRestorer;
+    use crate::process_target::testing::temp_dir;
+    use std::sync::Mutex;
+    use windows::Win32::System::Power::{PowerDeleteScheme, PowerDuplicateScheme};
+
+    /// Tests that switch the machine's plan run one at a time.
+    static MACHINE: Mutex<()> = Mutex::new(());
+
+    /// A copy of the active plan, deleted on drop after the original plan
+    /// is active again.
+    struct TempScheme {
+        scheme: Scheme,
+        original: Scheme,
+    }
+
+    impl TempScheme {
+        fn new() -> Self {
+            let original = PowerScheme.read(&ActiveScheme {}).unwrap();
+            let mut copy: *mut GUID = std::ptr::null_mut();
+            let source = original.guid();
+            // SAFETY: valid GUID pointers; the new GUID is freed below.
+            let result = unsafe { PowerDuplicateScheme(None, &source, &mut copy) };
+            assert_eq!(result, ERROR_SUCCESS, "cannot copy the active plan");
+            let scheme = Scheme::from_guid(unsafe { &*copy });
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(copy.cast())));
+            }
+            Self { scheme, original }
+        }
+
+        fn activate(&self, scheme: Scheme) {
+            let guid = scheme.guid();
+            // SAFETY: as in `write`.
+            assert_eq!(
+                unsafe { PowerSetActiveScheme(None, Some(&guid)) },
+                ERROR_SUCCESS
+            );
+        }
+    }
+
+    impl Drop for TempScheme {
+        fn drop(&mut self) {
+            self.activate(self.original);
+            let guid = self.scheme.guid();
+            // SAFETY: a valid GUID of a plan this test created.
+            unsafe {
+                let _ = PowerDeleteScheme(None, &guid);
+            }
+        }
+    }
+
+    fn active() -> Scheme {
+        PowerScheme.read(&ActiveScheme {}).unwrap()
+    }
+
+    #[test]
+    fn schemes_read_and_round_trip_as_text() {
+        let text = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
+        assert_eq!(HIGH_PERFORMANCE.to_string(), text);
+        assert_eq!(Scheme::parse(text), Some(HIGH_PERFORMANCE));
+        assert_eq!(Scheme::parse(&text.to_uppercase()), Some(HIGH_PERFORMANCE));
+        assert_eq!(
+            serde_json::to_value(HIGH_PERFORMANCE).unwrap(),
+            serde_json::json!(text)
+        );
+        for bad in [
+            "",
+            "8c5e7fda",
+            "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635",
+            "zz5e7fda-e8bf-4a96-9a85-a6e23a8c635c",
+            "{8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c}",
+        ] {
+            assert!(Scheme::parse(bad).is_none(), "{bad}");
+            assert!(serde_json::from_value::<Scheme>(serde_json::json!(bad)).is_err());
+        }
+        // This machine has plans, and the active one is among them.
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(schemes().contains(&active()));
+    }
+
+    #[test]
+    fn policy_needs_ac_power_and_an_existing_plan_and_never_picks_ultimate() {
+        let both = [HIGH_PERFORMANCE, ULTIMATE_PERFORMANCE];
+        assert_eq!(check(PowerSource::Ac, &both, HIGH_PERFORMANCE), Ok(()));
+        assert!(
+            check(PowerSource::Battery, &both, HIGH_PERFORMANCE)
+                .unwrap_err()
+                .contains("battery")
+        );
+        assert!(check(PowerSource::Unknown, &both, HIGH_PERFORMANCE).is_err());
+        assert!(
+            check(PowerSource::Ac, &[], HIGH_PERFORMANCE)
+                .unwrap_err()
+                .contains("no High performance")
+        );
+        assert!(
+            check(PowerSource::Ac, &both, ULTIMATE_PERFORMANCE)
+                .unwrap_err()
+                .contains("under review")
+        );
+        // Power source from Windows' fields.
+        assert_eq!(source_from(1, 0), PowerSource::Ac);
+        assert_eq!(source_from(0, 0), PowerSource::Battery);
+        assert_eq!(source_from(255, 128), PowerSource::Ac, "no battery");
+        assert_eq!(source_from(255, 1), PowerSource::Unknown);
+    }
+
+    #[test]
+    fn switching_records_the_users_plan_and_restore_puts_it_back() {
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let temp = TempScheme::new();
+        let dir = temp_dir("power-a");
+        let mut journal = Journal::open(Some(&dir));
+        let outcome = switch_to(&mut journal, 1, temp.scheme);
+        let ApplyOutcome::Applied { record } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(active(), temp.scheme);
+        let r = journal.records().iter().find(|r| r.id == record).unwrap();
+        assert_eq!(
+            (r.status, r.module.known()),
+            (Status::Applied, Some(ModuleId::PowerScheme))
+        );
+        assert_eq!(r.original, serde_json::json!(temp.original.to_string()));
+
+        // As after a crash: a fresh journal from disk restores it.
+        drop(journal);
+        let mut journal = Journal::open(Some(&dir));
+        let summary = journal.restore_incomplete(&[&OperationRestorer(PowerScheme)]);
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
+        assert_eq!(active(), temp.original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plan_the_user_picks_meanwhile_is_kept() {
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let target = TempScheme::new();
+        let users = TempScheme::new();
+        let dir = temp_dir("power-b");
+        let mut journal = Journal::open(Some(&dir));
+        assert!(matches!(
+            switch_to(&mut journal, 1, target.scheme),
+            ApplyOutcome::Applied { .. }
+        ));
+        target.activate(users.scheme); // the user switches plans during the game
+        let summary = journal.restore_incomplete(&[&OperationRestorer(PowerScheme)]);
+        assert_eq!((summary.not_restorable, summary.remaining), (1, 0));
+        assert_eq!(active(), users.scheme, "the user's choice is left");
+        drop(users);
+        drop(target);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_performance_plan_already_active_is_left_alone() {
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = temp_dir("power-c");
+        let mut journal = Journal::open(Some(&dir));
+        // Only checkable where High performance exists; the policy check
+        // covers the rest.
+        if schemes().contains(&HIGH_PERFORMANCE) {
+            let original = active();
+            let set = |scheme: Scheme| {
+                let guid = scheme.guid();
+                // SAFETY: as in `write`.
+                assert_eq!(
+                    unsafe { PowerSetActiveScheme(None, Some(&guid)) },
+                    ERROR_SUCCESS
+                );
+            };
+            set(HIGH_PERFORMANCE);
+            let outcome = switch_to(&mut journal, 1, HIGH_PERFORMANCE);
+            set(original);
+            assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+        }
+        assert!(journal.records().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plan_that_no_longer_exists_is_not_written() {
+        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let gone = Scheme(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let dir = temp_dir("power-d");
+        let mut journal = Journal::open(Some(&dir));
+        let before = active();
+        let outcome = switch_to(&mut journal, 1, gone);
+        assert!(
+            matches!(outcome, ApplyOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(active(), before);
+        assert_eq!(journal.incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
