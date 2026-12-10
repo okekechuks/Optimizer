@@ -28,7 +28,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::journal::Journal;
-use crate::operation::{ApplyOutcome, OpError, Operation, Recorded};
+use crate::operation::{self, ApplyOutcome, OpError, Operation, Recorded};
 use crate::process_target::{self, Approved, Change, Target, last_error, open, win_error};
 
 /// `REALTIME_PRIORITY_CLASS`. Named here only so it can be refused.
@@ -118,6 +118,33 @@ pub fn lower_priority(
         },
     };
     process_target::change_process(journal, session_id, process, facts, ctx, approved, &change)
+}
+
+/// Records that `target` is at Below Normal only because it inherited it
+/// from a parent this session lowered (ADR-033): Windows gives a new process
+/// its creator's class when that class is Below Normal. The record says
+/// Normal before and Below Normal after, so Restore puts it back to Normal.
+/// Nothing is written. Skipped if the process is not at Below Normal.
+pub fn adopt_inherited(journal: &mut Journal, session_id: u64, target: &Target) -> ApplyOutcome {
+    operation::adopt(
+        journal,
+        session_id,
+        &ProcessPriority,
+        target,
+        &LOWERED_FROM,
+        &LOWERED,
+    )
+}
+
+/// Whether this service may set the priority of `target`, which is still
+/// the process it names. Asked before adopting a change that is put back at
+/// once, so nothing is recorded that cannot be restored.
+pub fn can_set(target: &Target) -> bool {
+    open(
+        target,
+        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+    )
+    .is_ok()
 }
 
 /// Reads and sets one process's priority class.

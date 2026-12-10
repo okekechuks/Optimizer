@@ -210,6 +210,68 @@ pub fn apply<O: Operation>(
     roll_back(journal, op, &recorded, target, &original, failure)
 }
 
+/// Records a change this session caused without writing it: the target is
+/// already in `desired` because of an earlier change of the session, and
+/// would be in `original` without it. Used for a child process that
+/// inherited Below Normal from a parent the session lowered (ADR-033). The
+/// record is restored like any other, so Restore and recovery put the
+/// target back to `original`. Nothing is written here.
+pub fn adopt<O: Operation>(
+    journal: &mut Journal,
+    session_id: u64,
+    op: &O,
+    target: &O::Target,
+    original: &O::State,
+    desired: &O::State,
+) -> ApplyOutcome {
+    let name = op.name();
+    match op.read(target) {
+        Ok(now) if now == *desired => {}
+        Ok(now) => return ApplyOutcome::Skipped(format!("it is {now:?}, not {desired:?}")),
+        Err(OpError::Gone(why)) => return ApplyOutcome::Skipped(why),
+        Err(OpError::Failed(error)) => {
+            return ApplyOutcome::Failed {
+                error,
+                record: None,
+            };
+        }
+    }
+    let values = (
+        serde_json::to_value(target),
+        serde_json::to_value(original),
+        serde_json::to_value(desired),
+    );
+    let (Ok(target_json), Ok(original_json), Ok(desired_json)) = values else {
+        return ApplyOutcome::Failed {
+            error: error("the change cannot be recorded"),
+            record: None,
+        };
+    };
+    let record = match journal.begin(NewRecord {
+        session_id,
+        module: op.module(),
+        operation: name.to_owned(),
+        target: target_json,
+        original: original_json,
+        desired: desired_json,
+    }) {
+        Ok(id) => id,
+        Err(err) => {
+            return ApplyOutcome::Failed {
+                error: error(err.to_string()),
+                record: None,
+            };
+        }
+    };
+    // If this mark is not saved, the record stays `Recorded`, which recovery
+    // and Restore treat like `Applied`.
+    if let Err(err) = journal.mark_applied(record) {
+        log_warn!("journal record {record}: adopted, but not marked: {err}");
+    }
+    log_info!("journal record {record}: {name} adopted (inherited)");
+    ApplyOutcome::Applied { record }
+}
+
 /// Puts the original back after a failed apply. Unlike a restore later on,
 /// this writes even if the state is neither the original nor the desired
 /// one: this process wrote last, so a partial state is its own.

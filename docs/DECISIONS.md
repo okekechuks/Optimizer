@@ -526,7 +526,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-032 — Throttle every unprotected program (owner decision)
 
-- **Status:** Decided by the product owner (9 December 2026). Supersedes ADR-024's fixed list. Reopens OPTIMIZATION_SAFETY §3.2, "No blanket EcoQoS application to all non-game processes".
+- **Status:** Decided by the product owner (9 December 2026). Supersedes ADR-024's fixed list. Reopens OPTIMIZATION_SAFETY §3.2, "No blanket EcoQoS application to all non-game processes". Amended by ADR-033: heirs, programs in use, minimum age, log.
 - **Date:** 9 December 2026
 - **Context:** On 9 December the owner asked that every program not known to be needed be throttled during a session, as long as Windows stays stable and nothing the game or its anti-cheat uses is touched. The PC's bundled optimiser, HP OMEN Gaming Hub, is one of the programs to throttle, not to protect. OPTIMIZATION_SAFETY §1 and ADR-011 allow a prohibited item to be reopened by an explicit, documented decision. This is that decision.
 - **Decision:**
@@ -547,3 +547,26 @@ Record decisions here before implementation hardens them into code. Each entry s
   - A program the classifier does not know but that a game needs, such as an overlay or a mod tool outside the game's folder and not started by the game, is throttled unless the user adds it to the game's dependencies. Slower, not stopped.
   - Each throttled process costs up to four journal saves at Start. With about 90 targets on the development PC that is a few seconds of disk writes, off the runtime thread. Batching a process's two records into one save is a possible later change.
   - A downgrade to a build with the old limit of 256 cannot load a journal holding more than 320 records. It reports the journal unusable instead of guessing.
+
+## ADR-033 — Inherited priority, programs in use, and short-lived processes
+
+- **Status:** Decided (10 December 2026). Amends ADR-032 after its first live run.
+- **Date:** 10 December 2026
+- **Context:** The first live run of ADR-032 (session 5, Rise of Nations, 33 minutes) restored all 52 open changes at Stop with no failures. It also showed four faults:
+  - Windows gives a new process its creator's priority class when that class is Below Normal or Idle. Children of throttled shells came up at Below Normal. The priority module skipped them as "set on purpose", so they were never recorded, and 13 stayed at Below Normal after Stop.
+  - Tools started and ended processes many times a second, such as `sleep`, `cut` and `timeout` from shell scripts. The policy throttled 105 of them, each costing up to four journal saves.
+  - Helpers of the program in use, such as the terminal and web views it started, were throttled because their program file differs from the one in the foreground.
+  - "Not restorable" lines in the log gave no reason, and protected processes were not counted, which OPTIMIZATION_SAFETY §3.3 asks for.
+- **Decision:**
+  - **Heirs.** The session remembers which processes it lowered and when (`background::Lowered`). A process started by one of them while it was lowered is a heir. The parent is checked by ID and start time, so a reused ID is not taken for a lowered parent. A heir found at Below Normal gets a journal record that says Normal before and Below Normal after, made without writing anything (`operation::adopt`). Stop and recovery then put it back to Normal like any other change.
+  - **A heir that is protected or in use is put back at once.** It is recorded, then restored to Normal. If the service cannot set its priority, nothing is recorded. A game started by a throttled program therefore runs at Normal.
+  - **Other heirs stay throttled.** They also get EcoQoS, and their own children count as heirs.
+  - **Programs in use include what they started.** In use now covers every process started, directly or not, by a process of the program in the foreground or with an audio session. Such processes are not throttled, and are put back if they were.
+  - **Minimum age.** A process is looked at once it has run for 10 s (`background::MIN_AGE_SECS`). A heir in use is looked at whatever its age, so its priority is put back straight away.
+  - **Log.** Each pass logs how many protected processes it left alone, by category. "Not restorable" and "restore failed" lines give the reason.
+  - **Options locked during a session.** The UI's option switches are locked from Start until the session is Idle again. The options are sent with Start, so a switch changed later would show a state the session does not run with.
+  - **Label.** "Pause Windows & app updates" is renamed "Limit Windows & app updates" (D5, ADR-031). It is still not wired.
+- **Guessing:** a heir at Below Normal is assumed to have inherited it. A program can also ask for Below Normal when it starts a process. In that case Stop sets that process to Normal, which the program did not ask for. The cost is a helper running at Normal priority. The alternative leaves heirs at Below Normal after every session.
+- **Not covered:** a heir that is protected or in use, and that its lowered parent started and that ended within 10 s, is not recorded. It ends on its own. A heir of a heir put back at once is not tracked.
+- **Tested:** unit tests. Heirs by start time, including a parent put back before the child started and a reused parent ID. A heir in use is a candidate whatever its age, and a non-heir in use never is. A heir in use is put back to Normal at once with no open record. A heir left to run is recorded without a write, and restoring puts it back to Normal. A heir at Normal is lowered as usual. Processes started by the program in use are in use and are released. Young processes are skipped. All workspace tests pass.
+- **Consequences:** Fewer journal writes, because short-lived tools are never touched. The 10 s wait means a new background program runs unthrottled for up to 15 s: the age plus the 5 s check interval.

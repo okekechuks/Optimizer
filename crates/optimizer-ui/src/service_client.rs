@@ -365,9 +365,9 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     }
     let background_on = modules.iter().any(|m| m.module != ModuleId::PowerScheme);
     let mut text = if done.is_empty() && background_on && watching {
-        "No background apps from the list needed throttling so far; any that start are throttled then.".to_owned()
+        "No background apps needed throttling so far; any that start are throttled then.".to_owned()
     } else if done.is_empty() && background_on {
-        "No background apps from the list were throttled.".to_owned()
+        "No background apps were throttled.".to_owned()
     } else if done.is_empty() {
         "Nothing on the system needed changing.".to_owned()
     } else {
@@ -585,7 +585,7 @@ mod tests {
         // promised.
         s.issues = vec![ServiceIssue::DetectionUnavailable];
         let text = status_text(&s);
-        assert!(text.contains("No background apps from the list were throttled."));
+        assert!(text.contains("No background apps were throttled."));
         assert!(!text.contains("throttled then"), "{text}");
         s.issues.clear();
         s.modules = vec![

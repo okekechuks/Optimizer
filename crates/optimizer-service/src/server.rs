@@ -18,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use game_detection::sys::{self, ProcessTrace, TraceEvent};
 use game_detection::{
-    FollowedGame, ForegroundReport, GameFollower, ProcessInfo, ProcessKey, ProcessTracker,
-    ProfileSet,
+    FollowedGame, ForegroundReport, GameFollower, ProcessKey, ProcessTracker, ProfileSet,
 };
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
@@ -170,7 +169,7 @@ impl AudioReport {
 /// One background pass, handed to a blocking thread.
 struct BackgroundPass {
     session_id: u64,
-    candidates: Vec<ProcessInfo>,
+    candidates: Vec<background::Candidate>,
     tracker: ProcessTracker,
     profiles: ProfileSet,
     foreground: Foreground,
@@ -689,9 +688,12 @@ impl Shared {
             user_session: Some(pass.user_session),
             audio: Some(&pass.audio),
         };
+        let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
         let mut result = PassResult::default();
         let mut outcomes = Vec::new();
-        for process in &pass.candidates {
+        let mut protected = background::ProtectedCount::default();
+        for candidate in &pass.candidates {
+            let process = &candidate.process;
             // Each change takes journal writes, so the foreground may move
             // during a pass. The program the user switched to, or one that
             // just opened an audio session, is never changed with the old
@@ -710,17 +712,30 @@ impl Shared {
                 break;
             }
             let mut journal = lock(&self.journal);
-            let applied = background::apply(&mut journal, session_id, process, &facts, &ctx);
+            // Taken before any change, so a process started while this one
+            // is lowered is never missed as its heir (ADR-033).
+            let started = background::filetime_now();
+            let done = background::apply(&mut journal, session_id, candidate, &facts, &ctx, &refs);
             drop(journal);
             drop(gate);
             result.done.push(process.key);
-            if let Some(throttled) = background::Throttled::from_outcomes(process, &applied) {
+            if let Some(category) = done.protected {
+                protected.add(category);
+            }
+            if let Some(throttled) =
+                background::Throttled::from_outcomes(candidate, &done.outcomes, started)
+            {
                 result.throttled.push((process.key, throttled));
             }
-            outcomes.extend(applied);
+            outcomes.extend(done.outcomes);
         }
         if result.done.is_empty() && !pass.candidates.is_empty() {
             return None;
+        }
+        if !protected.is_empty() {
+            log_info!(
+                "session {session_id}: background policy left protected programs alone: {protected}"
+            );
         }
         let mut core = self.lock();
         if core.follows(session_id)
@@ -811,6 +826,8 @@ async fn follow_game(
     let mut seen: HashSet<ProcessKey> = HashSet::new();
     // Processes it changed whose changes are not put back yet.
     let mut throttled: HashMap<ProcessKey, background::Throttled> = HashMap::new();
+    // Processes it lowered, and when, to recognise their heirs (ADR-033).
+    let mut lowered = background::Lowered::default();
     // Whether reaching `background::MAX_THROTTLED` was logged.
     let mut cap_logged = false;
     // Whether "waiting for an audio report" was logged in this session.
@@ -903,13 +920,15 @@ async fn follow_game(
                 audio.as_ref().map(|a| &a.sessions),
             )
         } else {
-            HashSet::new()
+            background::InUse::default()
         };
         if throttle_background && !update.restore_due && !throttled.is_empty() {
             let release = background::to_release(&throttled, &tracker, &used);
             let mut records = Vec::new();
+            let mut released = Vec::new();
             for (key, why) in release {
                 if let Some(t) = throttled.remove(&key) {
+                    released.push(key);
                     if why == background::Release::InUse {
                         log_info!(
                             "session {session_id}: {} ({}) is in use; putting its changes back",
@@ -926,6 +945,12 @@ async fn follow_game(
                 let worker = shared.clone();
                 let _ =
                     tokio::task::spawn_blocking(move || worker.release(session_id, &records)).await;
+            }
+            // Taken after the changes are put back, so a process started
+            // before then still counts as a heir.
+            let now = background::filetime_now();
+            for key in released {
+                lowered.end(key, now);
             }
         }
         if throttle_background
@@ -950,7 +975,14 @@ async fn follow_game(
             let candidates = if room == 0 {
                 Vec::new()
             } else {
-                background::candidates(&tracker, &seen, report.session_id, &used)
+                background::candidates(
+                    &tracker,
+                    &seen,
+                    report.session_id,
+                    &used,
+                    &lowered,
+                    background::filetime_now(),
+                )
             };
             // Without a recent audio report from the user's desktop session
             // nothing is applied either (ADR-021).
@@ -991,6 +1023,11 @@ async fn follow_game(
                 match tokio::task::spawn_blocking(move || worker.background_pass(&pass)).await {
                     Ok(Some(result)) => {
                         seen.extend(result.done);
+                        for (key, t) in &result.throttled {
+                            if let Some(since) = t.lowered_since {
+                                lowered.add(*key, since);
+                            }
+                        }
                         throttled.extend(result.throttled);
                     }
                     // Tried again after a pause, not on every event.

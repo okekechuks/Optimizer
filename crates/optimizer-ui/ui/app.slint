@@ -145,9 +145,13 @@ component OptionToggle inherits Rectangle {
     in property <color> text-main;
     in property <color> accent;
     in property <color> track-off;
+    // While a session runs the options it started with stay as they are:
+    // the switch cannot be changed until the session has stopped.
+    in property <bool> locked;
     callback toggled(bool);
 
     height: 30px;
+    opacity: root.locked ? 0.5 : 1.0;
 
     HorizontalLayout {
         alignment: space-between;
@@ -165,12 +169,17 @@ component OptionToggle inherits Rectangle {
                 width: 36px;
                 height: 20px;
                 radius: 10px;
+                enabled: !root.locked;
                 label: root.title;
                 ring-color: root.text-main;
                 accessible-role: checkbox;
                 accessible-checkable: true;
                 accessible-checked: root.checked;
+                accessible-enabled: !root.locked;
                 activated => {
+                    if (root.locked) {
+                        return;
+                    }
                     root.checked = !root.checked;
                     root.toggled(root.checked);
                 }
@@ -313,6 +322,10 @@ export component MainWindow inherits Window {
     property <bool> is-busy: root.session-state == SessionState.Preparing
         || root.session-state == SessionState.Restoring;
     property <bool> needs-attention: root.session-state == SessionState.Attention;
+    // The options are chosen before Start and sent with it. From Start until
+    // the session is back to Idle they cannot be changed, so what is shown
+    // is what the session runs with.
+    property <bool> options-locked: root.session-state != SessionState.Idle;
     // The primary button only works when the service can act on it.
     property <bool> can-act: root.service-connected && !root.is-busy && !root.exit-pending
         && (root.os-supported || root.session-state != SessionState.Idle)
@@ -565,6 +578,13 @@ export component MainWindow inherits Window {
                     color: root.text-secondary;
                 }
 
+                if root.options-locked : Text {
+                    text: "Locked while optimisation runs. Stop it to change these.";
+                    font-size: 11px;
+                    wrap: word-wrap;
+                    color: root.text-secondary;
+                }
+
                 // Category 1: Network Optimisation
                 CategoryCard {
                     title: "Network Optimisation";
@@ -586,6 +606,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Disable Nagle packet delay";
@@ -593,6 +614,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Adapter peak power mode";
@@ -600,6 +622,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                     }
                 }
@@ -620,11 +643,12 @@ export component MainWindow inherits Window {
                         spacing: 4px;
                         Rectangle { height: 1px; background: root.border-subtle; }
                         OptionToggle {
-                            title: "Pause Windows & app updates";
+                            title: "Limit Windows & app updates";
                             checked <=> root.bg-pause-updates;
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Throttle idle apps (EcoQoS)";
@@ -632,6 +656,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Purge standby RAM on start";
@@ -639,6 +664,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                     }
                 }
@@ -664,6 +690,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Ultimate Performance CPU plan";
@@ -671,6 +698,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Force High-Performance GPU";
@@ -678,6 +706,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Disable SSD/HDD sleep states";
@@ -685,6 +714,7 @@ export component MainWindow inherits Window {
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
+                            locked: root.options-locked;
                         }
                     }
                 }

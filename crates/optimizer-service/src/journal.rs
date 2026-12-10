@@ -554,15 +554,17 @@ impl Journal {
             let (outcome, saved) = match restorer.restore(&record) {
                 RestoreResult::Restored => {
                     summary.restored += 1;
-                    ("restored", self.mark_restored(id))
+                    ("restored".to_owned(), self.mark_restored(id))
                 }
                 RestoreResult::NotRestorable(reason) => {
                     summary.not_restorable += 1;
-                    ("not restorable", self.mark_not_restorable(id, &reason))
+                    let saved = self.mark_not_restorable(id, &reason);
+                    (format!("not restorable: {reason}"), saved)
                 }
                 RestoreResult::Failed(error) => {
                     summary.failed += 1;
-                    ("restore failed", self.mark_restore_failed(id, error))
+                    let outcome = format!("restore failed: {}", error.detail);
+                    (outcome, self.mark_restore_failed(id, error))
                 }
             };
             log_info!(
