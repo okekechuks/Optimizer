@@ -32,7 +32,7 @@
 //! in the journal, so a long session does not fill it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use game_detection::{ProcessInfo, ProcessKey, ProcessTracker};
 use optimizer_core::protocol::{ModuleId, ModuleReport};
@@ -76,6 +76,85 @@ pub const MAX_THROTTLED: usize = 384;
 /// such as shells and build systems start and end many helpers a second;
 /// changing each would cost journal writes and gain nothing.
 pub const MIN_AGE_SECS: u64 = 10;
+
+/// How long a pass rests between programs, so that its journal saves leave
+/// the disk time for the game (ADR-034). The minimum age above cannot do
+/// this at Start, because every program already running is old enough.
+///
+/// After a program that cost journal writes, the pass rests for a multiple
+/// of the time those writes took, within bounds. That keeps the saves to
+/// about a third of the pass's time while one program's saves take between
+/// 2.5 and 125 ms. On a slower disk the rest stops at its upper bound and
+/// the share is larger. The rest holds no lock and is taken in short slices,
+/// so the caller can end it early, and Stop and putting a program back never
+/// wait for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pacing {
+    /// The rest is this many times the time the saves took. 0 for none.
+    factor: u32,
+    /// The shortest and longest rest after a program that wrote.
+    min: Duration,
+    max: Duration,
+    /// The rest is taken in steps of this length.
+    slice: Duration,
+}
+
+impl Pacing {
+    pub const DEFAULT: Self = Self {
+        factor: 2,
+        min: Duration::from_millis(5),
+        max: Duration::from_millis(250),
+        slice: Duration::from_millis(10),
+    };
+
+    /// No rest. For tests.
+    #[cfg(test)]
+    pub const OFF: Self = Self {
+        factor: 0,
+        min: Duration::ZERO,
+        max: Duration::ZERO,
+        slice: Duration::from_millis(10),
+    };
+
+    /// The rest after a program whose journal saves took `spent`.
+    pub fn nap(&self, spent: Duration) -> Duration {
+        if self.factor == 0 {
+            return Duration::ZERO;
+        }
+        spent
+            .saturating_mul(self.factor)
+            .clamp(self.min.min(self.max), self.max)
+    }
+
+    /// A rest of exactly `nap` after every program that wrote. For tests.
+    #[cfg(test)]
+    pub const fn fixed(nap: Duration) -> Self {
+        Self {
+            factor: 1,
+            min: nap,
+            max: nap,
+            slice: Duration::from_millis(10),
+        }
+    }
+
+    /// A rest of `factor` times the time the saves took, at most `max`, with
+    /// no minimum. For tests: only the measured time can make it more than
+    /// nothing.
+    #[cfg(test)]
+    pub const fn scaled(factor: u32, max: Duration) -> Self {
+        Self {
+            factor,
+            min: Duration::ZERO,
+            max,
+            slice: Duration::from_millis(10),
+        }
+    }
+
+    /// The length of one step of a rest, never zero.
+    pub fn slice(&self) -> Duration {
+        self.slice.max(Duration::from_millis(1))
+    }
+}
 
 /// FILETIME units (100 ns) per second.
 const FILETIME_PER_SEC: u64 = 10_000_000;
@@ -653,6 +732,31 @@ mod tests {
             (reports[1].module, reports[1].outcome, reports[1].failed),
             (ModuleId::ProcessPriority, ModuleOutcome::Failed, 1)
         );
+    }
+
+    #[test]
+    fn the_rest_after_a_program_scales_with_its_disk_time_and_is_bounded() {
+        let pacing = Pacing::DEFAULT;
+        let ms = Duration::from_millis;
+        // Short saves still rest a little; typical ones rest twice as long.
+        assert_eq!(pacing.nap(Duration::ZERO), ms(5));
+        assert_eq!(pacing.nap(ms(18)), ms(36));
+        // A slow disk is never waited out for more than a quarter of a second.
+        assert_eq!(pacing.nap(Duration::from_secs(1)), ms(250));
+        assert_eq!(pacing.nap(Duration::MAX), ms(250));
+        // Off means off, and a step is never zero.
+        assert_eq!(Pacing::OFF.nap(Duration::from_secs(1)), Duration::ZERO);
+        let zero = Pacing {
+            slice: Duration::ZERO,
+            ..Pacing::DEFAULT
+        };
+        assert_eq!(zero.slice(), ms(1));
+        // A minimum above the maximum does not panic.
+        let odd = Pacing {
+            min: ms(300),
+            ..Pacing::DEFAULT
+        };
+        assert_eq!(odd.nap(Duration::ZERO), ms(250));
     }
 
     #[test]

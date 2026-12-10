@@ -22,10 +22,18 @@
 //! the target first: if it changed in the meantime or no longer exists, the
 //! restorer reports `NotRestorable` rather than guessing (§6.4).
 //!
-//! Every change to the journal is a whole-file atomic replace: write a
-//! temporary file, flush it to disk, then rename it over the old file with
-//! write-through. The file is versioned, bounded in size, and kept in a
-//! private folder that standard users cannot read.
+//! Every save is a whole-file atomic replace: write a temporary file, flush
+//! it to disk, then rename it over the old file with write-through. The file
+//! is versioned, bounded in size, and kept in a private folder that standard
+//! users cannot read.
+//!
+//! The record of a change is always on disk before the change is made:
+//! [`Journal::begin`] returns only after its save. A later status may lag
+//! (ADR-034). The mark from `Recorded` to `Applied` is held in memory by
+//! [`Journal::mark_applied_lazy`] and goes to disk with the next save or
+//! [`Journal::flush`], and one [`Journal::restore`] call saves all its new
+//! statuses together. That is safe because recovery treats `Recorded` like
+//! `Applied` and decides from the live target, never from the status.
 //!
 //! The bounds fit together: each part of a record is limited when it is
 //! recorded and again when a file is loaded, the file is written compactly,
@@ -44,7 +52,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use optimizer_core::protocol::ModuleId;
 use serde::{Deserialize, Serialize};
@@ -92,6 +100,9 @@ const REPLACE_BACKOFF: Duration = Duration::from_millis(50);
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// The original state is saved; the change may or may not have happened.
+    /// A change that was made and verified can also be `Recorded` on disk,
+    /// because the mark to `Applied` is saved late (ADR-034). Recovery must
+    /// never depend on the difference.
     Recorded,
     /// The change was made and verified.
     Applied,
@@ -124,6 +135,40 @@ fn allowed(from: Status, to: Status) -> bool {
         ) | (Applied, Restored | RestoreFailed | NotRestorable)
             | (RestoreFailed, Restored | RestoreFailed | NotRestorable)
     )
+}
+
+/// Moves record `id` of `contents` to `to`, if the lifecycle allows it. The
+/// record is not touched unless it does.
+fn advance(
+    contents: &mut Contents,
+    id: u64,
+    to: Status,
+    error: Option<ErrorInfo>,
+) -> Result<(), JournalError> {
+    let record = contents
+        .records
+        .iter_mut()
+        .find(|r| r.id == id)
+        .ok_or(JournalError::NotFound(id))?;
+    if !allowed(record.status, to) {
+        return Err(JournalError::BadTransition {
+            id,
+            from: record.status,
+            to,
+        });
+    }
+    let at = now();
+    record.status = to;
+    // `ErrorInfo`'s fields are public, so the length is enforced here.
+    record.error = error.map(|e| ErrorInfo::new(e.code, e.detail));
+    match to {
+        Status::Applied => record.applied_at = Some(at),
+        Status::Restored | Status::NotApplied | Status::NotRestorable => {
+            record.finished_at = Some(at);
+        }
+        Status::Recorded | Status::RestoreFailed => {}
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +331,11 @@ pub trait Restorer: Send + Sync {
     /// Puts the original state back and verifies it. Must be safe to call
     /// again after a partial attempt, and must first check that the target
     /// is still the one in `record.target`.
+    ///
+    /// Must not depend on `record.status`: a change that was made may still
+    /// be `Recorded` on disk, because the mark is saved with a later save
+    /// (ADR-034), and a restore is repeated after a crash or a failed save.
+    /// Decide from the live target only.
     fn restore(&self, record: &Record) -> RestoreResult;
 }
 
@@ -306,8 +356,10 @@ pub struct RestoreSummary {
     /// No restorer in this build knows how to undo the record. It stays
     /// incomplete, for example after a downgrade.
     pub unknown: usize,
-    /// Restored, but the new status could not be saved. Restoring is
-    /// repeated at the next recovery.
+    /// Restored or closed, but the new status could not be saved. A restore
+    /// saves all its statuses at once, so if that save fails these are all
+    /// of them. They stay incomplete in memory and on disk, and restoring is
+    /// repeated, which writes nothing for a target that is already back.
     pub unsaved: usize,
     /// Records it was asked to restore that are still incomplete afterwards.
     pub remaining: usize,
@@ -318,9 +370,61 @@ enum Access {
     Unavailable(String),
 }
 
+/// What saving the journal has cost so far, for the log (ADR-034).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JournalStats {
+    /// Saves that succeeded.
+    pub saves: u64,
+    /// Bytes they wrote.
+    pub bytes: u64,
+    /// Time they took, in microseconds.
+    pub micros: u64,
+}
+
+impl JournalStats {
+    /// What was added since `earlier`, an earlier reading of the same journal.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            saves: self.saves.saturating_sub(earlier.saves),
+            bytes: self.bytes.saturating_sub(earlier.bytes),
+            micros: self.micros.saturating_sub(earlier.micros),
+        }
+    }
+
+    /// The sum of two readings.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            saves: self.saves.saturating_add(other.saves),
+            bytes: self.bytes.saturating_add(other.bytes),
+            micros: self.micros.saturating_add(other.micros),
+        }
+    }
+
+    /// The time the saves took.
+    pub fn time(self) -> Duration {
+        Duration::from_micros(self.micros)
+    }
+}
+
+impl fmt::Display for JournalStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} save(s), {} ms, {} KiB",
+            self.saves,
+            self.micros / 1000,
+            self.bytes / 1024
+        )
+    }
+}
+
 pub struct Journal {
     access: Access,
     contents: Contents,
+    stats: JournalStats,
+    /// A status in memory has not been saved yet. Only the mark to
+    /// `Applied` can be in this state (ADR-034).
+    dirty: bool,
 }
 
 impl Journal {
@@ -335,6 +439,8 @@ impl Journal {
             Ok(contents) => Self {
                 access: Access::Ready(file),
                 contents,
+                stats: JournalStats::default(),
+                dirty: false,
             },
             Err(reason) => {
                 log_error!("recovery journal {} not usable: {reason}", file.display());
@@ -347,6 +453,8 @@ impl Journal {
         Self {
             access: Access::Unavailable(reason),
             contents: Contents::empty(),
+            stats: JournalStats::default(),
+            dirty: false,
         }
     }
 
@@ -356,6 +464,17 @@ impl Journal {
             Access::Ready(_) => None,
             Access::Unavailable(reason) => Some(reason),
         }
+    }
+
+    /// What the saves so far have cost.
+    pub fn stats(&self) -> JournalStats {
+        self.stats
+    }
+
+    /// Whether a status in memory has not reached the disk.
+    #[cfg(test)]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     fn file(&self) -> Result<PathBuf, JournalError> {
@@ -440,9 +559,35 @@ impl Journal {
         Ok(id)
     }
 
-    /// The change was made and verified.
+    /// The change was made and verified, and the mark is saved at once. The
+    /// service itself uses [`Journal::mark_applied_lazy`]; this is for tests
+    /// that need a mark that is on disk.
+    #[cfg(test)]
     pub fn mark_applied(&mut self, id: u64) -> Result<(), JournalError> {
         self.transition(id, Status::Applied, None)
+    }
+
+    /// The change was made and verified. The mark is only kept in memory: it
+    /// is saved with the next save, or by [`Journal::flush`]. If the service
+    /// dies first the record stays `Recorded`, which recovery treats like
+    /// `Applied` (ADR-034). This is the only mark that may wait.
+    pub fn mark_applied_lazy(&mut self, id: u64) -> Result<(), JournalError> {
+        // An unusable journal refuses, like every other change to it.
+        self.file()?;
+        advance(&mut self.contents, id, Status::Applied, None)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Saves any mark that is only in memory. Costs nothing when there is
+    /// none.
+    pub fn flush(&mut self) -> Result<(), JournalError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let file = self.file()?;
+        let next = self.contents.clone();
+        self.commit(&file, next)
     }
 
     /// Applying failed and nothing was changed.
@@ -477,43 +622,32 @@ impl Journal {
     ) -> Result<(), JournalError> {
         let file = self.file()?;
         let mut next = self.contents.clone();
-        let record = next
-            .records
-            .iter_mut()
-            .find(|r| r.id == id)
-            .ok_or(JournalError::NotFound(id))?;
-        if !allowed(record.status, to) {
-            return Err(JournalError::BadTransition {
-                id,
-                from: record.status,
-                to,
-            });
-        }
-        let at = now();
-        record.status = to;
-        // `ErrorInfo`'s fields are public, so the length is enforced here.
-        record.error = error.map(|e| ErrorInfo::new(e.code, e.detail));
-        match to {
-            Status::Applied => record.applied_at = Some(at),
-            Status::Restored | Status::NotApplied | Status::NotRestorable => {
-                record.finished_at = Some(at);
-            }
-            Status::Recorded | Status::RestoreFailed => {}
-        }
+        advance(&mut next, id, to, error)?;
         self.commit(&file, next)
     }
 
     /// Saves `next` and, only if that worked, makes it the current state, so
-    /// memory never gets ahead of the disk.
+    /// memory never gets ahead of the disk. The one exception is a mark kept
+    /// by [`Journal::mark_applied_lazy`]: until a save, memory may say
+    /// `Applied` where the disk says `Recorded`. Every save is a whole
+    /// snapshot, so it carries such marks along.
     fn commit(&mut self, file: &Path, mut next: Contents) -> Result<(), JournalError> {
+        let started = Instant::now();
         prune(&mut next);
-        save(file, &next)?;
+        let bytes = save(file, &next)?;
+        self.stats = self.stats.plus(JournalStats {
+            saves: 1,
+            bytes: bytes as u64,
+            micros: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        });
         self.contents = next;
+        self.dirty = false;
         Ok(())
     }
 
     /// Restores every incomplete record, newest first, with the restorer
-    /// that knows it. Records nobody knows stay incomplete.
+    /// that knows it, and saves the new statuses once. Records nobody knows
+    /// stay incomplete.
     pub fn restore_incomplete(&mut self, restorers: &[&dyn Restorer]) -> RestoreSummary {
         let ids: Vec<u64> = self.incomplete().map(|r| r.id).collect();
         self.restore(&ids, restorers)
@@ -522,6 +656,12 @@ impl Journal {
     /// Restores the given records that are still incomplete, newest first,
     /// with the restorer that knows each. Used during a session for one
     /// program's changes; other records are left as they are.
+    ///
+    /// The new statuses are saved once, after the last record (ADR-034), so
+    /// putting back many changes costs one save, not one each. If the
+    /// service dies, or that save fails, every record of the call stays as
+    /// it was, which is safe: restorers read their target first, so a second
+    /// attempt finds it already back and writes nothing.
     pub fn restore(&mut self, wanted: &[u64], restorers: &[&dyn Restorer]) -> RestoreSummary {
         let wanted: HashSet<u64> = wanted.iter().copied().collect();
         let mut summary = RestoreSummary::default();
@@ -531,6 +671,12 @@ impl Journal {
             .filter(|id| wanted.contains(id))
             .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
+        if ids.is_empty() {
+            return summary;
+        }
+        // Memory is replaced by this copy only once it is saved.
+        let mut next = self.contents.clone();
+        let mut moved = 0usize;
         for id in ids {
             let Some(record) = self.contents.records.iter().find(|r| r.id == id).cloned() else {
                 continue;
@@ -551,20 +697,25 @@ impl Journal {
                 summary.unknown += 1;
                 continue;
             };
-            let (outcome, saved) = match restorer.restore(&record) {
+            let (outcome, advanced) = match restorer.restore(&record) {
                 RestoreResult::Restored => {
                     summary.restored += 1;
-                    ("restored".to_owned(), self.mark_restored(id))
+                    (
+                        "restored".to_owned(),
+                        advance(&mut next, id, Status::Restored, None),
+                    )
                 }
                 RestoreResult::NotRestorable(reason) => {
                     summary.not_restorable += 1;
-                    let saved = self.mark_not_restorable(id, &reason);
-                    (format!("not restorable: {reason}"), saved)
+                    let error = Some(ErrorInfo::new(None, reason.as_str()));
+                    let advanced = advance(&mut next, id, Status::NotRestorable, error);
+                    (format!("not restorable: {reason}"), advanced)
                 }
                 RestoreResult::Failed(error) => {
                     summary.failed += 1;
                     let outcome = format!("restore failed: {}", error.detail);
-                    (outcome, self.mark_restore_failed(id, error))
+                    let advanced = advance(&mut next, id, Status::RestoreFailed, Some(error));
+                    (outcome, advanced)
                 }
             };
             log_info!(
@@ -573,9 +724,19 @@ impl Journal {
                 record.module,
                 record.operation
             );
+            match advanced {
+                Ok(()) => moved += 1,
+                Err(err) => {
+                    log_error!("journal record {id}: {err}");
+                    summary.unsaved += 1;
+                }
+            }
+        }
+        if moved > 0 {
+            let saved = self.file().and_then(|file| self.commit(&file, next));
             if let Err(err) = saved {
-                log_error!("journal record {id}: {err}");
-                summary.unsaved += 1;
+                log_error!("journal: the new status of {moved} record(s) was not saved: {err}");
+                summary.unsaved += moved;
             }
         }
         summary.remaining = self.incomplete().filter(|r| wanted.contains(&r.id)).count();
@@ -709,7 +870,8 @@ fn validate(contents: &Contents) -> Result<(), String> {
 
 /// Writes `contents` so that a crash at any point leaves either the old file
 /// or the new one, and so that the new one is on disk when this returns.
-fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
+/// Returns the number of bytes written.
+fn save(file: &Path, contents: &Contents) -> Result<usize, JournalError> {
     // Compact, so the limits on each state describe what is written.
     let text = serde_json::to_vec(contents).map_err(io::Error::other)?;
     if text.len() as u64 > MAX_FILE_BYTES {
@@ -732,7 +894,7 @@ fn save(file: &Path, contents: &Contents) -> Result<(), JournalError> {
     // and delete. Flushing the renamed file makes NTFS commit its metadata,
     // the rename included, before this returns.
     OpenOptions::new().write(true).open(file)?.sync_all()?;
-    Ok(())
+    Ok(text.len())
 }
 
 /// Renames `from` over `to`, returning only once the rename is on disk.
@@ -1334,6 +1496,14 @@ mod tests {
         if point == "after_apply" {
             std::process::abort();
         }
+        if point == "after_lazy_mark" || point == "after_flush" {
+            // The mark of `operation::apply`: kept in memory, saved later.
+            journal.mark_applied_lazy(id).unwrap();
+            if point == "after_flush" {
+                journal.flush().unwrap();
+            }
+            std::process::abort();
+        }
         journal.mark_applied(id).unwrap();
         if point == "after_mark" {
             std::process::abort();
@@ -1350,6 +1520,10 @@ mod tests {
         for (point, status_after_crash) in [
             ("after_record", Status::Recorded),
             ("after_apply", Status::Recorded),
+            // The mark never reached the disk: recovery cannot tell, and
+            // must not need to.
+            ("after_lazy_mark", Status::Recorded),
+            ("after_flush", Status::Applied),
             ("after_mark", Status::Applied),
             ("during_restore", Status::Applied),
         ] {
@@ -1387,5 +1561,651 @@ mod tests {
             );
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    /// Stands in for several targets: one text file per record, named in the
+    /// record's target. Like the real restorers it reads first: a file that
+    /// already holds the original is left alone, and one that holds neither
+    /// the original nor the changed text is not touched.
+    struct FilesRestorer {
+        dir: PathBuf,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FilesRestorer {
+        fn new(dir: &Path) -> Self {
+            Self {
+                dir: dir.to_owned(),
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// How many times a file was written.
+        fn writes(&self) -> usize {
+            self.writes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Restorer for FilesRestorer {
+        fn handles(&self, record: &Record) -> bool {
+            record.operation == "set_text"
+        }
+
+        fn restore(&self, record: &Record) -> RestoreResult {
+            let file = self.dir.join(record.target["file"].as_str().unwrap());
+            let original = record.original["text"].as_str().unwrap();
+            let changed = record.desired["text"].as_str().unwrap();
+            match fs::read_to_string(&file) {
+                Err(err) => RestoreResult::NotRestorable(format!("it is gone: {err}")),
+                Ok(now) if now == original => RestoreResult::Restored,
+                Ok(now) if now != changed => {
+                    RestoreResult::NotRestorable(format!("changed by something else to {now}"))
+                }
+                Ok(_) => {
+                    fs::write(&file, original).unwrap();
+                    self.writes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    RestoreResult::Restored
+                }
+            }
+        }
+    }
+
+    /// Records for `count` files that "applying" has changed, each marked
+    /// applied the lazy way, as `operation::apply` does.
+    fn applied_files(journal: &mut Journal, dir: &Path, count: usize) -> Vec<u64> {
+        (0..count)
+            .map(|i| {
+                let file = dir.join(format!("f{i}.txt"));
+                fs::write(&file, format!("orig{i}")).unwrap();
+                let id = journal
+                    .begin(NewRecord {
+                        session_id: 3,
+                        module: ModuleId::PowerScheme,
+                        operation: "set_text".into(),
+                        target: json!({"file": format!("f{i}.txt")}),
+                        original: json!({"text": format!("orig{i}")}),
+                        desired: json!({"text": "changed"}),
+                    })
+                    .unwrap();
+                fs::write(&file, "changed").unwrap();
+                journal.mark_applied_lazy(id).unwrap();
+                id
+            })
+            .collect()
+    }
+
+    fn statuses(journal: &Journal) -> Vec<(u64, Status)> {
+        journal.records().iter().map(|r| (r.id, r.status)).collect()
+    }
+
+    #[test]
+    fn a_lazy_applied_mark_is_not_saved_until_the_next_save() {
+        let dir = temp_dir("lazy-mark");
+        let mut journal = Journal::open(Some(&dir));
+        let a = journal.begin(new_record(1, "a")).unwrap();
+        journal.mark_applied_lazy(a).unwrap();
+        assert!(journal.is_dirty());
+        assert_eq!(journal.records()[0].status, Status::Applied);
+        assert!(journal.records()[0].applied_at.is_some());
+        // A second reader sees the record, but not the mark yet.
+        assert_eq!(
+            Journal::open(Some(&dir)).records()[0].status,
+            Status::Recorded
+        );
+        // The next save carries it.
+        let b = journal.begin(new_record(1, "b")).unwrap();
+        assert!(!journal.is_dirty());
+        assert_eq!(
+            statuses(&Journal::open(Some(&dir))),
+            vec![(a, Status::Applied), (b, Status::Recorded)]
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flush_saves_a_lazy_mark_and_costs_nothing_when_there_is_none() {
+        let dir = temp_dir("flush");
+        let mut journal = Journal::open(Some(&dir));
+        journal.flush().unwrap();
+        assert_eq!(journal.stats().saves, 0, "a clean journal saves nothing");
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        journal.flush().unwrap();
+        assert_eq!(journal.stats().saves, 1, "a save leaves nothing to flush");
+        journal.mark_applied_lazy(id).unwrap();
+        journal.flush().unwrap();
+        assert_eq!(journal.stats().saves, 2);
+        assert!(!journal.is_dirty());
+        assert_eq!(
+            Journal::open(Some(&dir)).records()[0].status,
+            Status::Applied
+        );
+        journal.flush().unwrap();
+        assert_eq!(journal.stats().saves, 2, "a second flush is free");
+
+        // A lazy mark follows the same lifecycle rules as a durable one.
+        assert!(matches!(
+            journal.mark_applied_lazy(id),
+            Err(JournalError::BadTransition { .. })
+        ));
+        assert!(matches!(
+            journal.mark_applied_lazy(99),
+            Err(JournalError::NotFound(99))
+        ));
+        journal.mark_restored(id).unwrap();
+        assert!(matches!(
+            journal.mark_applied_lazy(id),
+            Err(JournalError::BadTransition { .. })
+        ));
+        assert!(!journal.is_dirty(), "a refused mark leaves nothing to save");
+        // An unusable journal refuses it, like everything else.
+        let mut none = Journal::open(None);
+        assert!(matches!(
+            none.mark_applied_lazy(1),
+            Err(JournalError::Unavailable(_))
+        ));
+        assert!(!none.is_dirty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_journal_dropped_after_a_lazy_mark_loses_only_the_mark() {
+        let dir = temp_dir("drop-lazy");
+        let state = dir.join("state.txt");
+        fs::write(&state, "original").unwrap();
+        let mut journal = Journal::open(Some(&dir));
+        let id = journal.begin(new_record(7, "original")).unwrap();
+        fs::write(&state, "changed").unwrap();
+        journal.mark_applied_lazy(id).unwrap();
+        drop(journal); // the service dies before any later save
+
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none());
+        assert_eq!(journal.records()[0].status, Status::Recorded);
+        assert_eq!(journal.incomplete_session(), Some(7));
+        assert_eq!(journal.last_session_id(), 7);
+        let summary = journal.restore_incomplete(&[&FileRestorer(state.clone())]);
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
+        assert_eq!(fs::read_to_string(&state).unwrap(), "original");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_later_save_keeps_an_earlier_lazy_mark_through_a_crash() {
+        let dir = temp_dir("drop-after-next");
+        let state = dir.join("state.txt");
+        fs::write(&state, "one").unwrap();
+        let mut journal = Journal::open(Some(&dir));
+        let a = journal.begin(new_record(7, "one")).unwrap();
+        fs::write(&state, "changed").unwrap();
+        journal.mark_applied_lazy(a).unwrap();
+        let b = journal.begin(new_record(7, "two")).unwrap();
+        journal.mark_applied_lazy(b).unwrap();
+        drop(journal);
+
+        let mut journal = Journal::open(Some(&dir));
+        assert_eq!(
+            statuses(&journal),
+            vec![(a, Status::Applied), (b, Status::Recorded)]
+        );
+        // Newest first: the oldest record's original is what remains.
+        let summary = journal.restore_incomplete(&[&FileRestorer(state.clone())]);
+        assert_eq!((summary.restored, summary.remaining), (2, 0));
+        assert_eq!(fs::read_to_string(&state).unwrap(), "one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_call_makes_one_save_however_many_records_it_closes() {
+        let dir = temp_dir("one-save");
+        let mut journal = Journal::open(Some(&dir));
+        applied_files(&mut journal, &dir, 5);
+        let files = FilesRestorer::new(&dir);
+        let before = journal.stats();
+        let summary = journal.restore_incomplete(&[&files]);
+        assert_eq!(
+            (summary.restored, summary.unsaved, summary.remaining),
+            (5, 0, 0)
+        );
+        assert_eq!(journal.stats().since(before).saves, 1);
+        assert!(!journal.is_dirty());
+        assert!(
+            Journal::open(Some(&dir))
+                .records()
+                .iter()
+                .all(|r| r.status == Status::Restored)
+        );
+
+        // A targeted restore is one save too.
+        let more = applied_files(&mut journal, &dir, 4);
+        let before = journal.stats();
+        let summary = journal.restore(&more[..3], &[&files]);
+        assert_eq!((summary.restored, summary.remaining), (3, 0));
+        assert_eq!(journal.stats().since(before).saves, 1);
+        // The record it did not name keeps its mark, which the save carried.
+        assert_eq!(
+            Journal::open(Some(&dir))
+                .records()
+                .iter()
+                .find(|r| r.id == more[3])
+                .unwrap()
+                .status,
+            Status::Applied
+        );
+
+        // Nothing to do, or nothing this version can do, saves nothing.
+        let before = journal.stats();
+        assert_eq!(journal.restore(&[], &[&files]), RestoreSummary::default());
+        let summary = journal.restore(&[more[3]], &[]);
+        assert_eq!((summary.unknown, summary.remaining), (1, 1));
+        assert_eq!(journal.stats().since(before).saves, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_that_cannot_be_saved_leaves_every_record_incomplete() {
+        let dir = temp_dir("restore-unsaved");
+        let mut journal = Journal::open(Some(&dir));
+        applied_files(&mut journal, &dir, 3);
+        journal.flush().unwrap();
+        let file = dir.join(FILE_NAME);
+        let before = fs::read(&file).unwrap();
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions.clone()).unwrap();
+
+        let files = FilesRestorer::new(&dir);
+        let summary = journal.restore_incomplete(&[&files]);
+        // The targets are back, but nothing is closed: the next attempt
+        // checks each target again.
+        assert_eq!(
+            (summary.restored, summary.unsaved, summary.remaining),
+            (3, 3, 3)
+        );
+        assert_eq!(files.writes(), 3);
+        assert_eq!(journal.incomplete().count(), 3);
+        assert!(
+            journal
+                .records()
+                .iter()
+                .all(|r| r.status == Status::Applied)
+        );
+        assert_eq!(fs::read(&file).unwrap(), before, "the file is unchanged");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
+        let summary = journal.restore_incomplete(&[&files]);
+        assert_eq!(
+            (summary.restored, summary.unsaved, summary.remaining),
+            (3, 0, 0)
+        );
+        assert_eq!(files.writes(), 3, "the retry found every target back");
+        assert!(journal.incomplete().next().is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restorer_that_panics_mid_batch_changes_nothing_on_disk_or_in_memory() {
+        struct PanicsOnSecond {
+            inner: FilesRestorer,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl Restorer for PanicsOnSecond {
+            fn handles(&self, record: &Record) -> bool {
+                self.inner.handles(record)
+            }
+            fn restore(&self, record: &Record) -> RestoreResult {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    panic!("the restorer failed (expected by this test)");
+                }
+                self.inner.restore(record)
+            }
+        }
+
+        let dir = temp_dir("panic-batch");
+        let mut journal = Journal::open(Some(&dir));
+        applied_files(&mut journal, &dir, 3);
+        journal.flush().unwrap();
+        let on_disk = fs::read(dir.join(FILE_NAME)).unwrap();
+        let in_memory = statuses(&journal);
+
+        let panicking = PanicsOnSecond {
+            inner: FilesRestorer::new(&dir),
+            calls: Default::default(),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            journal.restore_incomplete(&[&panicking])
+        }));
+        assert!(result.is_err());
+        assert_eq!(fs::read(dir.join(FILE_NAME)).unwrap(), on_disk);
+        assert_eq!(statuses(&journal), in_memory);
+        assert_eq!(journal.incomplete().count(), 3);
+
+        // A second restore finishes, writing only where a target is still changed.
+        let files = FilesRestorer::new(&dir);
+        let summary = journal.restore_incomplete(&[&files]);
+        assert_eq!((summary.restored, summary.remaining), (3, 0));
+        assert_eq!(files.writes(), 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs as a child process of `a_crash_in_the_middle_of_a_restore_changes_nothing`:
+    /// restores three records and dies inside the second restorer call.
+    #[test]
+    fn crash_child_batch() {
+        let Ok(dir) = std::env::var("GO_JOURNAL_BATCH_DIR") else {
+            return;
+        };
+        struct DiesOnSecond(FilesRestorer, std::sync::atomic::AtomicUsize);
+        impl Restorer for DiesOnSecond {
+            fn handles(&self, record: &Record) -> bool {
+                self.0.handles(record)
+            }
+            fn restore(&self, record: &Record) -> RestoreResult {
+                if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    std::process::abort();
+                }
+                self.0.restore(record)
+            }
+        }
+        let dir = PathBuf::from(dir);
+        let mut journal = Journal::open(Some(&dir));
+        let restorer = DiesOnSecond(FilesRestorer::new(&dir), Default::default());
+        journal.restore_incomplete(&[&restorer]);
+    }
+
+    #[test]
+    fn a_crash_in_the_middle_of_a_restore_changes_nothing() {
+        let dir = temp_dir("crash-batch");
+        let mut journal = Journal::open(Some(&dir));
+        let ids = applied_files(&mut journal, &dir, 3);
+        journal.flush().unwrap();
+        drop(journal);
+
+        let exit = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "journal::tests::crash_child_batch",
+                "--test-threads=1",
+            ])
+            .env("GO_JOURNAL_BATCH_DIR", &dir)
+            .output()
+            .unwrap();
+        assert!(!exit.status.success(), "the child must die");
+
+        // Nothing of the batch was saved: all three are still to be restored,
+        // with the statuses they had before it.
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none());
+        assert_eq!(journal.incomplete().count(), 3);
+        assert!(
+            statuses(&journal)
+                .iter()
+                .all(|(_, s)| *s == Status::Applied)
+        );
+        // The newest was put back before the crash; the others were not.
+        let text = |i: usize| fs::read_to_string(dir.join(format!("f{i}.txt"))).unwrap();
+        assert_eq!(
+            (text(0), text(1), text(2)),
+            ("changed".into(), "changed".into(), "orig2".into())
+        );
+
+        // Recovery finishes the job and writes only where it must.
+        let files = FilesRestorer::new(&dir);
+        let summary = journal.restore_incomplete(&[&files]);
+        assert_eq!((summary.restored, summary.remaining), (3, 0));
+        assert_eq!(files.writes(), 2);
+        assert_eq!(
+            (text(0), text(1), text(2)),
+            ("orig0".into(), "orig1".into(), "orig2".into())
+        );
+        assert!(ids.iter().all(|id| {
+            Journal::open(Some(&dir))
+                .records()
+                .iter()
+                .any(|r| r.id == *id && r.status == Status::Restored)
+        }));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn memory_is_never_ahead_of_the_disk_except_for_a_lazy_applied_status() {
+        /// Fails the first time for every fifth record, like a busy target.
+        struct FailsOnceInFive(FilesRestorer);
+        impl Restorer for FailsOnceInFive {
+            fn handles(&self, record: &Record) -> bool {
+                self.0.handles(record)
+            }
+            fn restore(&self, record: &Record) -> RestoreResult {
+                if record.id.is_multiple_of(5) && record.status != Status::RestoreFailed {
+                    return RestoreResult::Failed(ErrorInfo::new(Some(32), "in use"));
+                }
+                self.0.restore(record)
+            }
+        }
+
+        let dir = temp_dir("property");
+        let mut journal = Journal::open(Some(&dir));
+        let restorer = FailsOnceInFive(FilesRestorer::new(&dir));
+        // A fixed sequence of pseudo-random steps (xorshift), the same every run.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut files = 0;
+        // What the run covered, so a change to the sequence cannot make the
+        // checks pass by never reaching the interesting states.
+        let (mut gaps, mut failed, mut not_restorable) = (0, false, false);
+        for step in 0..160 {
+            let recorded: Vec<u64> = journal
+                .records()
+                .iter()
+                .filter(|r| r.status == Status::Recorded)
+                .map(|r| r.id)
+                .collect();
+            let pick = |n: u64| recorded.get((n % recorded.len().max(1) as u64) as usize);
+            match random() % 8 {
+                0..=2 => {
+                    let name = format!("p{files}.txt");
+                    files += 1;
+                    fs::write(dir.join(&name), "orig").unwrap();
+                    journal
+                        .begin(NewRecord {
+                            session_id: 1,
+                            module: ModuleId::PowerScheme,
+                            operation: "set_text".into(),
+                            target: json!({"file": name}),
+                            original: json!({"text": "orig"}),
+                            desired: json!({"text": "changed"}),
+                        })
+                        .unwrap();
+                    fs::write(dir.join(&name), "changed").unwrap();
+                }
+                3 => {
+                    if let Some(id) = pick(random()) {
+                        journal.mark_applied_lazy(*id).unwrap();
+                    }
+                }
+                4 => {
+                    if let Some(id) = pick(random()) {
+                        journal.mark_applied(*id).unwrap();
+                    }
+                }
+                5 => journal.flush().unwrap(),
+                6 => {
+                    // Something else changes a target the journal still lists.
+                    let open: Vec<&Record> = journal.incomplete().collect();
+                    if !open.is_empty() {
+                        let record = open[(random() % open.len() as u64) as usize];
+                        let name = record.target["file"].as_str().unwrap();
+                        fs::write(dir.join(name), "other").unwrap();
+                    }
+                }
+                _ => {
+                    let wanted: Vec<u64> = journal
+                        .incomplete()
+                        .map(|r| r.id)
+                        .filter(|_| random() % 2 == 0)
+                        .collect();
+                    journal.restore(&wanted, &[&restorer]);
+                }
+            }
+            let disk = Journal::open(Some(&dir));
+            assert!(
+                disk.problem().is_none(),
+                "step {step}: {:?}",
+                disk.problem()
+            );
+            let (memory, saved) = (statuses(&journal), statuses(&disk));
+            assert_eq!(memory.len(), saved.len(), "step {step}");
+            for ((id, now), (disk_id, then)) in memory.iter().zip(&saved) {
+                assert_eq!(id, disk_id, "step {step}");
+                assert!(
+                    now == then || (*then == Status::Recorded && *now == Status::Applied),
+                    "step {step}: record {id} is {now:?} in memory but {then:?} on disk"
+                );
+            }
+            if !journal.is_dirty() {
+                assert_eq!(memory, saved, "step {step}: nothing to flush, so equal");
+            }
+            gaps += usize::from(memory != saved);
+            failed |= memory.iter().any(|(_, s)| *s == Status::RestoreFailed);
+            not_restorable |= memory.iter().any(|(_, s)| *s == Status::NotRestorable);
+        }
+        assert!(gaps > 0, "a lazy mark was never ahead of the disk");
+        assert!(failed && not_restorable, "{failed} {not_restorable}");
+        // And whatever happened, one restore closes the rest.
+        let summary = journal.restore_incomplete(&[&restorer]);
+        let summary = if summary.remaining > 0 {
+            journal.restore_incomplete(&[&restorer])
+        } else {
+            summary
+        };
+        assert_eq!(summary.remaining, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_of_a_journal_at_every_limit_still_fits_and_loads() {
+        struct AlwaysFails;
+        impl Restorer for AlwaysFails {
+            fn handles(&self, _: &Record) -> bool {
+                true
+            }
+            fn restore(&self, _: &Record) -> RestoreResult {
+                RestoreResult::Failed(ErrorInfo {
+                    code: Some(u32::MAX),
+                    detail: "\u{1}".repeat(MAX_TEXT_CHARS),
+                })
+            }
+        }
+
+        let dir = temp_dir("worst-batch");
+        let heavy = Value::String("\u{1}".repeat((MAX_STATE_BYTES - 2) / 6));
+        let record = |n: usize, status: Status| Record {
+            id: MAX_ID - 1 - n as u64,
+            session_id: MAX_ID - 1,
+            module: Module::Known(ModuleId::PowerScheme),
+            operation: "o".repeat(64),
+            target: heavy.clone(),
+            original: heavy.clone(),
+            desired: heavy.clone(),
+            status,
+            recorded_at: u64::MAX,
+            applied_at: Some(u64::MAX),
+            finished_at: Some(u64::MAX),
+            error: (status == Status::Restored).then(|| ErrorInfo {
+                code: Some(u32::MAX),
+                detail: "\u{1}".repeat(MAX_TEXT_CHARS),
+            }),
+        };
+        // Every open record is applied and has no error yet, so the one save
+        // of the restore is where each of them gains the longest error text.
+        let mut records: Vec<Record> = (0..MAX_INCOMPLETE)
+            .map(|n| record(n, Status::Applied))
+            .collect();
+        records.extend((0..KEEP_FINISHED).map(|n| record(MAX_INCOMPLETE + n, Status::Restored)));
+        let contents = Contents {
+            schema_version: SCHEMA_VERSION,
+            last_session_id: MAX_ID - 1,
+            next_record_id: MAX_ID,
+            records,
+        };
+        let file = dir.join(FILE_NAME);
+        save(&file, &contents).expect("the largest allowed journal must fit");
+
+        let mut journal = Journal::open(Some(&dir));
+        assert!(journal.problem().is_none(), "{:?}", journal.problem());
+        let before = journal.stats();
+        let summary = journal.restore_incomplete(&[&AlwaysFails]);
+        assert_eq!(
+            (summary.failed, summary.unsaved, summary.remaining),
+            (MAX_INCOMPLETE, 0, MAX_INCOMPLETE)
+        );
+        assert_eq!(journal.stats().since(before).saves, 1);
+        let size = fs::metadata(&file).unwrap().len();
+        assert!(size <= MAX_FILE_BYTES, "{size} > {MAX_FILE_BYTES}");
+        let reopened = Journal::open(Some(&dir));
+        assert!(reopened.problem().is_none(), "{:?}", reopened.problem());
+        assert_eq!(
+            reopened
+                .records()
+                .iter()
+                .filter(|r| r.status == Status::RestoreFailed)
+                .count(),
+            MAX_INCOMPLETE
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stats_count_only_the_saves_that_worked() {
+        let dir = temp_dir("stats");
+        let file = dir.join(FILE_NAME);
+        let mut journal = Journal::open(Some(&dir));
+        assert_eq!(journal.stats(), JournalStats::default());
+        let id = journal.begin(new_record(1, "a")).unwrap();
+        let first = journal.stats();
+        assert_eq!(first.saves, 1);
+        assert_eq!(first.bytes, fs::metadata(&file).unwrap().len());
+        // The pass rests for a multiple of this (background::Pacing), so a
+        // save that was not timed would take the rest away.
+        assert!(first.micros > 0, "{first}");
+        assert!(first.time() > std::time::Duration::ZERO);
+        journal.mark_applied(id).unwrap();
+        let stats = journal.stats();
+        assert_eq!(stats.saves, 2);
+        assert_eq!(
+            stats.since(first).bytes,
+            fs::metadata(&file).unwrap().len(),
+            "the bytes are those of the file written"
+        );
+
+        // A save that fails adds nothing.
+        fs::create_dir(dir.join("journal.json.tmp")).unwrap();
+        assert!(journal.begin(new_record(1, "b")).is_err());
+        assert_eq!(journal.stats(), stats);
+        fs::remove_dir(dir.join("journal.json.tmp")).unwrap();
+
+        // Readings subtract without going below zero, and add up.
+        journal.begin(new_record(1, "b")).unwrap();
+        let later = journal.stats();
+        assert_eq!(later.since(stats).saves, 1);
+        assert_eq!(stats.since(later), JournalStats::default());
+        assert_eq!(stats.plus(later.since(stats)), later);
+        assert_eq!(
+            JournalStats {
+                saves: 3,
+                bytes: 4096,
+                micros: 27_000
+            }
+            .to_string(),
+            "3 save(s), 27 ms, 4 KiB"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

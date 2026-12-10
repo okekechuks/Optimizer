@@ -11,6 +11,9 @@
 //! 3. Write the new state.
 //! 4. Read it back to verify it.
 //! 5. Mark the record applied, or put the original back if anything failed.
+//!    The mark is saved with the next journal save, not on its own; if the
+//!    service dies first the record stays `Recorded`, which recovery treats
+//!    like `Applied` (ADR-034).
 //!
 //! Restoring reads the target first. If it is gone, or something else has
 //! changed it since, nothing is written and the record says why (§6.4).
@@ -115,8 +118,10 @@ impl<T: Operation + ?Sized> Operation for Arc<T> {
 pub enum ApplyOutcome {
     /// Changed and verified.
     Applied { record: u64 },
-    /// Nothing was changed and nothing was recorded: the target is already
-    /// in the desired state, or it does not exist.
+    /// Nothing was changed that needs putting back. Usually nothing was
+    /// recorded either: the target is already in the desired state, or it
+    /// does not exist. If the target ended while it was being changed, a
+    /// record was made, and it is closed as not restorable (ADR-034).
     Skipped(String),
     /// Not applied. The target is as it was: either nothing was written, or
     /// what was written has been put back and verified.
@@ -192,22 +197,41 @@ pub fn apply<O: Operation>(
     let result = op
         .write(&recorded, target, desired)
         .and_then(|()| op.read(target));
-    let failure = match result {
+    let (failure, gone) = match result {
         Ok(now) if now == *desired => {
-            // 5. If this mark is not saved, the record stays `Recorded`, which
-            // recovery and Restore treat like `Applied`.
-            if let Err(err) = journal.mark_applied(record) {
+            // 5. The mark is saved with the next save. If that never comes,
+            // the record stays `Recorded`, which recovery and Restore treat
+            // like `Applied`.
+            if let Err(err) = journal.mark_applied_lazy(record) {
                 log_warn!("journal record {record}: applied, but not marked: {err}");
             }
             log_info!("journal record {record}: {name} applied");
             return ApplyOutcome::Applied { record };
         }
-        Ok(now) => error(format!("the change did not take effect (found {now:?})")),
-        Err(OpError::Gone(why)) => error(why),
-        Err(OpError::Failed(error)) => error,
+        Ok(now) => (
+            error(format!("the change did not take effect (found {now:?})")),
+            false,
+        ),
+        Err(OpError::Gone(why)) => (error(why), true),
+        Err(OpError::Failed(error)) => (error, false),
     };
-    log_warn!("journal record {record}: {name} failed: {}", failure.detail);
-    roll_back(journal, op, &recorded, target, &original, failure)
+    if gone {
+        // Not a fault: the target ended, or changed hands, meanwhile.
+        log_info!(
+            "journal record {record}: {name}: {}; closing the record",
+            failure.detail
+        );
+    } else {
+        log_warn!("journal record {record}: {name} failed: {}", failure.detail);
+    }
+    let detail = failure.detail.clone();
+    let outcome = roll_back(journal, op, &recorded, target, &original, failure);
+    if gone && !matches!(outcome, ApplyOutcome::Skipped(_)) {
+        // The target was reported gone at the write, yet the roll back did not
+        // find it so: that is a failure after all, and it gets its warning.
+        log_warn!("journal record {record}: {name} failed: {detail}");
+    }
+    outcome
 }
 
 /// Records a change this session caused without writing it: the target is
@@ -263,9 +287,9 @@ pub fn adopt<O: Operation>(
             };
         }
     };
-    // If this mark is not saved, the record stays `Recorded`, which recovery
-    // and Restore treat like `Applied`.
-    if let Err(err) = journal.mark_applied(record) {
+    // Saved with the next save. If that never comes, the record stays
+    // `Recorded`, which recovery and Restore treat like `Applied`.
+    if let Err(err) = journal.mark_applied_lazy(record) {
         log_warn!("journal record {record}: adopted, but not marked: {err}");
     }
     log_info!("journal record {record}: {name} adopted (inherited)");
@@ -296,10 +320,13 @@ fn roll_back<O: Operation>(
             return failed(error);
         }
         Err(OpError::Gone(why)) => {
-            // Nothing left to put back.
+            // The target ended during the change, or is no longer one this
+            // operation touches. Nothing is left to put back and nothing was
+            // wrong, so this is a skip, not a failure (ADR-034). The record
+            // is still closed, and says why.
             let marked = journal.mark_not_restorable(record, &why);
             report(record, marked);
-            return failed(error);
+            return ApplyOutcome::Skipped(why);
         }
         _ => match write_verified(op, recorded, target, original) {
             Ok(()) => journal.mark_restored(record),
@@ -404,6 +431,8 @@ mod tests {
         Ignore,
         /// The write changes the value to garbage, then fails.
         Partial,
+        /// The target disappears while it is being written.
+        Vanish,
     }
 
     /// Stands in for the system: named integer settings.
@@ -478,6 +507,10 @@ mod tests {
                     self.set(key, -999);
                     Err(OpError::Failed(ErrorInfo::new(Some(31), "device error")))
                 }
+                Some(Fault::Vanish) => {
+                    self.values.lock().unwrap().remove(key);
+                    Err(OpError::Gone(format!("{key} no longer exists")))
+                }
             }
         }
     }
@@ -512,11 +545,18 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert_eq!(fake.get("volume"), Some(20));
+        // The record is on disk. Its mark may still be only in memory, until
+        // the next save (ADR-034).
         let saved = Journal::open(Some(&dir));
         let r = &saved.records()[0];
-        assert_eq!((r.id, r.status, r.session_id), (record, Status::Applied, 3));
+        assert_eq!((r.id, r.session_id), (record, 3));
+        assert!(matches!(r.status, Status::Recorded | Status::Applied));
         assert_eq!(r.original, serde_json::json!(10));
         assert_eq!(r.desired, serde_json::json!(20));
+        assert_eq!(status(&journal, record), Status::Applied, "in memory");
+        journal.flush().unwrap();
+        let saved = Journal::open(Some(&dir));
+        assert_eq!(status(&saved, record), Status::Applied, "after the flush");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -763,6 +803,161 @@ mod tests {
         assert!(restorer.handles(&new(ModuleId::PowerScheme, "set_value")));
         assert!(!restorer.handles(&new(ModuleId::ProcessEcoqos, "set_value")));
         assert!(!restorer.handles(&new(ModuleId::PowerScheme, "other")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lost_applied_mark_does_not_weaken_recovery() {
+        let dir = temp_dir("lost-mark");
+        let fake = Fake::new(&dir, &[("volume", 10)]);
+        let mut journal = Journal::open(Some(&dir));
+        let ApplyOutcome::Applied { record } = apply(&mut journal, 1, &fake, &key(), &20) else {
+            panic!()
+        };
+        drop(journal); // the service dies before any later save
+
+        let mut journal = Journal::open(Some(&dir));
+        assert_eq!(
+            status(&journal, record),
+            Status::Recorded,
+            "the mark was lost"
+        );
+        let summary = journal.restore_incomplete(&[&OperationRestorer(fake.clone())]);
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
+        assert_eq!(fake.get("volume"), Some(10));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_whose_marks_were_lost_is_repeated_without_writing() {
+        let dir = temp_dir("lost-restore-marks");
+        let fake = Fake::new(&dir, &[("a", 1), ("b", 2), ("c", 3)]);
+        let restorer = OperationRestorer(fake.clone());
+        let mut journal = Journal::open(Some(&dir));
+        for (name, value) in [("a", 10), ("b", 20), ("c", 30)] {
+            assert!(matches!(
+                apply(&mut journal, 1, &fake, &name.to_string(), &value),
+                ApplyOutcome::Applied { .. }
+            ));
+        }
+        // Everything is put back, and the service dies before that is saved.
+        let open: Vec<Record> = journal.incomplete().cloned().collect();
+        for record in &open {
+            assert_eq!(restorer.restore(record), RestoreResult::Restored);
+        }
+        drop(journal);
+        let writes = fake.writes();
+
+        // Recovery asks again. The targets are already back, so it writes
+        // nothing, and closes the records.
+        let mut journal = Journal::open(Some(&dir));
+        let summary = journal.restore_incomplete(&[&restorer]);
+        assert_eq!((summary.restored, summary.remaining), (3, 0));
+        assert_eq!(fake.writes(), writes);
+        assert_eq!(
+            (fake.get("a"), fake.get("b"), fake.get("c")),
+            (Some(1), Some(2), Some(3))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_changed_or_removed_after_a_lost_restore_is_left_alone() {
+        let dir = temp_dir("lost-restore-changed");
+        let fake = Fake::new(&dir, &[("a", 1), ("b", 2), ("c", 3)]);
+        let restorer = OperationRestorer(fake.clone());
+        let mut journal = Journal::open(Some(&dir));
+        for (name, value) in [("a", 10), ("b", 20), ("c", 30)] {
+            apply(&mut journal, 1, &fake, &name.to_string(), &value);
+        }
+        let open: Vec<Record> = journal.incomplete().cloned().collect();
+        for record in &open {
+            restorer.restore(record);
+        }
+        drop(journal);
+        // Meanwhile, the user changes one setting and another is removed.
+        fake.set("b", 99);
+        fake.values.lock().unwrap().remove("c");
+        let writes = fake.writes();
+
+        let mut journal = Journal::open(Some(&dir));
+        let summary = journal.restore_incomplete(&[&restorer]);
+        assert_eq!(
+            (summary.restored, summary.not_restorable, summary.remaining),
+            (1, 2, 0)
+        );
+        assert_eq!(fake.writes(), writes, "nothing is written");
+        assert_eq!(
+            (fake.get("a"), fake.get("b"), fake.get("c")),
+            (Some(1), Some(99), None)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_apply_or_an_adopt_makes_one_durable_save_and_a_rolled_back_one_two() {
+        let dir = temp_dir("saves");
+        let fake = Fake::new(&dir, &[("volume", 10), ("tone", 5), ("bass", 7)]);
+        let mut journal = Journal::open(Some(&dir));
+        let saves = |journal: &Journal| journal.stats().saves;
+
+        assert!(matches!(
+            apply(&mut journal, 1, &fake, &key(), &20),
+            ApplyOutcome::Applied { .. }
+        ));
+        assert_eq!(saves(&journal), 1, "the record; its mark waits");
+        assert!(journal.is_dirty());
+
+        // Recording what is already so, without writing.
+        assert!(matches!(
+            adopt(&mut journal, 1, &fake, &key(), &10, &20),
+            ApplyOutcome::Applied { .. }
+        ));
+        assert_eq!(saves(&journal), 2);
+
+        // A change that is refused or half written is closed at once.
+        fake.fail_next(&[Fault::Refuse]);
+        apply(&mut journal, 1, &fake, &"tone".to_string(), &6);
+        assert_eq!(saves(&journal), 4, "the record and the mark");
+        fake.fail_next(&[Fault::Partial]);
+        apply(&mut journal, 1, &fake, &"bass".to_string(), &8);
+        assert_eq!(saves(&journal), 6, "the record and the roll back");
+        assert!(!journal.is_dirty(), "those saves carried the waiting mark");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_target_that_vanishes_during_the_change_is_skipped_and_its_record_closed() {
+        let dir = temp_dir("vanish");
+        let fake = Fake::new(&dir, &[("volume", 10)]);
+        fake.fail_next(&[Fault::Vanish]);
+        let mut journal = Journal::open(Some(&dir));
+        let outcome = apply(&mut journal, 1, &fake, &key(), &20);
+        assert!(matches!(outcome, ApplyOutcome::Skipped(_)), "{outcome:?}");
+        assert_eq!(fake.get("volume"), None);
+
+        // The record was made before the write. It is closed, with the
+        // reason, on disk, and nothing is left to restore.
+        let saved = Journal::open(Some(&dir));
+        assert_eq!(saved.records().len(), 1);
+        let record = &saved.records()[0];
+        assert_eq!(record.status, Status::NotRestorable);
+        assert!(
+            record
+                .error
+                .as_ref()
+                .is_some_and(|e| e.detail.contains("no longer exists")),
+            "{record:?}"
+        );
+        assert_eq!(saved.incomplete().count(), 0);
+
+        // The module's report counts it as skipped, not failed.
+        let mut results = crate::background::Results::default();
+        results.record(crate::background::Action::EcoQos, &outcome);
+        assert_eq!(
+            results.reports()[0].outcome,
+            optimizer_core::protocol::ModuleOutcome::Skipped
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

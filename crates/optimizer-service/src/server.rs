@@ -37,7 +37,7 @@ use crate::background;
 use crate::data_dir;
 use crate::ecoqos::ProcessEcoQos;
 use crate::games::GameStore;
-use crate::journal::{self, Journal, RestoreSummary, Restorer};
+use crate::journal::{self, Journal, JournalStats, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
 use crate::operation::ApplyOutcome;
 use crate::operation::OperationRestorer;
@@ -181,6 +181,36 @@ struct BackgroundPass {
     user_session: u32,
     /// How many more processes may be throttled (`background::MAX_THROTTLED`).
     room: usize,
+    /// How long the pass rests after a program that wrote to the journal.
+    pacing: background::Pacing,
+}
+
+impl BackgroundPass {
+    /// The foreground or the audio sessions changed, or the session ended
+    /// (which drops the senders): what the pass is looking at is out of date.
+    fn interrupted(&self) -> bool {
+        self.foreground_changes.has_changed().unwrap_or(true)
+            || self.audio_changes.has_changed().unwrap_or(true)
+    }
+
+    /// Rests for up to `total`, in short steps, and stops early once the
+    /// pass is [`interrupted`](Self::interrupted). Holds no lock, so nothing
+    /// waits for it. Returns how long it rested.
+    fn pause(&self, total: Duration) -> Duration {
+        if total.is_zero() {
+            return Duration::ZERO;
+        }
+        let started = Instant::now();
+        let step = self.pacing.slice();
+        loop {
+            let left = total.saturating_sub(started.elapsed());
+            if left.is_zero() || self.interrupted() {
+                break;
+            }
+            std::thread::sleep(left.min(step));
+        }
+        started.elapsed()
+    }
 }
 
 /// What one background pass did.
@@ -190,6 +220,8 @@ struct PassResult {
     done: Vec<ProcessKey>,
     /// The processes it changed.
     throttled: Vec<(ProcessKey, background::Throttled)>,
+    /// How long it rested between programs (ADR-034).
+    rested: Duration,
 }
 
 /// What the follow task needs, handed over when a session starts.
@@ -256,10 +288,13 @@ impl Shared {
         if !journal_usable {
             issues.insert(ServiceIssue::JournalUnavailable);
         }
+        let before = journal.stats();
+        let recovery_started = Instant::now();
         let summary = {
             let refs: Vec<&dyn Restorer> = restorers.iter().map(|r| r.as_ref()).collect();
             journal.restore_incomplete(&refs)
         };
+        let (spent, took) = (journal.stats().since(before), recovery_started.elapsed());
         if only_unrestorable_left(&summary) {
             issues.insert(ServiceIssue::UnrestorableChanges);
         }
@@ -274,8 +309,10 @@ impl Shared {
             ),
             None if summary.restored > 0 => {
                 log_info!(
-                    "recovery restored {} change(s) from earlier runs",
-                    summary.restored
+                    "recovery restored {} change(s) from earlier runs; journal: {spent}; \
+                     took {} ms",
+                    summary.restored,
+                    took.as_millis()
                 );
             }
             None => {}
@@ -491,8 +528,15 @@ impl Shared {
             *lock(&self.applying) = Some(session_id);
         }
         // The power plan is one machine-wide change, made once at Start.
-        let power = high_performance_power
-            .then(|| power::use_high_performance(&mut lock(&self.journal), session_id));
+        let power = high_performance_power.then(|| {
+            let mut journal = lock(&self.journal);
+            let outcome = power::use_high_performance(&mut journal, session_id);
+            // Its mark is saved now, not left for a save that may be far off.
+            if let Err(err) = journal.flush() {
+                log_warn!("session {session_id}: the power plan's mark was not saved: {err}");
+            }
+            outcome
+        });
         // A change that failed and could not be put back needs Restore.
         let all_applied = !matches!(power, Some(ApplyOutcome::NeedsRestore { .. }));
 
@@ -631,7 +675,23 @@ impl Shared {
     /// Restores every incomplete journal record.
     fn restore_from_journal(&self) -> RestoreSummary {
         let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
-        let summary = lock(&self.journal).restore_incomplete(&refs);
+        let (summary, spent, took) = {
+            let mut journal = lock(&self.journal);
+            let before = journal.stats();
+            let started = Instant::now();
+            let summary = journal.restore_incomplete(&refs);
+            (summary, journal.stats().since(before), started.elapsed())
+        };
+        if summary != RestoreSummary::default() {
+            log_info!(
+                "restored {} change(s), {} not restorable, {} failed; journal: {spent}; \
+                 took {} ms",
+                summary.restored,
+                summary.not_restorable,
+                summary.failed,
+                took.as_millis()
+            );
+        }
         if summary.remaining > 0 {
             log_error!(
                 "{} change(s) could not be restored ({} failed, {} unknown to this version)",
@@ -680,6 +740,7 @@ impl Shared {
     /// later.
     fn background_pass(&self, pass: &BackgroundPass) -> Option<PassResult> {
         let session_id = pass.session_id;
+        let pass_started = Instant::now();
         let ctx = Context {
             profiles: &pass.profiles,
             tracker: &pass.tracker,
@@ -692,16 +753,23 @@ impl Shared {
         let mut result = PassResult::default();
         let mut outcomes = Vec::new();
         let mut protected = background::ProtectedCount::default();
+        // What the pass's journal saves cost, and how long it rested to
+        // leave the disk to the game (ADR-034).
+        let mut spent = JournalStats::default();
+        let mut rested = Duration::ZERO;
+        let mut owed = Duration::ZERO;
         for candidate in &pass.candidates {
             let process = &candidate.process;
+            // The rest after the previous program comes first, so none
+            // follows the last one, and a change of foreground during it is
+            // seen at once by the check below.
+            rested += pass.pause(owed);
+            owed = Duration::ZERO;
             // Each change takes journal writes, so the foreground may move
             // during a pass. The program the user switched to, or one that
             // just opened an audio session, is never changed with the old
             // answer.
-            if pass.foreground_changes.has_changed().unwrap_or(true)
-                || pass.audio_changes.has_changed().unwrap_or(true)
-                || result.throttled.len() >= pass.room
-            {
+            if pass.interrupted() || result.throttled.len() >= pass.room {
                 break;
             }
             let facts = process_engine::probe(process);
@@ -715,9 +783,15 @@ impl Shared {
             // Taken before any change, so a process started while this one
             // is lowered is never missed as its heir (ADR-033).
             let started = background::filetime_now();
+            let before = journal.stats();
             let done = background::apply(&mut journal, session_id, candidate, &facts, &ctx, &refs);
+            let wrote = journal.stats().since(before);
             drop(journal);
             drop(gate);
+            spent = spent.plus(wrote);
+            if wrote.saves > 0 {
+                owed = pass.pacing.nap(wrote.time());
+            }
             result.done.push(process.key);
             if let Some(category) = done.protected {
                 protected.add(category);
@@ -729,8 +803,30 @@ impl Shared {
             }
             outcomes.extend(done.outcomes);
         }
+        // The marks of this pass are saved now, not left for a later save.
+        // This takes the journal alone, after the gate was let go, so Stop
+        // waits for at most this one save.
+        {
+            let mut journal = lock(&self.journal);
+            let before = journal.stats();
+            if let Err(err) = journal.flush() {
+                log_warn!("session {session_id}: the journal could not be saved: {err}");
+            }
+            spent = spent.plus(journal.stats().since(before));
+        }
         if result.done.is_empty() && !pass.candidates.is_empty() {
             return None;
+        }
+        result.rested = rested;
+        if spent.saves > 0 {
+            log_info!(
+                "session {session_id}: background pass looked at {} program(s) and changed {}; \
+                 journal: {spent}; rested {} ms; took {} ms",
+                result.done.len(),
+                result.throttled.len(),
+                rested.as_millis(),
+                pass_started.elapsed().as_millis()
+            );
         }
         if !protected.is_empty() {
             log_info!(
@@ -767,13 +863,38 @@ impl Shared {
             return false;
         }
         let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
-        let summary = lock(&self.journal).restore(records, &refs);
+        let (summary, spent, took) = {
+            let mut journal = lock(&self.journal);
+            let before = journal.stats();
+            let started = Instant::now();
+            let summary = journal.restore(records, &refs);
+            (summary, journal.stats().since(before), started.elapsed())
+        };
         drop(gate);
-        if summary.remaining > 0 {
+        // A program that ended in the meantime is closed, not put back, so
+        // the line says both.
+        log_info!(
+            "session {session_id}: put back {} of {} background change(s), {} not restorable \
+             (the program ended or was changed since), {} failed; journal: {spent}; took {} ms",
+            summary.restored,
+            records.len(),
+            summary.not_restorable,
+            summary.failed,
+            took.as_millis()
+        );
+        if summary.unsaved > 0 {
+            // The targets are back; only the journal could not be saved.
+            log_warn!(
+                "session {session_id}: {} background change(s) were handled but the journal \
+                 could not be saved; Stop repeats it",
+                summary.unsaved
+            );
+        }
+        let not_back = summary.remaining.saturating_sub(summary.unsaved);
+        if not_back > 0 {
             // Left for Stop, which restores everything still incomplete.
             log_warn!(
-                "session {session_id}: {} background change(s) could not be put back yet",
-                summary.remaining
+                "session {session_id}: {not_back} background change(s) could not be put back yet"
             );
         }
         true
@@ -1015,6 +1136,7 @@ async fn follow_game(
                     audio_changes: audio.clone(),
                     user_session: report.session_id,
                     room,
+                    pacing: background::Pacing::DEFAULT,
                 };
                 let worker = shared.clone();
                 // Journal writes and Windows calls block, so the pass runs
@@ -1309,10 +1431,14 @@ async fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::journal::{ErrorInfo, NewRecord, Record, RestoreResult};
+    use crate::journal::{ErrorInfo, NewRecord, Record, RestoreResult, Status};
+    use crate::process_target::testing::Sleeper;
     use optimizer_core::protocol::ModuleId;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, NORMAL_PRIORITY_CLASS,
+    };
 
     const CLIENT: Client = Client {
         id: 1,
@@ -1875,5 +2001,333 @@ mod tests {
             Outcome::Rejected(RejectReason::UnsupportedProtocolVersion)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
+    }
+
+    /// A background pass over real, harmless processes, with the watch
+    /// senders it needs. The senders must stay alive: once one is dropped,
+    /// every check of the pass says the foreground changed.
+    struct PassKit {
+        pass: BackgroundPass,
+        foreground_tx: watch::Sender<Option<(u64, ForegroundReport)>>,
+        audio_tx: watch::Sender<Option<AudioReport>>,
+    }
+
+    fn pass_over(session_id: u64, sleepers: &[Sleeper], pacing: background::Pacing) -> PassKit {
+        let mut tracker = ProcessTracker::new();
+        for sleeper in sleepers {
+            tracker.apply_start(sleeper.info());
+        }
+        let (foreground_tx, foreground_changes) = watch::channel(None);
+        let (audio_tx, audio_changes) = watch::channel(None);
+        PassKit {
+            pass: BackgroundPass {
+                session_id,
+                candidates: sleepers
+                    .iter()
+                    .map(|s| background::Candidate {
+                        process: s.info(),
+                        heir: false,
+                        in_use: false,
+                    })
+                    .collect(),
+                tracker,
+                profiles: ProfileSet::default(),
+                foreground: Foreground::Nothing,
+                foreground_changes,
+                audio: AudioSessions::default(),
+                audio_changes,
+                user_session: sleepers
+                    .first()
+                    .and_then(|s| s.info().session_id)
+                    .unwrap_or(0),
+                room: background::MAX_THROTTLED,
+                pacing,
+            },
+            foreground_tx,
+            audio_tx,
+        }
+    }
+
+    fn class_of(sleeper: &Sleeper) -> u32 {
+        // SAFETY: std's child handle has full access.
+        unsafe { GetPriorityClass(sleeper.handle()) }
+    }
+
+    #[test]
+    fn a_pass_saves_twice_per_program_and_once_more_at_the_end() {
+        let sleepers: Vec<Sleeper> = (0..3)
+            .map(|i| Sleeper::start(&format!("srv-pass-{i}")))
+            .collect();
+        let dir = journal_dir("pass-saves");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        *lock(&s.applying) = Some(9);
+        let kit = pass_over(9, &sleepers, background::Pacing::OFF);
+
+        let before = lock(&s.journal).stats();
+        let result = s.background_pass(&kit.pass).expect("the pass ran");
+        assert_eq!(result.throttled.len(), 3);
+        let spent = lock(&s.journal).stats().since(before);
+        // Three programs with two records each, each saved when it is
+        // recorded (the baseline also saved each mark: 12), and one save for
+        // the marks of the last record.
+        assert_eq!(spent.saves, 7, "{spent}");
+        assert!(!lock(&s.journal).is_dirty());
+
+        // A separate reader finds every record, all marked.
+        let on_disk = Journal::open(Some(&dir));
+        assert_eq!(on_disk.records().len(), 6);
+        assert!(
+            on_disk
+                .records()
+                .iter()
+                .all(|r| r.status == Status::Applied)
+        );
+        for sleeper in &sleepers {
+            assert_eq!(class_of(sleeper), BELOW_NORMAL_PRIORITY_CLASS.0);
+        }
+
+        // Putting everything back is one save.
+        let before = lock(&s.journal).stats();
+        let summary = s.restore_from_journal();
+        assert_eq!((summary.restored, summary.remaining), (6, 0));
+        assert_eq!(lock(&s.journal).stats().since(before).saves, 1);
+        for sleeper in &sleepers {
+            assert_eq!(class_of(sleeper), NORMAL_PRIORITY_CLASS.0);
+        }
+        drop(kit);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rest_ends_at_once_when_the_foreground_changes_or_the_session_ends() {
+        // Nothing happens: it rests for the whole time.
+        let kit = pass_over(1, &[], background::Pacing::DEFAULT);
+        let slept = kit.pass.pause(Duration::from_millis(120));
+        assert!(slept >= Duration::from_millis(110), "{slept:?}");
+
+        // A new foreground report ends it.
+        let report = ForegroundReport {
+            pid: 1,
+            create_time: 1,
+            session_id: 1,
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                kit.foreground_tx.send_replace(Some((1, report)));
+            });
+            let started = Instant::now();
+            let slept = kit.pass.pause(Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(2), "{slept:?}");
+            assert!(slept >= Duration::from_millis(30), "{slept:?}");
+        });
+        assert!(kit.pass.interrupted());
+
+        // So does the session ending, which drops the senders.
+        let PassKit {
+            pass,
+            foreground_tx,
+            audio_tx,
+        } = pass_over(1, &[], background::Pacing::DEFAULT);
+        drop((foreground_tx, audio_tx));
+        let started = Instant::now();
+        pass.pause(Duration::from_secs(10));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // No rest asked for, none taken.
+        let kit = pass_over(1, &[], background::Pacing::DEFAULT);
+        assert_eq!(kit.pass.pause(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn closing_the_gate_during_a_rest_does_not_wait_for_it() {
+        let sleepers: Vec<Sleeper> = (0..4)
+            .map(|i| Sleeper::start(&format!("srv-rest-{i}")))
+            .collect();
+        let dir = journal_dir("rest-gate");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        *lock(&s.applying) = Some(5);
+        let PassKit {
+            pass,
+            foreground_tx,
+            audio_tx,
+        } = pass_over(
+            5,
+            &sleepers,
+            background::Pacing::fixed(Duration::from_millis(600)),
+        );
+        let worker = {
+            let s = s.clone();
+            std::thread::spawn(move || s.background_pass(&pass))
+        };
+        // Once the first program is done, the pass rests.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while lock(&s.journal).stats().saves < 2 {
+            assert!(Instant::now() < deadline, "the pass did not start");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Stop closes the gate and restores. Neither waits for the rest.
+        let started = Instant::now();
+        *lock(&s.applying) = None;
+        let closing = started.elapsed();
+        assert!(closing < Duration::from_millis(300), "{closing:?}");
+        let summary = s.restore_from_journal();
+        assert_eq!(summary.remaining, 0);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // The pass notices the closed gate when it wakes, and stops.
+        let result = worker.join().unwrap().expect("it looked at one program");
+        assert!(result.throttled.len() < 4, "{}", result.throttled.len());
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        for sleeper in &sleepers {
+            assert_eq!(class_of(sleeper), NORMAL_PRIORITY_CLASS.0);
+        }
+        drop((foreground_tx, audio_tx));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_release_is_one_save_and_is_refused_once_the_gate_is_closed() {
+        let sleepers = [Sleeper::start("srv-rel-a"), Sleeper::start("srv-rel-b")];
+        let dir = journal_dir("release");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        *lock(&s.applying) = Some(6);
+        let kit = pass_over(6, &sleepers, background::Pacing::OFF);
+        let result = s.background_pass(&kit.pass).expect("the pass ran");
+        assert_eq!(result.throttled.len(), 2);
+        let class =
+            |key: &ProcessKey| class_of(sleepers.iter().find(|s| s.child.id() == key.pid).unwrap());
+        let (first_key, first) = &result.throttled[0];
+        let (second_key, second) = &result.throttled[1];
+
+        let before = lock(&s.journal).stats();
+        assert!(s.release(6, &first.records));
+        assert_eq!(lock(&s.journal).stats().since(before).saves, 1);
+        assert_eq!(lock(&s.journal).incomplete().count(), 2);
+        assert_eq!(class(first_key), NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(class(second_key), BELOW_NORMAL_PRIORITY_CLASS.0);
+
+        // Once the session is restoring, a late release does nothing: Stop
+        // puts everything back itself.
+        *lock(&s.applying) = None;
+        assert!(!s.release(6, &second.records));
+        assert_eq!(lock(&s.journal).incomplete().count(), 2);
+        assert_eq!(class(second_key), BELOW_NORMAL_PRIORITY_CLASS.0);
+        let summary = s.restore_from_journal();
+        assert_eq!((summary.restored, summary.remaining), (2, 0));
+        assert_eq!(class(second_key), NORMAL_PRIORITY_CLASS.0);
+        drop(kit);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_pass_stops_when_the_foreground_or_the_audio_changes_during_a_rest() {
+        // Either report means the answer the pass was given is out of date
+        // (ADR-021): the programs it has not reached are left alone.
+        for audio in [false, true] {
+            let sleepers: Vec<Sleeper> = (0..4)
+                .map(|i| Sleeper::start(&format!("srv-stale-{audio}-{i}")))
+                .collect();
+            let dir = journal_dir(if audio {
+                "stale-audio"
+            } else {
+                "stale-foreground"
+            });
+            let s = shared_with(Journal::open(Some(&dir)), restorers());
+            *lock(&s.applying) = Some(8);
+            let PassKit {
+                pass,
+                foreground_tx,
+                audio_tx,
+            } = pass_over(
+                8,
+                &sleepers,
+                background::Pacing::fixed(Duration::from_millis(1500)),
+            );
+            let worker = {
+                let s = s.clone();
+                std::thread::spawn(move || s.background_pass(&pass))
+            };
+            // The first program is recorded once its two records are saved.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while lock(&s.journal).stats().saves < 2 {
+                assert!(Instant::now() < deadline, "the pass did not start");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if audio {
+                audio_tx.send_replace(Some(AudioReport {
+                    client: 1,
+                    windows_session: 0,
+                    at: Instant::now(),
+                    sessions: AudioSessions::default(),
+                }));
+            } else {
+                let report = ForegroundReport {
+                    pid: 1,
+                    create_time: 1,
+                    session_id: 1,
+                };
+                foreground_tx.send_replace(Some((1, report)));
+            }
+            let started = Instant::now();
+            let result = worker.join().unwrap().expect("it looked at one program");
+            assert!(
+                started.elapsed() < Duration::from_millis(1000),
+                "audio {audio}: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(result.throttled.len(), 1, "audio {audio}");
+            let lowered = sleepers
+                .iter()
+                .filter(|sleeper| class_of(sleeper) == BELOW_NORMAL_PRIORITY_CLASS.0)
+                .count();
+            assert_eq!(lowered, 1, "audio {audio}");
+            // What it did is saved, marks included.
+            assert!(!lock(&s.journal).is_dirty(), "audio {audio}");
+            let summary = s.restore_from_journal();
+            assert_eq!(
+                (summary.restored, summary.remaining),
+                (2, 0),
+                "audio {audio}"
+            );
+            drop((foreground_tx, audio_tx));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_rest_after_a_program_follows_the_time_its_saves_took() {
+        let sleepers: Vec<Sleeper> = (0..3)
+            .map(|i| Sleeper::start(&format!("srv-rest-time-{i}")))
+            .collect();
+        let dir = journal_dir("rest-time");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        *lock(&s.applying) = Some(10);
+        // A thousand times the saves' time, at most 30 ms, no minimum: a rest
+        // that is not nothing can only come from the time that was measured.
+        let kit = pass_over(
+            10,
+            &sleepers,
+            background::Pacing::scaled(1000, Duration::from_millis(30)),
+        );
+        let result = s.background_pass(&kit.pass).expect("the pass ran");
+        assert_eq!(result.throttled.len(), 3);
+        // After the first and the second program, none after the last.
+        assert!(result.rested > Duration::ZERO, "{:?}", result.rested);
+        assert!(
+            result.rested < Duration::from_millis(500),
+            "{:?}",
+            result.rested
+        );
+
+        // With no pacing there is no rest.
+        let sleepers: Vec<Sleeper> = (0..2)
+            .map(|i| Sleeper::start(&format!("srv-rest-off-{i}")))
+            .collect();
+        let kit = pass_over(10, &sleepers, background::Pacing::OFF);
+        let result = s.background_pass(&kit.pass).expect("the pass ran");
+        assert_eq!(result.rested, Duration::ZERO);
+        drop(kit);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

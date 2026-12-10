@@ -281,16 +281,27 @@ mod tests {
         };
         assert_eq!(class_of(&sleeper), BELOW_NORMAL_PRIORITY_CLASS.0);
 
-        // The original is on disk, with the identity of the process.
+        // The original is on disk, with the identity of the process. The
+        // mark that says it was applied may still be only in memory, until
+        // the next save (ADR-034).
+        let status_of = |journal: &Journal| {
+            journal
+                .records()
+                .iter()
+                .find(|r| r.id == record)
+                .unwrap()
+                .status
+        };
         let saved = Journal::open(Some(&dir));
         let r = saved.records().iter().find(|r| r.id == record).unwrap();
-        assert_eq!(
-            (r.status, r.module.known()),
-            (Status::Applied, Some(ModuleId::ProcessPriority))
-        );
+        assert!(matches!(r.status, Status::Recorded | Status::Applied));
+        assert_eq!(r.module.known(), Some(ModuleId::ProcessPriority));
         assert_eq!(r.original, serde_json::json!("normal"));
         assert_eq!(r.desired, serde_json::json!("below_normal"));
         assert_eq!(r.target["pid"], sleeper.child.id());
+        assert_eq!(status_of(&journal), Status::Applied, "in memory");
+        journal.flush().unwrap();
+        assert_eq!(status_of(&Journal::open(Some(&dir))), Status::Applied);
 
         let summary = journal.restore_incomplete(&[&OperationRestorer(ProcessPriority)]);
         assert_eq!((summary.restored, summary.remaining), (1, 0));

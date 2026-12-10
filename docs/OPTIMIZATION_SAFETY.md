@@ -136,6 +136,8 @@ For every operation:
 
 Never apply a temporary change before the original state is durably recorded.
 
+Steps 3 and 4 are never deferred or batched. Step 7 may be saved with the next journal save: recovery treats an entry that was recorded but not marked applied like an applied one, and reads the live target before it writes (§6.4), so the mark need not be durable on its own. Step 9 may be saved once for all the entries of one restore call: a restorer reads its live target first (§6.4), so a restore that is repeated after a crash writes nothing for a target that is already back, and only the diagnostic details of a failure in that call can be lost with the unsaved marks. This is ADR-034, which the owner has not yet confirmed.
+
 ### 6.2 Journal record fields
 
 - Schema version.

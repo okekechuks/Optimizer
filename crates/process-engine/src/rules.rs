@@ -5,7 +5,9 @@
 //! is the safe way to be wrong. Names are matched by file name,
 //! case-insensitively; prefixes cover vendor families whose helper names
 //! vary. The lists are data: adding an entry is cheap, and a wrong entry
-//! costs only a missed optimisation.
+//! costs a missed optimisation. Once the network allowlist keeps launchers
+//! and critical categories online (ADR-031), it also costs the network
+//! access of any program that carries the name, so an entry needs evidence.
 
 use crate::category::Category;
 use crate::path::ImagePath;
@@ -165,6 +167,9 @@ const NAMES: &[(&str, Category)] = &[
     ("vgtray.exe", AntiCheat),
     ("npggsvc.exe", AntiCheat),
     ("xhunter1.exe", AntiCheat),
+    // BattlEye's service as Fortnite installs it, beside BEService.exe in
+    // Common Files\BattlEye.
+    ("beservice_fn.exe", AntiCheat),
     // Game launchers and store clients.
     ("steam.exe", Launcher),
     ("steamwebhelper.exe", Launcher),
@@ -195,6 +200,29 @@ const NAMES: &[(&str, Category)] = &[
     ("xboxservice.exe", Launcher),
     ("eosoverlayrenderer-win64-shipping.exe", Launcher),
     ("epiconlineservicesuserhelper.exe", Launcher),
+    // Epic and Fortnite. The two Fortnite programs are the launch stubs that
+    // run beside the game, and both were throttled in the live run of 10
+    // December. The two Epic Online Services names are in the log of its
+    // installer on the development PC.
+    ("fortnitelauncher.exe", Launcher),
+    ("fortnitebootstrapper.exe", Launcher),
+    ("epiconlineserviceshost.exe", Launcher),
+    ("epiconlineservicesuihelper.exe", Launcher),
+    // Unreal Engine's crash reporter, which Unreal games, the Epic launcher's
+    // overlay and Epic Online Services all ship under this one name. It is
+    // protected, as a game dependency and not as a launcher, because an
+    // Unreal game starts it beside itself and it idles until a crash, so
+    // slowing it saves nothing and could delay the crash report. Only Unreal
+    // software uses the name, so a wrong match costs one idle process.
+    ("crashreportclient.exe", GameDependency),
+    // Steam's overlay, which Steam starts for a game and leaves running until
+    // the game exits. Steam's log on the development PC shows this file
+    // starting for each game, and the folder holds no 32-bit one.
+    ("gameoverlayui64.exe", Launcher),
+    // The helpers of other launchers are not listed: none is installed on the
+    // development PC, so no name could be checked, and a wrong name fails
+    // without a sign. Add one when a live run shows it throttled beside a
+    // game (ADR-034).
     // This product.
     ("game-optimizer.exe", Product),
     ("game-optimizer-service.exe", Product),
@@ -409,6 +437,184 @@ mod tests {
         assert!(by_name("notepad.exe").is_none());
         assert!(by_name("hp.omen.omencommandcenter.exe").is_none());
         assert!(by_name("").is_none());
+    }
+
+    /// The Fortnite programs that the live run of 10 December found throttled
+    /// beside the game (FortniteLauncher.exe, FortniteBootstrapper.exe and
+    /// CrashReportClient.exe), and the Epic Online Services files its
+    /// installer lists on the development PC.
+    #[test]
+    fn the_epic_and_fortnite_helpers_are_protected() {
+        for (name, category) in [
+            ("fortnitelauncher.exe", Launcher),
+            ("fortnitebootstrapper.exe", Launcher),
+            ("epiconlineserviceshost.exe", Launcher),
+            ("epiconlineservicesuihelper.exe", Launcher),
+            // Listed before, kept.
+            ("epicgameslauncher.exe", Launcher),
+            ("epicwebhelper.exe", Launcher),
+            ("epiconlineservicesuserhelper.exe", Launcher),
+            ("eosoverlayrenderer-win64-shipping.exe", Launcher),
+            // Not a launcher: the crash reporter of Unreal software.
+            ("crashreportclient.exe", GameDependency),
+            // Anti-cheat as Fortnite runs it.
+            ("fortniteclient-win64-shipping_eac_eos.exe", AntiCheat),
+            ("easyanticheat_eos_setup.exe", AntiCheat),
+            ("beservice_fn.exe", AntiCheat),
+        ] {
+            let (found, detail) = by_name(name).unwrap_or_else(|| panic!("{name} not listed"));
+            assert_eq!(found, category, "{name}");
+            assert!(!detail.is_empty(), "{name}");
+        }
+        // The crash reporter is not critical, so the game list outranks it.
+        assert!(!GameDependency.critical());
+        // BattlEye's shared folder protects the service wherever it is named.
+        assert_eq!(
+            by_folder(&ImagePath::parse(
+                r"C:\Program Files (x86)\Common Files\BattlEye\BEService_fn.exe"
+            ))
+            .map(|(c, _)| c),
+            Some(AntiCheat)
+        );
+    }
+
+    /// Steam's own log on the development PC reads `GameOverlay: started
+    /// 'C:/Program Files (x86)/Steam/gameoverlayui64.exe' (pid ...) for game
+    /// process ...`. The path is that one, in the form the service reads it.
+    #[test]
+    fn steams_overlay_is_protected_under_the_name_it_runs_with() {
+        assert_eq!(
+            category_of(r"\Device\HarddiskVolume3\Program Files (x86)\Steam\gameoverlayui64.exe"),
+            Some(Launcher)
+        );
+    }
+
+    /// Names that unrelated programs use are left unprotected on purpose: a
+    /// match is by file name alone, so listing one would protect every
+    /// program that happens to carry it. Games are the game list's job.
+    #[test]
+    fn general_purpose_names_and_games_are_not_listed() {
+        for name in [
+            "launcher.exe",
+            "agent.exe",
+            "updater.exe",
+            "update.exe",
+            "setup.exe",
+            "installer.exe",
+            "helper.exe",
+            "webhelper.exe",
+            "crashreporter.exe",
+            "crashhandler.exe",
+            "service.exe",
+            "cmd.exe",
+            "bash.exe",
+            "node.exe",
+            "chrome.exe",
+            // The Fortnite game itself, and installer tools that do not run
+            // during a game.
+            "fortniteclient-win64-shipping.exe",
+            "uninstallhelper-win64-shipping.exe",
+            "epicgameslauncherupdate.exe",
+            "unrealversionselector.exe",
+            // Only exact names count, not longer ones that contain a listed
+            // name.
+            "crashreportclient.exe.bak",
+            "mycrashreportclient.exe",
+            "fortnitelauncher2.exe",
+            // The web view of every Unreal program, not of one launcher: the
+            // helper of the game that is running is spared as one of its
+            // processes, and the rest are left to the policy.
+            "unrealcefsubprocess.exe",
+            // An installer helper, which runs as SYSTEM and not during a game.
+            "epiconlineservicesinstallhelper.exe",
+        ] {
+            assert!(by_name(name).is_none(), "{name} is protected by name");
+        }
+    }
+
+    /// The category the whole classifier gives a program run from `image`, as
+    /// the service reads the path, with the facts of an ordinary program of
+    /// the user and no game running. None means the policy may throttle it.
+    fn category_of(image: &str) -> Option<Category> {
+        use crate::audio::AudioSessions;
+        use crate::classify::{Context, Foreground, classify};
+        use crate::facts::Facts;
+        use game_detection::{ProcessInfo, ProcessKey, ProcessTracker, ProfileSet};
+
+        let profiles = ProfileSet::from_json(r#"{"schema_version":1,"profiles":[]}"#).unwrap();
+        let tracker = ProcessTracker::new();
+        let audio = AudioSessions::default();
+        let ctx = Context {
+            profiles: &profiles,
+            tracker: &tracker,
+            foreground: Foreground::Nothing,
+            own_pid: 1,
+            user_session: Some(1),
+            audio: Some(&audio),
+        };
+        let process = ProcessInfo {
+            key: ProcessKey::new(100, 1_100),
+            parent_pid: 4,
+            session_id: Some(1),
+            image: image.to_owned(),
+        };
+        classify(&process, &Facts::ordinary(), &ctx)
+            .protection()
+            .map(|p| p.category)
+    }
+
+    /// Three programs that the live run of 10 December found throttled beside
+    /// Fortnite (FortniteLauncher.exe, FortniteBootstrapper.exe and
+    /// CrashReportClient.exe), at the folders they run from. The rest are the
+    /// game's Epic and anti-cheat files that were protected before or are
+    /// listed because they are on the development PC: the run did not throttle
+    /// them, and they guard against a change to the lists.
+    #[test]
+    fn what_the_live_run_throttled_beside_fortnite_is_now_protected() {
+        let category = category_of;
+        let game = r"\Device\HarddiskVolume3\Program Files\Epic Games\Fortnite";
+        for (image, expected) in [
+            (
+                format!(r"{game}\FortniteGame\Binaries\Win64\FortniteLauncher.exe"),
+                Launcher,
+            ),
+            (
+                format!(r"{game}\FortniteGame\Binaries\Win64\FortniteBootstrapper.exe"),
+                Launcher,
+            ),
+            (
+                format!(r"{game}\Engine\Binaries\Win64\CrashReportClient.exe"),
+                GameDependency,
+            ),
+            // Not throttled in that run.
+            (
+                format!(r"{game}\Engine\Binaries\Win64\EpicWebHelper.exe"),
+                Launcher,
+            ),
+            (
+                format!(r"{game}\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping_EAC_EOS.exe"),
+                AntiCheat,
+            ),
+            (
+                format!(r"{game}\FortniteGame\Binaries\Win64\EasyAntiCheat\EasyAntiCheat_EOS_Setup.exe"),
+                AntiCheat,
+            ),
+            (
+                r"\Device\HarddiskVolume3\Program Files (x86)\Epic Games\Epic Online Services\service\EpicOnlineServicesHost.exe".to_owned(),
+                Launcher,
+            ),
+            (
+                r"\Device\HarddiskVolume3\Program Files (x86)\Common Files\BattlEye\BEService_fn.exe".to_owned(),
+                AntiCheat,
+            ),
+        ] {
+            assert_eq!(category(&image), Some(expected), "{image}");
+        }
+        // The control: an ordinary program is still left for the policy.
+        assert_eq!(
+            category(r"\Device\HarddiskVolume3\Program Files\Mozilla Firefox\firefox.exe"),
+            None
+        );
     }
 
     #[test]

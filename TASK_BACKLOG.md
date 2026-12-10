@@ -125,14 +125,14 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-030 — Implement durable recovery journal
 - Persist original state before every temporary change.
 - **Acceptance:** crash/restart tests recover incomplete records; writes are atomic and schema-versioned.
-- **Status:** Implemented (`optimizer-service::journal`, ADR-019). The journal is a versioned file in a private folder, replaced atomically on every change. Incomplete records are restored at service start, before any session, and again by Stop. A journal that cannot be read is never overwritten and blocks sessions. Tested with unit tests, crash tests that kill a child process at four points of an operation, and on the installed service (recovery, damaged and newer files, session numbering across restarts, folder access as a standard user).
+- **Status:** Implemented (`optimizer-service::journal`, ADR-019). The journal is a versioned file in a private folder, replaced atomically on every save (the mark to Applied is saved with the next save, and a restore saves once, ADR-034). Incomplete records are restored at service start, before any session, and again by Stop. A journal that cannot be read is never overwritten and blocks sessions. Tested with unit tests, crash tests that kill a child process at six points of an operation and inside a batch restore, and on the installed service (recovery, damaged and newer files, session numbering across restarts, folder access as a standard user).
 - **Review:** a six-lens review of the first version found 13 issues, all fixed (compact file with limits that fit together, checked numbers, unknown modules kept, save retry, file owner check, non-blocking Start, uninstall guard, clearer UI messages, protocol 5). Re-tested on the installed service (ADR-019).
 - **Not yet covered:** power loss on real hardware and a real Windows restart with an incomplete record are untested.
 
 ### GO-031 — Implement generic reversible-operation interface
 - Define prepare/apply/verify/restore/result contract for modules.
 - **Acceptance:** modules cannot apply changes without a durable recovery record.
-- **Status:** Implemented (`optimizer-service::operation`, ADR-020). Modules implement `read` and `write` per kind of change; `apply` and `OperationRestorer` drive the lifecycle. `write` needs a `Recorded` proof that only exists once the record is on disk. 12 unit tests with a fake target, including a check inside every write that the record is already on disk. Used by the priority, EcoQoS and power plan modules (GO-033, GO-034, GO-036).
+- **Status:** Implemented (`optimizer-service::operation`, ADR-020). Modules implement `read` and `write` per kind of change; `apply` and `OperationRestorer` drive the lifecycle. `write` needs a `Recorded` proof that only exists once the record is on disk. 17 unit tests with a fake target, including a check inside every write that the record is already on disk. Used by the priority, EcoQoS and power plan modules (GO-033, GO-034, GO-036).
 
 ### GO-032 — Implement protected-process classification
 - Add protected categories and reasons for skip decisions.

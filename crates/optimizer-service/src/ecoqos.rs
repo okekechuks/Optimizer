@@ -277,14 +277,25 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert_eq!(masks_of(&sleeper), (1, 1), "Windows reports EcoQoS");
+        // The record is on disk. Its mark may still be only in memory, until
+        // the next save (ADR-034).
+        let status_of = |journal: &Journal| {
+            journal
+                .records()
+                .iter()
+                .find(|r| r.id == record)
+                .unwrap()
+                .status
+        };
         let saved = Journal::open(Some(&dir));
         let r = saved.records().iter().find(|r| r.id == record).unwrap();
-        assert_eq!(
-            (r.status, r.module.known()),
-            (Status::Applied, Some(ModuleId::ProcessEcoqos))
-        );
+        assert!(matches!(r.status, Status::Recorded | Status::Applied));
+        assert_eq!(r.module.known(), Some(ModuleId::ProcessEcoqos));
         assert_eq!(r.original, serde_json::json!("default"));
         assert_eq!(r.desired, serde_json::json!("eco"));
+        assert_eq!(status_of(&journal), Status::Applied, "in memory");
+        journal.flush().unwrap();
+        assert_eq!(status_of(&Journal::open(Some(&dir))), Status::Applied);
 
         let summary = journal.restore_incomplete(&[&OperationRestorer(ProcessEcoQos)]);
         assert_eq!((summary.restored, summary.remaining), (1, 0));
