@@ -51,6 +51,10 @@ use crate::security::{PIPE_SDDL, SecurityDescriptor};
 const GAME_EXIT_GRACE: Duration = Duration::from_secs(GAME_EXIT_GRACE_SECS);
 /// How often ETW's lost-event counters are checked during a session.
 const LOST_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How often the process list is read when ETW is refused or stops. Each
+/// read lists every process and opens it for its name and start time, as
+/// Task Manager does, so a start or an exit is seen within this time.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How long a background pass that could not run waits before trying again.
 const BACKGROUND_RETRY: Duration = Duration::from_secs(30);
 /// How old the UI's audio report may be for a background pass to use it.
@@ -132,8 +136,10 @@ struct Core {
 }
 
 struct Tracing {
-    /// Dropping it stops the ETW session.
-    trace: ProcessTrace,
+    /// Dropping it stops the ETW session. `None` while the session follows
+    /// processes by reading the list every `POLL_INTERVAL` instead, because
+    /// Windows refused the trace or it stopped.
+    trace: Option<ProcessTrace>,
     /// Dropping it ends the session's follow task.
     _cancel: oneshot::Sender<()>,
     /// The latest foreground report and the client that sent it (ADR-018).
@@ -231,6 +237,8 @@ struct Follow {
     cancel: oneshot::Receiver<()>,
     foreground: watch::Receiver<Option<(u64, ForegroundReport)>>,
     audio: watch::Receiver<Option<AudioReport>>,
+    /// No ETW session: follow processes by reading the list.
+    polling: bool,
 }
 
 /// A connected pipe client.
@@ -590,10 +598,24 @@ impl Shared {
             return Ok(None);
         };
         let (tx, events) = mpsc::unbounded_channel();
-        let trace = ProcessTrace::start(name, move |event| {
+        // Windows can refuse the trace even to this service: on 11 December
+        // it was refused with "Access is denied" whenever Apex Legends and
+        // its anti-cheat were running. The session then reads the process
+        // list instead of going without game detection (ADR-037).
+        let trace = match ProcessTrace::start(name, move |event| {
             let _ = tx.send(event);
-        })
-        .map_err(|e| e.to_string())?;
+        }) {
+            Ok(trace) => Some(trace),
+            Err(err) => {
+                log_warn!(
+                    "process tracing unavailable ({err}); following processes by reading \
+                     the list every {} s instead",
+                    POLL_INTERVAL.as_secs()
+                );
+                None
+            }
+        };
+        let polling = trace.is_none();
         let snapshot = sys::snapshot().map_err(|e| e.to_string())?;
         let mut tracker = ProcessTracker::new();
         tracker.reconcile(snapshot);
@@ -612,6 +634,7 @@ impl Shared {
             cancel,
             foreground,
             audio,
+            polling,
         };
         Ok(Some((tracing, follow)))
     }
@@ -712,23 +735,29 @@ impl Shared {
         }
     }
 
-    fn tracing_failed(&self, session_id: u64, why: &str) {
-        let tracing = {
+    /// The ETW session ended during the session: stop it and follow
+    /// processes by reading the list instead. False if the session is no
+    /// longer the one this task follows.
+    fn tracing_stopped(&self, session_id: u64, why: &str) -> bool {
+        let trace = {
             let mut core = self.lock();
             if !core.follows(session_id) {
-                return;
+                return false;
             }
-            log_warn!("session {session_id}: game detection stopped: {why}");
-            core.issues.insert(ServiceIssue::DetectionUnavailable);
-            self.publish(&core);
-            core.tracing.take()
+            log_warn!(
+                "session {session_id}: process tracing stopped: {why}; following processes \
+                 by reading the list every {} s instead",
+                POLL_INTERVAL.as_secs()
+            );
+            core.tracing.as_mut().and_then(|t| t.trace.take())
         };
         // Stopped outside the lock.
-        drop(tracing);
+        drop(trace);
+        true
     }
 
     fn lost_count(&self) -> Option<u64> {
-        self.lock().tracing.as_ref()?.trace.lost_count()
+        self.lock().tracing.as_ref()?.trace.as_ref()?.lost_count()
     }
 
     /// Applies the background policy to the candidates of one pass, if the
@@ -942,6 +971,7 @@ async fn follow_game(
         mut cancel,
         mut foreground,
         mut audio,
+        mut polling,
     } = follow;
     // Processes the background policy already looked at in this session.
     let mut seen: HashSet<ProcessKey> = HashSet::new();
@@ -957,6 +987,9 @@ async fn follow_game(
     let mut lost = shared.lost_count().unwrap_or(0);
     let mut lost_check = tokio::time::interval(LOST_CHECK_INTERVAL);
     lost_check.tick().await; // the first tick is immediate
+    let mut poll = tokio::time::interval(POLL_INTERVAL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await; // the tracker was just filled from a snapshot
 
     loop {
         let deadline = follower.restore_deadline();
@@ -978,13 +1011,14 @@ async fn follow_game(
                     return;
                 }
             }
-            _ = lost_check.tick() => {
+            _ = lost_check.tick(), if !polling => {
                 if let Some(now) = shared.lost_count() && now > lost {
                     lost = now;
                     resync(&mut tracker, session_id, "ETW counters report lost events");
                 }
             }
-            event = events.recv() => match event {
+            _ = poll.tick(), if polling => poll_processes(&mut tracker, session_id),
+            event = events.recv(), if !polling => match event {
                 Some(TraceEvent::Started(info)) => {
                     tracker.apply_start(info);
                 }
@@ -998,12 +1032,18 @@ async fn follow_game(
                     } else {
                         io::Error::from_raw_os_error(code as i32).to_string()
                     };
-                    shared.tracing_failed(session_id, &why);
-                    return;
+                    if !shared.tracing_stopped(session_id, &why) {
+                        return;
+                    }
+                    polling = true;
+                    poll_processes(&mut tracker, session_id);
                 }
                 None => {
-                    shared.tracing_failed(session_id, "no more events");
-                    return;
+                    if !shared.tracing_stopped(session_id, "no more events") {
+                        return;
+                    }
+                    polling = true;
+                    poll_processes(&mut tracker, session_id);
                 }
             }
         }
@@ -1182,6 +1222,14 @@ fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
             log_warn!("session {session_id}: {why}; rebuilt process list ({changes} changes)");
         }
         Err(err) => log_warn!("session {session_id}: {why}; snapshot failed: {err}"),
+    }
+}
+
+/// Brings the tracker up to date from a fresh process list, when there is
+/// no ETW session. Quiet unless the list cannot be read.
+fn poll_processes(tracker: &mut ProcessTracker, session_id: u64) {
+    if let Err(err) = sys::snapshot().map(|snapshot| tracker.reconcile(snapshot)) {
+        log_warn!("session {session_id}: reading the process list failed: {err}");
     }
 }
 
@@ -1792,7 +1840,7 @@ mod tests {
         let id = s.lock().machine.session_id().unwrap();
         // As during stop(), between taking the trace and finishing.
         let _ = s.lock().machine.begin_stop();
-        s.tracing_failed(id, "event channel closed");
+        assert!(!s.tracing_stopped(id, "event channel closed"));
         s.set_game(
             id,
             Some(SessionGame {
@@ -1917,11 +1965,9 @@ mod tests {
         };
         s.set_game(id, Some(game.clone()), false);
         assert_eq!(s.status_tx.borrow().game, Some(game));
-        s.tracing_failed(id, "test");
-        assert_eq!(
-            s.status_tx.borrow().issues,
-            vec![ServiceIssue::DetectionUnavailable]
-        );
+        // A trace that stops leaves the session following its game.
+        assert!(s.tracing_stopped(id, "test"));
+        assert!(s.status_tx.borrow().issues.is_empty());
         s.handle_test(&request(Command::StopSession));
         let status = s.status_tx.borrow().clone();
         assert_eq!((status.game, status.issues), (None, vec![]));
@@ -2001,6 +2047,22 @@ mod tests {
             Outcome::Rejected(RejectReason::UnsupportedProtocolVersion)
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
+    }
+
+    /// Without ETW the tracker follows the real process list: a process that
+    /// starts is found by the next read, and one that ends is gone from it.
+    #[test]
+    fn reading_the_process_list_finds_starts_and_exits() {
+        let mut sleeper = Sleeper::start("poll");
+        let pid = sleeper.child.id();
+        let mut tracker = ProcessTracker::new();
+        poll_processes(&mut tracker, 1);
+        let found = tracker.get_by_pid(pid).expect("the new process is listed");
+        assert!(found.image.to_lowercase().ends_with(&sleeper.name));
+        sleeper.child.kill().unwrap();
+        sleeper.child.wait().unwrap();
+        poll_processes(&mut tracker, 1);
+        assert!(tracker.get_by_pid(pid).is_none());
     }
 
     /// A background pass over real, harmless processes, with the watch

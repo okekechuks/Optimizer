@@ -71,7 +71,10 @@ impl fmt::Display for EtwError {
             io::Error::from_raw_os_error(self.code as i32)
         )?;
         if self.code == ERROR_ACCESS_DENIED.0 {
-            write!(f, " (process tracing needs administrator rights)")?;
+            write!(
+                f,
+                " (process tracing needs administrator rights, and another program can refuse it)"
+            )?;
         }
         Ok(())
     }

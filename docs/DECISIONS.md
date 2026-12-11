@@ -637,3 +637,19 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Consequences:**
   - A by-name entry also decides network access from GO-044 on: ADR-031 keeps launchers and critical categories online. So a wrong entry now costs more than a missed optimisation, and `rules.rs` says so. Before GO-044, the owner decides whether crash handlers and installer helpers keep network access.
   - A launcher not named here still has its helpers throttled. That is the blanket policy of ADR-032, and the log shows which ones.
+
+## ADR-037 — Follow processes by reading the list when Windows refuses the trace
+
+- **Status:** Proposed (11 December 2026), implemented. Amends GO-020 and ADR-024. The owner confirms or reverses it.
+- **Date:** 11 December 2026
+- **Context:** In session 14 the owner played Apex Legends. At Start the service's ETW session was refused with "Access is denied", although the service runs as LocalSystem, which may start one. Without the trace the session had no game detection: nothing was throttled, and nothing would have been restored when the game closed. A test session at 01:18, with Apex and `EAAntiCheat.GameService.exe` running, was refused the same way. Three test sessions at 00:50 to 00:52, before Apex started, got the trace. No running session used the name. At 01:34, after Apex and its anti-cheat had exited, the same test got the trace. So the refusal comes with that game or its anti-cheat. Which of them refuses it, and how, is not known. The log's hint said the service needed administrator rights, which was wrong for the service.
+- **Decision:**
+  - **Fallback.** If the trace cannot start, the session logs a warning and follows processes by reading the process list every 2 s (`POLL_INTERVAL`). Each read lists every process and opens it for its name and start time, as Task Manager does. The tracker is reconciled with the list, so starts and exits are seen within 2 s instead of at once. Game detection, the background policy and the automatic restore then work as with the trace.
+  - **A trace that stops during a session** is replaced the same way, instead of ending game detection.
+  - **The hint** for "Access is denied" now says that another program can refuse the trace.
+  - `DetectionUnavailable` is now reported only when the first process list cannot be read.
+- **Not done:** retrying the trace during a session, for example after the game exits.
+- **Tested:** `reading_the_process_list_finds_starts_and_exits` on a real harmless process; the tests of a trace that stops now expect the session to keep following.
+- **Consequences:**
+  - A game or a background program is seen up to 2 s later than with the trace. A program that starts and ends within 2 s is never seen. The background policy waits 10 s before it looks at a program anyway (ADR-033).
+  - Each read opens every process once. That is a small cost every 2 s, and only while a session runs without the trace.
