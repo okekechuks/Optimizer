@@ -574,7 +574,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-034 — Fewer journal saves at Start and Stop
 
-- **Status:** Proposed (10 December 2026, reviewed and corrected 11 December), implemented. Amends ADR-019, ADR-020 and ADR-032. The owner confirms or reverses it. ADR-035 and ADR-036 came out of the same work and are decided separately.
+- **Status:** Decided by the product owner (11 December 2026), implemented and tested live. Proposed on 10 December, reviewed and corrected on 11 December. Amends ADR-019, ADR-020 and ADR-032. ADR-035 and ADR-036 came out of the same work and were decided with it.
 - **Date:** 10 December 2026
 - **Context:** The second live run of ADR-032 (session 7, Fortnite) showed the journal's cost at the two busiest moments. The service log gives:
   - At Start, the first pass changed 58 programs with 106 records within two seconds (54 programs in the first second). A record cost two saves, one before the change and one for the mark: about 212 saves. A save writes the whole file, flushes it, renames it over the old one and flushes again. The old build did not time a save, so what one cost on that run is not known.
@@ -623,7 +623,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-035 — A program that exits during its change is Skipped, not Failed
 
-- **Status:** Proposed (10 December 2026, reviewed and corrected 11 December), implemented. Amends ADR-020. The owner confirms or reverses it.
+- **Status:** Decided by the product owner (11 December 2026), implemented. Proposed on 10 December, reviewed and corrected on 11 December. Amends ADR-020.
 - **Date:** 10 December 2026
 - **Context:** In the Fortnite run, programs that exited between being picked and being changed were counted as Failed ("the process has ended") although nothing was wrong, and logged as warnings.
 - **Decision:**
@@ -636,7 +636,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-036 — Protect the Fortnite and Steam helper programs by name
 
-- **Status:** Proposed (10 December 2026, reviewed and corrected 11 December), implemented. Amends the protected lists of ADR-021 and, through them, ADR-032. The owner confirms or reverses it.
+- **Status:** Decided by the product owner (11 December 2026), implemented. Proposed on 10 December, reviewed and corrected on 11 December. Amends the protected lists of ADR-021 and, through them, ADR-032.
 - **Date:** 10 December 2026
 - **Context:** In the Fortnite run the policy throttled `FortniteLauncher.exe`, `FortniteBootstrapper.exe` and `CrashReportClient.exe` beside the game. The first two are the game's own launch stubs, and the owner expected them protected. A review of the first version of this list on 11 December found that most of its names had no evidence on this PC, one was wrong, and one would have exempted every Unreal program.
 - **Decision:** These names are protected, each with the evidence that it exists and runs on the development PC:
@@ -655,7 +655,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-037 — Follow processes by reading the list when Windows refuses the trace
 
-- **Status:** Proposed (11 December 2026), implemented. Amends GO-020 and ADR-024. The owner confirms or reverses it.
+- **Status:** Decided by the product owner (11 December 2026), implemented and tested live. Amends GO-020 and ADR-024.
 - **Date:** 11 December 2026
 - **Context:** In session 14 the owner played Apex Legends. At Start the service's ETW session was refused with "Access is denied", although the service runs as LocalSystem, which may start one. Without the trace the session had no game detection: nothing was throttled, and nothing would have been restored when the game closed. A test session at 01:18, with Apex and `EAAntiCheat.GameService.exe` running, was refused the same way. Three test sessions at 00:50 to 00:52, before Apex started, got the trace. No running session used the name. At 01:34, after Apex and its anti-cheat had exited, the same test got the trace. So the refusal comes with that game or its anti-cheat. Which of them refuses it, and how, is not known. The log's hint said the service needed administrator rights, which was wrong for the service.
 - **Decision:**
