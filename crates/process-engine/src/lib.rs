@@ -11,6 +11,8 @@
 //! - [`audio`]: which programs have an audio session.
 //! - [`classify`]: combines the above with the user's game list, the
 //!   foreground program and the process tree.
+//! - [`network`]: which program files keep network access during a session
+//!   (ADR-031, ADR-038). It works out the plan and blocks nothing.
 //!
 //! The classifier fails closed: anything that could not be read protects
 //! the process, as `Unverified`, saying what was missing. An `Unprotected`
@@ -21,6 +23,7 @@ pub mod audio;
 pub mod category;
 pub mod classify;
 pub mod facts;
+pub mod network;
 pub mod path;
 pub mod rules;
 
