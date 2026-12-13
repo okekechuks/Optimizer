@@ -694,7 +694,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-039 — How a session blocks the network (GO-044 to GO-047, protocol 9)
 
-- **Status:** Implemented. Unit tests pass. The elevated engine tests and a live run on the development PC are still to do (see Tested).
+- **Status:** Implemented. Unit tests and the elevated engine tests pass (13 December 2026). A live run with the block on is still to do (see Tested).
 - **Date:** 12 December 2026
 - **Context:** ADR-038 works out which program files keep network access. This ADR records how the service applies that plan during a session, how the user sees and changes it, and how it is undone. It follows ADR-031 and the owner's answers D1 to D7.
 - **Decision:**
@@ -712,7 +712,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Not done:** inbound connections are not blocked, only connections the program starts. A rule applies to every user who runs that file until rules are scoped to the user (review test T2). Packaged apps are matched by their file only (T6).
 - **Tested:**
   - Unit tests: the service blocker with fake rules; the server's Start, Stop, Restore network, Keep online and preview with fake rules; the keep-online name checks; the settings file; the status text.
-  - Elevated engine tests, to run: a NotLoopback block leaves loopback alone and refuses a connection to 192.0.2.1 with WSAEACCES; a rule added later cuts a connection already open (review T4, claim c5); a Windows Firewall block is not undone by our Permit, and removing our rules leaves the firewall rule in place (GO-047, review T7). They use a copy of the test program, a loopback listener and the documentation address 192.0.2.1, so they cannot cut the PC's internet.
+  - Elevated engine tests, run as administrator on 13 December 2026, all 28 network-engine tests passing, with no test firewall rule left afterwards: a NotLoopback block leaves loopback alone and refuses a connection to 192.0.2.1 with WSAEACCES; a rule added later cuts a connection already open (review T4, claim c5); a Windows Firewall block is not undone by our Permit, and removing our rules leaves the firewall rule in place (GO-047, review T7). They use a copy of the test program, a loopback listener and the documentation address 192.0.2.1, so they cannot cut the PC's internet.
   - Live run, to do with the owner: a session with the block on. On the development PC it cuts VS Code and the Claude client.
 - **Consequences:**
   - The list before Start is the user's check. A game that is not in the game list shows up there and can be kept online with one click.
@@ -745,5 +745,10 @@ Record decisions here before implementation hardens them into code. Each entry s
   - **App updaters lose the internet** for the session, by file name, whoever runs them, services included: Edge, Brave and Google's updaters, Office Click-to-Run, Adobe, Mozilla's maintenance service, Java, Squirrel's `Update.exe` and `updater.exe`, and the HidHide and ViGEm updaters. Updaters that run as services are blocked at Start, from the services' image paths, before they run; the others when they start, within 2 seconds. Without the network an updater cannot download, so it installs nothing. The user's keep-online list can keep any of them online.
   - **Nothing else changes.** No service is stopped or disabled (D7), no scheduled task is touched, and nothing persists past the session except what the journal puts back.
 - **Not covered:** Store app updates. They download through Windows services (`InstallService`, Delivery Optimization) that share a host process with others, so no rule can name them, and the policy that should stop them is not respected on Home. The Delivery Optimization cap (D5) is still the way to limit them. An update that is already installing finishes. Defender's definition updates come through Windows Update and wait for the session to end.
-- **To verify live:** that Windows Update honours the pause written by the service (the Settings page should say "Updates paused until"); that the restore puts the owner's old values back; that the updater blocks stop Edge Update and Office from downloading.
+- **Tested live** on 13 December 2026, installed service, a session with only this option on:
+  - The six values were written with a 12-hour pause, journal first. Windows Update took the pause: its own state (`UpdatePolicy\Settings`) moved to the session's start time, and Settings showed "Updates paused until 12/13/2026".
+  - Four updater files were blocked at Start before any ran: `braveupdate.exe`, `microsoftedgeupdate.exe`, `officeclicktorun.exe` and Google's `updater.exe`.
+  - Stop put back the owner's values of 30 November exactly and removed every rule; Windows listed none afterwards.
+  - Windows keeps its own "paused" state until it next reads the values, when Settings opens or at its next scan. The values it reads then say the pause ended on 7 December, so updates resume.
+  - Not tested yet: that a blocked updater cannot download while one runs.
 - **Consequences:** security updates wait until the session ends, at most 12 hours after a crash. The toggle text says so.

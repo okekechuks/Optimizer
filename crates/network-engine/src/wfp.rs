@@ -1172,6 +1172,7 @@ mod tests {
                 std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3));
             let outcome = match result {
                 Ok(_) => "ok".to_owned(),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timed out".to_owned(),
                 Err(e) => format!("refused {}", e.raw_os_error().unwrap_or(-1)),
             };
             println!("{CONNECT_MARK} {target} {outcome}");
@@ -1441,11 +1442,13 @@ mod tests {
         list.iter()
             .map(|target| {
                 let prefix = format!("{CONNECT_MARK} {target} ");
+                // The first result shares its line with the test harness's
+                // "test ... " text.
                 text.lines()
                     .find_map(|l| {
                         l.trim_end()
-                            .strip_prefix(prefix.as_str())
-                            .map(str::to_owned)
+                            .split_once(prefix.as_str())
+                            .map(|(_, outcome)| outcome.to_owned())
                     })
                     .unwrap_or_else(|| panic!("no result for {target}: {text}"))
             })
