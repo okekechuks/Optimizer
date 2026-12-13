@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 game-detection = { path = "../game-detection" }
+network-engine = { path = "../network-engine" }
 optimizer-core = { path = "../optimizer-core" }
 process-engine = { path = "../process-engine" }
 serde ={ version = "1", features = ["derive"] }

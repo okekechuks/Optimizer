@@ -8,6 +8,7 @@
 
 mod file_dialog;
 mod foreground;
+mod gpu;
 mod service_client;
 mod settings;
 mod single_instance;
@@ -24,7 +25,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use optimizer_core::protocol::{Command, GAME_EXIT_GRACE_SECS};
-use slint::{CloseRequestResponse, ComponentHandle};
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
 
@@ -64,17 +65,73 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Session control: requests go to the service; state comes back from it.
     let client = Rc::new(service_client::ServiceClient::spawn(ui.as_weak())?);
     foreground::init(client.downgrade());
+    show_keep_online(&ui, &settings.borrow().keep_online);
     ui.on_start_requested({
         let client = client.clone();
+        let settings = settings.clone();
         let ui = ui.as_weak();
         move || {
-            // The session uses the options as they are when Start is pressed.
             let Some(ui) = ui.upgrade() else { return };
-            client.send(Command::StartSession {
-                throttle_background: ui.get_bg_ecoqos_apps(),
-                high_performance_power: ui.get_hw_high_perf_power(),
-            })
+            if ui.get_net_isolate_game() {
+                // The user sees what loses the internet before Start (D3).
+                ui.set_net_preview(ModelRc::default());
+                ui.set_net_preview_more(0);
+                ui.set_net_note("".into());
+                ui.set_net_preview_loading(true);
+                ui.set_net_panel(1);
+                client.send(Command::PreviewNetwork {
+                    keep_online: settings.borrow().keep_online.clone(),
+                });
+            } else {
+                client.send(start_command(&ui, &settings.borrow()));
+            }
         }
+    });
+    ui.on_start_confirmed({
+        let client = client.clone();
+        let settings = settings.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            client.send(start_command(&ui, &settings.borrow()));
+        }
+    });
+    ui.on_keep_online_requested({
+        let client = client.clone();
+        let settings = settings.clone();
+        let ui = ui.as_weak();
+        move |name| {
+            let Some(ui) = ui.upgrade() else { return };
+            let mut settings = settings.borrow_mut();
+            settings.keep(&name);
+            ui.set_net_note(save_note(&settings).into());
+            show_keep_online(&ui, &settings.keep_online);
+            if ui.get_net_panel() == 1 {
+                ui.set_net_preview_loading(true);
+                client.send(Command::PreviewNetwork {
+                    keep_online: settings.keep_online.clone(),
+                });
+            } else if ui.get_net_blocking() {
+                client.send(Command::KeepOnline {
+                    executable: name.into(),
+                });
+            }
+        }
+    });
+    ui.on_remove_keep_online({
+        let settings = settings.clone();
+        let ui = ui.as_weak();
+        move |name| {
+            let Some(ui) = ui.upgrade() else { return };
+            let mut settings = settings.borrow_mut();
+            settings.forget(&name);
+            ui.set_settings_error(save_note(&settings).into());
+            show_keep_online(&ui, &settings.keep_online);
+        }
+    });
+    ui.on_release_network_requested({
+        let client = client.clone();
+        move || client.send(Command::ReleaseNetwork)
     });
     ui.on_stop_requested({
         let client = client.clone();
@@ -181,6 +238,39 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+/// Start with the options as they are now: the session runs with them.
+fn start_command(ui: &MainWindow, settings: &settings::UiSettings) -> Command {
+    let block_network = ui.get_net_isolate_game();
+    let hold_updates = ui.get_bg_pause_updates();
+    Command::StartSession {
+        throttle_background: ui.get_bg_ecoqos_apps(),
+        high_performance_power: ui.get_hw_high_perf_power(),
+        block_network,
+        // The user's list also keeps an updater online (ADR-041).
+        keep_online: if block_network || hold_updates {
+            settings.keep_online.clone()
+        } else {
+            Vec::new()
+        },
+        hold_updates,
+    }
+}
+
+/// Saves the settings; the text to show if that failed, else nothing.
+fn save_note(settings: &settings::UiSettings) -> String {
+    match settings::save(settings) {
+        Ok(()) => String::new(),
+        Err(err) => format!(
+            "The keep-online list applies now but could not be saved, so it resets on restart: {err}"
+        ),
+    }
+}
+
+fn show_keep_online(ui: &MainWindow, names: &[String]) {
+    let rows: Vec<SharedString> = names.iter().map(|n| n.as_str().into()).collect();
+    ui.set_keep_online(ModelRc::new(VecModel::from(rows)));
 }
 
 /// The request for a chosen program: its file name, and its file stem as the

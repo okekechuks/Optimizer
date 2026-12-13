@@ -691,3 +691,59 @@ Record decisions here before implementation hardens them into code. Each entry s
   - The user's own tools lose network access during a session, as ADR-031 says. On the development PC that includes the editor and the Claude client, so blocking is tested only on test programs until the owner agrees to a real run.
   - A game that is not in the game list loses network access. The list before Start (GO-044) has to make that plain.
   - A file name that contains `setup` or `installer` keeps any program online. That is the safe way to be wrong for this purpose.
+
+## ADR-039 — How a session blocks the network (GO-044 to GO-047, protocol 9)
+
+- **Status:** Implemented. Unit tests pass. The elevated engine tests and a live run on the development PC are still to do (see Tested).
+- **Date:** 12 December 2026
+- **Context:** ADR-038 works out which program files keep network access. This ADR records how the service applies that plan during a session, how the user sees and changes it, and how it is undone. It follows ADR-031 and the owner's answers D1 to D7.
+- **Decision:**
+  - **Off unless the user turns it on.** "Game-only internet isolation" is off by default (ADR-011). When it is on, Start first asks the service for a preview and shows the programs that would lose the internet (D3). Nothing is blocked until the user confirms.
+  - **One pair of rules per blocked file.** Each blocked program file gets one Block at the IPv4 connect layer and one at the IPv6 connect layer, added together or not at all. A rule names the file by its native path (`\Device\HarddiskVolume3\...`), the form the process list gives, so the service does not have to open the file. The app ID is the lowercase path; a unit test shows it equals what Windows makes for the same file.
+  - **Only connections that leave the PC.** Each rule also requires that the connection is not to a loopback address or to one of this PC's own addresses. A program still reaches its own helpers on the PC.
+  - **New programs within 2 seconds.** While the session follows processes, the service brings the rules in line every 2 seconds. A program that starts in between may connect out for up to that long. A file that a protected process starts to run, such as a program the game started, gets its block lifted then.
+  - **Blocked stays blocked.** A blocked file stays blocked after its program exits, until the session ends, so restarting a program does not get it through.
+  - **Keep online with one click (D3, D6).** The preview and the in-session list have a Keep online button for each program. It saves the name in the UI's settings (`ui-settings.json`) and, during a session, lifts the block at once. The service checks every name: a bare `.exe` file name, at most 128 names.
+  - **Restore network (GO-046).** One button lifts every rule of the session and blocks nothing more in it. The rest of the session goes on. Stop does the same, first, before the journal restore.
+  - **No journal.** The rules live in the service's dynamic WFP session, so Windows removes them when the session closes, when the service stops and when it crashes (ADR-028). After every release the service asks Windows what is left. If a rule is still listed, or Windows cannot be asked, the status carries the `NetworkRulesLeft` issue and the UI says that restarting the PC removes it.
+  - **Failures are shown, not hidden.** If the WFP session cannot be opened, the network module is reported as failed and the session runs without it. A file that cannot be blocked is counted as failed and not tried again in the session.
+  - **The user's own Windows session only.** The service takes the user's session from the pipe client that sent Start. Without it, Start with the network block is refused.
+  - **Protocol 9.** `StartSession` gains `block_network` and `keep_online`. New commands: `PreviewNetwork`, answered with `NetworkPreview`; `KeepOnline`; `ReleaseNetwork`. The status gains `network`: the blocked file names, at most 128, how many more, and whether it was released. Lists are capped so every message stays inside the 64 KiB frame.
+- **Not done:** inbound connections are not blocked, only connections the program starts. A rule applies to every user who runs that file until rules are scoped to the user (review test T2). Packaged apps are matched by their file only (T6).
+- **Tested:**
+  - Unit tests: the service blocker with fake rules; the server's Start, Stop, Restore network, Keep online and preview with fake rules; the keep-online name checks; the settings file; the status text.
+  - Elevated engine tests, to run: a NotLoopback block leaves loopback alone and refuses a connection to 192.0.2.1 with WSAEACCES; a rule added later cuts a connection already open (review T4, claim c5); a Windows Firewall block is not undone by our Permit, and removing our rules leaves the firewall rule in place (GO-047, review T7). They use a copy of the test program, a loopback listener and the documentation address 192.0.2.1, so they cannot cut the PC's internet.
+  - Live run, to do with the owner: a session with the block on. On the development PC it cuts VS Code and the Claude client.
+- **Consequences:**
+  - The list before Start is the user's check. A game that is not in the game list shows up there and can be kept online with one click.
+  - Removing a name from the keep-online list takes effect at the next Start.
+
+## ADR-040 — Telemetry sources and what is not shown (GO-050 to GO-057)
+
+- **Status:** Implemented in the UI. CPU temperature, RAM temperature and the vendor APIs are recommendations for the owner (GO-052, GO-055, GO-057). Overhead measured on 13 December 2026 with the GPU idle: opening the GPU sources took 355 ms once, then each sample took 2.7 ms on average and 3 ms at worst, with 3.1 ms of CPU time. At one sample every 2 seconds that is about 0.15% of one core. The check against Task Manager under load is still to do.
+- **Date:** 12 December 2026
+- **Context:** The home page shows CPU, GPU and RAM tiles. UI_SPEC §2.3 and ADR-013 forbid made-up values: a figure the PC does not give is shown as unavailable. The UI runs as the signed-in user, so every source must work without administrator rights, and this product installs no driver (OPTIMIZATION_SAFETY).
+- **Decision:**
+  - **RAM (GO-050):** used is total minus available, from `GlobalMemoryStatusEx`, shown in GB of 1024³ bytes with the percent. A failed read shows N/A.
+  - **CPU usage (GO-051):** the change of `GetSystemTimes` between two samples. The first sample shows "Measuring…".
+  - **GPU (GO-053):** DXGI lists the hardware adapters; the one with the most dedicated memory is shown, which is the discrete GPU of a laptop with two. Usage comes from the "GPU Engine" performance counters, as in Task Manager: each engine's use summed over processes, and the busiest engine.
+  - **GPU temperature (GO-054):** the graphics kernel's adapter performance data (`D3DKMTQueryAdapterInfo`). If the driver reports no temperature sensor, none is shown. It is asked only while the GPU shows activity, so that the tile never wakes a sleeping laptop GPU; while idle the tile says "Idle".
+  - **CPU temperature (GO-052), recommendation: not shown.** Windows has no user-mode source for the CPU's own sensor. Reading it needs a kernel driver, and the usual ones are on Microsoft's vulnerable-driver blocklist and are flagged by anti-cheat. The ACPI thermal zones that WMI and the "Thermal Zone Information" counters give are board sensors, often fixed, and not the CPU. The tile keeps showing N/A for the temperature, with the CPU's usage.
+  - **RAM temperature (GO-055), recommendation: not shown.** Module sensors are read over the SMBus, which needs a kernel driver too. ADR-013 allows it only with a reliable sensor, so no RAM temperature is offered.
+  - **Sampling (GO-056):** a 2 s timer runs only while the window is shown. The GPU counters and the adapter are opened once. An ignored test (`telemetry::tests::sampling_cost`) measures the cost of a sample.
+  - **Vendor APIs (GO-057), recommendation: not in v1.** The kernel's data gives the GPU temperature without NVIDIA's or AMD's libraries, so v1 needs neither their licences nor their packaging. A later version can revisit this for figures the kernel does not give, such as hot-spot temperature.
+- **Not verified yet:** that the GPU temperature matches Task Manager on the development PC; that asking it only while active keeps a laptop's discrete GPU asleep; the cost of a sample.
+- **Consequences:** the CPU and RAM temperatures are not shown, and the CPU tile keeps "N/A" for its temperature. If the owner wants them, it takes a kernel driver, which this ADR advises against.
+
+## ADR-041 — Hold Windows and app updates during a session
+
+- **Status:** Decided by the product owner (13 December 2026): no update the user did not start may run during play, from Windows or from any app Windows does not need. The design below is Claude's; D7 (no service is stopped) still holds. Implemented; unit tests pass (13 December 2026). Not run live yet.
+- **Date:** 13 December 2026
+- **Context:** During an Apex match on 13 December, Windows Update (`MoUsoCoreWorker`, `wuauserv`) and Store installs (`AppXSvc`, `ClipSVC`, `StateRepository`) used CPU while memory was nearly full, and the owner had input delay. Their own pause in Settings had run out on 7 December. Store auto-updates were already off by policy (`AutoDownload` = 2), yet Store installs ran: on Windows 11 Home that policy is not respected. D5 (ADR-031) only capped update traffic. The toggle "Limit Windows & app updates" was not wired.
+- **Decision:** one session option, "Hold Windows & app updates", on by default at the owner's request.
+  - **Windows Update is paused** the way the Settings app pauses it: the six `Pause...` values under `HKLM\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings`. Through `operation::apply`, so the values as they were go in the journal first and are written back at Stop, after a crash and at the next start. The pause ends on its own after 12 hours, so a service that never comes back cannot hold updates for long. A longer pause of the user's is left alone. If the user changes the pause meanwhile, restore leaves their choice.
+  - **App updaters lose the internet** for the session, by file name, whoever runs them, services included: Edge, Brave and Google's updaters, Office Click-to-Run, Adobe, Mozilla's maintenance service, Java, Squirrel's `Update.exe` and `updater.exe`, and the HidHide and ViGEm updaters. Updaters that run as services are blocked at Start, from the services' image paths, before they run; the others when they start, within 2 seconds. Without the network an updater cannot download, so it installs nothing. The user's keep-online list can keep any of them online.
+  - **Nothing else changes.** No service is stopped or disabled (D7), no scheduled task is touched, and nothing persists past the session except what the journal puts back.
+- **Not covered:** Store app updates. They download through Windows services (`InstallService`, Delivery Optimization) that share a host process with others, so no rule can name them, and the policy that should stop them is not respected on Home. The Delivery Optimization cap (D5) is still the way to limit them. An update that is already installing finishes. Defender's definition updates come through Windows Update and wait for the session to end.
+- **To verify live:** that Windows Update honours the pause written by the service (the Settings page should say "Updates paused until"); that the restore puts the owner's old values back; that the updater blocks stop Edge Update and Office from downloading.
+- **Consequences:** security updates wait until the session ends, at most 12 hours after a crash. The toggle text says so.

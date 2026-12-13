@@ -1,14 +1,16 @@
 //! Live CPU / GPU / RAM figures for the home-page strip.
 //!
-//! Real values only: CPU usage (GetSystemTimes) and RAM (GlobalMemoryStatusEx).
-//! Temperatures and GPU usage need dedicated providers (GO-052/053/054) and
-//! show as unavailable until then. Sampling is driven by a UI timer that
-//! runs only while the window is shown.
+//! Real values only: CPU usage (GetSystemTimes), RAM (GlobalMemoryStatusEx),
+//! and GPU usage and temperature (`gpu`, GO-053, GO-054). The CPU's
+//! temperature has no source that works without a driver of our own, so it
+//! shows as unavailable (GO-052). Sampling is driven by a UI timer that runs
+//! only while the window is shown.
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use crate::gpu;
 use crate::{MetricView, SystemStats};
 
 const UNAVAILABLE: &str = "N/A";
@@ -90,11 +92,15 @@ fn usage_metric(value: String, sub: &str, usage: Option<u8>, missing: &str) -> M
 
 pub struct Sampler {
     last_cpu: Option<CpuTimes>,
+    gpu: gpu::Sampler,
 }
 
 impl Sampler {
     pub fn new() -> Self {
-        Self { last_cpu: None }
+        Self {
+            last_cpu: None,
+            gpu: gpu::Sampler::new(),
+        }
     }
 
     pub fn sample(&mut self) -> SystemStats {
@@ -121,13 +127,30 @@ impl Sampler {
         };
 
         SystemStats {
-            // Temperature provider not implemented yet (GO-052).
+            // No CPU temperature source without a driver of our own (GO-052).
             cpu: usage_metric(UNAVAILABLE.into(), "Temp", cpu_usage, cpu_missing),
-            // GPU providers not implemented yet (GO-053/GO-054).
-            gpu: usage_metric(UNAVAILABLE.into(), "Temp", None, "Not available yet"),
+            gpu: gpu_metric(&self.gpu.sample()),
             ram,
         }
     }
+}
+
+/// The GPU tile: its temperature, or why there is none, and its usage.
+pub fn gpu_metric(reading: &gpu::Reading) -> MetricView {
+    let missing = if reading.name.is_none() {
+        "No GPU found"
+    } else if reading.usage_unavailable {
+        "Usage unavailable"
+    } else {
+        "Measuring…"
+    };
+    let (value, sub) = match (reading.temperature, reading.idle) {
+        (Some(t), _) => (format!("{t:.0}°C"), "Temp"),
+        // Not asked, so as not to wake a sleeping laptop GPU.
+        (None, true) => ("Idle".to_owned(), ""),
+        (None, false) => (UNAVAILABLE.to_owned(), "Temp"),
+    };
+    usage_metric(value, sub, reading.usage, missing)
 }
 
 #[cfg(test)]
@@ -162,6 +185,79 @@ mod tests {
     #[test]
     fn cpu_usage_rejects_counters_going_backwards() {
         assert_eq!(cpu_usage_percent(times(10, 20, 30), times(5, 20, 30)), None);
+    }
+
+    /// GO-056: what one sample of the strip costs on this PC. Run by hand:
+    /// `cargo test -p optimizer-ui sampling_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures the live system"]
+    fn sampling_cost() {
+        let started = std::time::Instant::now();
+        let mut sampler = Sampler::new();
+        let opened = started.elapsed();
+        sampler.sample();
+        let rounds = 20;
+        let mut worst = std::time::Duration::ZERO;
+        let cpu_before = process_cpu();
+        let wall = std::time::Instant::now();
+        for _ in 0..rounds {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let one = std::time::Instant::now();
+            let stats = sampler.sample();
+            worst = worst.max(one.elapsed());
+            assert!(stats.cpu.usage >= -1 && stats.cpu.usage <= 100);
+        }
+        let cpu = process_cpu().saturating_sub(cpu_before);
+        let slept = std::time::Duration::from_millis(250) * rounds;
+        let busy = wall.elapsed().saturating_sub(slept);
+        println!(
+            "opening {} ms; per sample {:.1} ms on average, {} ms at worst; \
+             CPU time per sample {:.1} ms; last GPU tile: {:?}",
+            opened.as_millis(),
+            busy.as_secs_f64() * 1000.0 / f64::from(rounds),
+            worst.as_millis(),
+            cpu.as_secs_f64() * 1000.0 / f64::from(rounds),
+            sampler.sample().gpu
+        );
+    }
+
+    /// CPU time this process has used, kernel and user.
+    fn process_cpu() -> std::time::Duration {
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let (mut a, mut b, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        // SAFETY: the pseudo-handle of this process; writes four FILETIMEs.
+        let _ =
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user) };
+        std::time::Duration::from_nanos((filetime_u64(kernel) + filetime_u64(user)) * 100)
+    }
+
+    #[test]
+    fn the_gpu_tile_shows_only_what_was_read() {
+        let mut reading = gpu::Reading::default();
+        let tile = gpu_metric(&reading);
+        assert_eq!((tile.value.as_str(), tile.usage), ("N/A", -1));
+        assert_eq!(tile.usage_text.as_str(), "No GPU found");
+
+        reading.name = Some("GPU".into());
+        assert_eq!(gpu_metric(&reading).usage_text.as_str(), "Measuring…");
+        reading.usage = Some(0);
+        reading.idle = true;
+        let tile = gpu_metric(&reading);
+        assert_eq!((tile.value.as_str(), tile.usage), ("Idle", 0));
+        reading.usage = Some(42);
+        reading.idle = false;
+        reading.temperature = Some(61.4);
+        let tile = gpu_metric(&reading);
+        assert_eq!(tile.value.as_str(), "61°C");
+        assert_eq!(tile.usage_text.as_str(), "42% usage");
+        // A driver without a temperature: no number is made up.
+        reading.temperature = None;
+        assert_eq!(gpu_metric(&reading).value.as_str(), "N/A");
     }
 
     #[test]

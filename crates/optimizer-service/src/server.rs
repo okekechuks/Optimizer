@@ -20,13 +20,15 @@ use game_detection::sys::{self, ProcessTrace, TraceEvent};
 use game_detection::{
     FollowedGame, ForegroundReport, GameFollower, ProcessKey, ProcessTracker, ProfileSet,
 };
+use network_engine::session::Release;
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
     AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, MAX_AUDIO_SESSIONS, ModuleId,
-    ModuleReport, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage,
-    ServiceIssue, ServiceStatus, SessionGame,
+    ModuleReport, NetworkStatus, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request,
+    ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
 };
 use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
+use process_engine::network::{KeepOnline, Scope, check_file_name};
 use process_engine::{AudioSessions, AudioState, Context, Foreground};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -39,12 +41,14 @@ use crate::ecoqos::ProcessEcoQos;
 use crate::games::GameStore;
 use crate::journal::{self, Journal, JournalStats, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
+use crate::network::{self, Blocker, OpenRules, SessionRules};
 use crate::operation::ApplyOutcome;
 use crate::operation::OperationRestorer;
 use crate::os_check;
 use crate::power::{self, PowerScheme};
 use crate::priority::ProcessPriority;
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
+use crate::updates::{self, WindowsUpdatePause};
 
 /// How long a session's game may be gone before the session is restored.
 /// Covers games that restart themselves or hand over between executables.
@@ -61,6 +65,10 @@ const BACKGROUND_RETRY: Duration = Duration::from_secs(30);
 /// The UI sends one every 2 s (`optimizer-ui` `AUDIO_REPORT_INTERVAL`), so
 /// this allows two to go missing.
 const AUDIO_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
+/// How often a session that blocks the network brings its rules in line
+/// with the processes running (GO-044). A program started in between may
+/// reach the internet for up to this long.
+const NETWORK_INTERVAL: Duration = Duration::from_secs(2);
 /// How long shutdown waits for a start or stop in progress to finish.
 /// Within the 30 s pre-shutdown timeout set by the installer.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
@@ -104,6 +112,12 @@ struct Shared {
     /// change can be made after the restore has run. Never taken while
     /// holding `core` or `games`.
     applying: Mutex<Option<u64>>,
+    /// The network block of the current session, if it blocks the network
+    /// (GO-044). Never taken while holding `core`, `games` or `journal`, and
+    /// takes none of them itself.
+    network: Mutex<Option<NetworkBlock>>,
+    /// Opens the WFP rules of a session; a fake in tests.
+    open_network: OpenRules,
     /// Whether the journal could be opened. Fixed at startup, so Start can
     /// check it without waiting for a restore that holds the lock. An
     /// unusable journal is only looked at again when the service restarts.
@@ -133,6 +147,17 @@ struct Core {
     background: Option<background::Results>,
     /// What the power-plan switch did; `None` when not turned on.
     power: Option<ModuleReport>,
+    /// What the Windows Update pause did; `None` when not turned on.
+    updates: Option<ModuleReport>,
+    /// What the network block did, and what it blocks now; `None` when not
+    /// turned on. The status is `None` when the block could not start.
+    network: Option<(ModuleReport, Option<NetworkStatus>)>,
+}
+
+/// A session's network block.
+struct NetworkBlock {
+    session_id: u64,
+    blocker: Blocker<SessionRules>,
 }
 
 struct Tracing {
@@ -334,6 +359,8 @@ impl Shared {
             closing: false,
             background: None,
             power: None,
+            updates: None,
+            network: None,
         };
         let (status_tx, _) = watch::channel(ServiceStatus::idle(os_supported));
         let (games_tx, _) = watch::channel(games.summaries());
@@ -342,6 +369,8 @@ impl Shared {
             games: Mutex::new(games),
             journal: Mutex::new(journal),
             applying: Mutex::new(None),
+            network: Mutex::new(None),
+            open_network: network::open_wfp(),
             journal_usable,
             restorers,
             os_supported,
@@ -369,10 +398,13 @@ impl Shared {
                 .unwrap_or_default()
                 .into_iter()
                 .chain(core.power.clone())
+                .chain(core.updates.clone())
+                .chain(core.network.as_ref().map(|(report, _)| report.clone()))
                 .collect(),
             game: core.game.clone(),
             issues: core.issues.iter().copied().collect(),
             choosing_game: core.choosing_game,
+            network: core.network.as_ref().and_then(|(_, status)| status.clone()),
         }
     }
 
@@ -389,8 +421,38 @@ impl Shared {
             Command::StartSession {
                 throttle_background,
                 high_performance_power,
-            } => self.start(*throttle_background, *high_performance_power),
+                block_network,
+                keep_online,
+                hold_updates,
+            } => {
+                let network = if *block_network {
+                    match network_request(client, keep_online) {
+                        Ok((keep, user_session)) => Some((keep, user_session, Scope::Everything)),
+                        Err(reason) => return Outcome::Rejected(reason),
+                    }
+                } else if *hold_updates {
+                    // Updaters are blocked by name, whoever runs them, so
+                    // the user's session is not needed.
+                    match KeepOnline::with_names(keep_online) {
+                        Ok(keep) => {
+                            Some((keep, client.session_id.unwrap_or(0), Scope::UpdatersOnly))
+                        }
+                        Err(why) => return Outcome::Rejected(RejectReason::Invalid(why)),
+                    }
+                } else {
+                    None
+                };
+                self.start(
+                    *throttle_background,
+                    *high_performance_power,
+                    network,
+                    *hold_updates,
+                )
+            }
             Command::StopSession => self.stop(None, "requested"),
+            Command::PreviewNetwork { keep_online } => self.preview_network(client, keep_online),
+            Command::KeepOnline { executable } => self.keep_online(executable),
+            Command::ReleaseNetwork => self.release_network(),
             Command::AddGame {
                 display_name,
                 executable,
@@ -491,7 +553,17 @@ impl Shared {
         }
     }
 
-    fn start(self: &Arc<Self>, throttle_background: bool, high_performance_power: bool) -> Outcome {
+    /// Starts a session. `network` is the keep-online list, the user's
+    /// Windows session and what to block, when the user turned the network
+    /// block or the update hold on. `hold_updates` also pauses Windows
+    /// Update (ADR-041).
+    fn start(
+        self: &Arc<Self>,
+        throttle_background: bool,
+        high_performance_power: bool,
+        network: Option<(KeepOnline, u32, Scope)>,
+        hold_updates: bool,
+    ) -> Outcome {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
         }
@@ -545,12 +617,44 @@ impl Shared {
             }
             outcome
         });
+        // Windows Update's pause is one machine-wide change too (ADR-041).
+        let updates = hold_updates.then(|| {
+            let mut journal = lock(&self.journal);
+            let outcome = updates::hold(&mut journal, session_id);
+            if let Err(err) = journal.flush() {
+                log_warn!("session {session_id}: the update pause's mark was not saved: {err}");
+            }
+            outcome
+        });
         // A change that failed and could not be put back needs Restore.
-        let all_applied = !matches!(power, Some(ApplyOutcome::NeedsRestore { .. }));
+        let all_applied = ![&power, &updates]
+            .iter()
+            .any(|o| matches!(o, Some(ApplyOutcome::NeedsRestore { .. })));
+        // The network block needs no journal: its rules end with the WFP
+        // session, whatever happens to the service (ADR-028).
+        let block_network = network.is_some();
+        let network = network.map(|(keep, user_session, scope)| {
+            let tracker = match &started {
+                Ok(Some((_, follow))) => Some(follow.tracker.clone()),
+                _ => snapshot_tracker(session_id),
+            };
+            self.start_network(
+                session_id,
+                keep,
+                user_session,
+                scope,
+                hold_updates,
+                tracker.as_ref(),
+            )
+        });
 
         let mut core = self.lock();
         core.background = throttle_background.then(background::Results::default);
         core.power = power.as_ref().map(power_report);
+        core.updates = updates
+            .as_ref()
+            .map(|o| outcome_report(ModuleId::WindowsUpdate, o));
+        core.network = network;
         core.game = follower.game().map(session_game);
         core.choosing_game = follower.choosing();
         let follow = match started {
@@ -585,9 +689,196 @@ impl Shared {
                 follower,
                 follow,
                 throttle_background,
+                block_network,
             ));
+        } else if block_network {
+            log_warn!(
+                "session {session_id}: network: programs started from now on are not blocked, \
+                 because this session cannot follow processes"
+            );
         }
         Outcome::Accepted
+    }
+
+    /// Opens the session's WFP rules and blocks what the plan blocks among
+    /// the processes in `tracker`. Returns what to show; a failure to open
+    /// is a failed module, and the session goes on without the block.
+    fn start_network(
+        &self,
+        session_id: u64,
+        keep: KeepOnline,
+        user_session: u32,
+        scope: Scope,
+        hold_updates: bool,
+        tracker: Option<&ProcessTracker>,
+    ) -> (ModuleReport, Option<NetworkStatus>) {
+        let failed = || ModuleReport::from_counts(ModuleId::NetworkBlocklist, 0, 0, 1);
+        let rules = match (self.open_network)() {
+            Ok(rules) => rules,
+            Err(problem) => {
+                log_warn!("session {session_id}: network: cannot block: {problem}");
+                return (failed(), None);
+            }
+        };
+        let mut blocker = Blocker::new(rules, keep, user_session, scope);
+        let added = blocker.keep_list_len();
+        // Updaters that services start later lose the internet now
+        // (ADR-041).
+        if hold_updates {
+            blocker.block_images(session_id, &network::updater_services());
+        }
+        if let Some(tracker) = tracker {
+            let profiles = lock(&self.games).profiles().clone();
+            let started = Instant::now();
+            blocker.update(session_id, tracker, &profiles, process_engine::probe);
+            log_info!(
+                "session {session_id}: network: blocking started with {added} program(s) on \
+                 the keep-online list; took {} ms",
+                started.elapsed().as_millis()
+            );
+        }
+        let shown = (blocker.report(), Some(blocker.status()));
+        *lock(&self.network) = Some(NetworkBlock {
+            session_id,
+            blocker,
+        });
+        shown
+    }
+
+    /// Brings the session's network rules in line with `tracker`, from the
+    /// follow task.
+    fn update_network(&self, session_id: u64, tracker: &ProcessTracker, profiles: &ProfileSet) {
+        let shown = {
+            let mut network = lock(&self.network);
+            let Some(block) = network.as_mut().filter(|b| b.session_id == session_id) else {
+                return;
+            };
+            if !block
+                .blocker
+                .update(session_id, tracker, profiles, process_engine::probe)
+            {
+                return;
+            }
+            (block.blocker.report(), Some(block.blocker.status()))
+        };
+        let mut core = self.lock();
+        if core.follows(session_id) {
+            core.network = Some(shown);
+            self.publish(&core);
+        }
+    }
+
+    /// What a network block started now would cut (D3). Changes nothing.
+    fn preview_network(&self, client: Client, keep_online: &[String]) -> Outcome {
+        let (keep, user_session) = match network_request(client, keep_online) {
+            Ok(network) => network,
+            Err(reason) => return Outcome::Rejected(reason),
+        };
+        let tracker = match sys::snapshot() {
+            Ok(snapshot) => {
+                let mut tracker = ProcessTracker::new();
+                tracker.reconcile(snapshot);
+                tracker
+            }
+            Err(err) => {
+                return Outcome::Rejected(RejectReason::Invalid(format!(
+                    "The list of running programs could not be read: {err}"
+                )));
+            }
+        };
+        let profiles = lock(&self.games).profiles().clone();
+        let preview = network::preview(
+            &tracker,
+            &profiles,
+            user_session,
+            &keep,
+            process_engine::probe,
+        );
+        Outcome::NetworkPreview(preview)
+    }
+
+    /// Gives a program back its network access for the rest of the session
+    /// (D3, D6). No change without a network block.
+    fn keep_online(&self, executable: &str) -> Outcome {
+        let name = match check_file_name(executable) {
+            Ok(name) => name,
+            Err(why) => return Outcome::Rejected(RejectReason::Invalid(why)),
+        };
+        let (result, shown) = {
+            let mut network = lock(&self.network);
+            let Some(block) = network.as_mut() else {
+                return Outcome::NoChange;
+            };
+            let result = block.blocker.keep_online(block.session_id, &name);
+            (
+                result,
+                (
+                    block.blocker.report(),
+                    Some(block.blocker.status()),
+                    block.session_id,
+                ),
+            )
+        };
+        self.show_network(shown);
+        match result {
+            Ok(true) => Outcome::Accepted,
+            Ok(false) => Outcome::NoChange,
+            Err(why) => Outcome::Rejected(RejectReason::Invalid(why)),
+        }
+    }
+
+    /// Lifts every network rule of the session now (GO-046). The session
+    /// goes on without the block.
+    fn release_network(&self) -> Outcome {
+        let (release, shown) = {
+            let mut network = lock(&self.network);
+            let Some(block) = network.as_mut() else {
+                return Outcome::NoChange;
+            };
+            let release = block.blocker.release(block.session_id);
+            (
+                release,
+                (
+                    block.blocker.report(),
+                    Some(block.blocker.status()),
+                    block.session_id,
+                ),
+            )
+        };
+        let Some(release) = release else {
+            return Outcome::NoChange;
+        };
+        self.note_release(&release);
+        self.show_network(shown);
+        Outcome::Accepted
+    }
+
+    /// Puts a network status in the published status, if its session is
+    /// still the current one.
+    fn show_network(
+        &self,
+        (report, status, session_id): (ModuleReport, Option<NetworkStatus>, u64),
+    ) {
+        let mut core = self.lock();
+        if core.machine.session_id() == Some(session_id) && core.network.is_some() {
+            core.network = Some((report, status));
+            self.publish(&core);
+        }
+    }
+
+    /// Raises or clears `NetworkRulesLeft` after the rules were given up.
+    fn note_release(&self, release: &Release) {
+        let mut core = self.lock();
+        let changed = match release {
+            Release::Released => core.issues.remove(&ServiceIssue::NetworkRulesLeft),
+            Release::Left(_) | Release::Unverified(_) => {
+                log_error!("network: {}", network::describe(release));
+                core.issues.insert(ServiceIssue::NetworkRulesLeft)
+            }
+        };
+        if changed {
+            self.publish(&core);
+        }
     }
 
     /// Starts ETW and takes the first snapshot. `Ok(None)` when tracing is
@@ -664,6 +955,15 @@ impl Shared {
         // fully stopped before a new session can start one with the same
         // name. Dropping it also ends the follow task.
         drop(tracing);
+        // The network comes back first: it takes one call, and the user
+        // waits for it most. A follow task's update that is running finishes
+        // first, and later ones find nothing.
+        let network = lock(&self.network).take();
+        if let Some(mut block) = network
+            && let Some(release) = block.blocker.stop(session_id)
+        {
+            self.note_release(&release);
+        }
         // Closing the gate waits for a background pass that is applying, so
         // the restore below sees every change it made.
         *lock(&self.applying) = None;
@@ -676,6 +976,8 @@ impl Shared {
         core.choosing_game = false;
         core.background = None;
         core.power = None;
+        core.updates = None;
+        core.network = None;
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
         if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
@@ -964,6 +1266,7 @@ async fn follow_game(
     mut follower: GameFollower,
     follow: Follow,
     throttle_background: bool,
+    block_network: bool,
 ) {
     let Follow {
         mut tracker,
@@ -990,6 +1293,10 @@ async fn follow_game(
     let mut poll = tokio::time::interval(POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     poll.tick().await; // the tracker was just filled from a snapshot
+    let mut network_tick = tokio::time::interval(NETWORK_INTERVAL);
+    network_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    network_tick.tick().await; // Start just blocked what runs
+    let mut next_network = Instant::now() + NETWORK_INTERVAL;
 
     loop {
         let deadline = follower.restore_deadline();
@@ -1018,6 +1325,7 @@ async fn follow_game(
                 }
             }
             _ = poll.tick(), if polling => poll_processes(&mut tracker, session_id),
+            _ = network_tick.tick(), if block_network => {}
             event = events.recv(), if !polling => match event {
                 Some(TraceEvent::Started(info)) => {
                     tracker.apply_start(info);
@@ -1070,6 +1378,20 @@ async fn follow_game(
                 follower.game().map(session_game),
                 follower.choosing(),
             );
+        }
+        // New programs lose the internet within `NETWORK_INTERVAL`. Process
+        // events come in bursts, so the rules are not brought in line on
+        // each one.
+        if block_network && !update.restore_due && Instant::now() >= next_network {
+            next_network = Instant::now() + NETWORK_INTERVAL;
+            let worker = shared.clone();
+            let tracker = tracker.clone();
+            let profiles = lock(&shared.games).profiles().clone();
+            // Probing processes and WFP calls block.
+            let _ = tokio::task::spawn_blocking(move || {
+                worker.update_network(session_id, &tracker, &profiles);
+            })
+            .await;
         }
         // The programs in use, from the latest reports whatever their age:
         // to put changes back, any sign of use is enough.
@@ -1215,6 +1537,39 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
+/// The keep-online list and the user's Windows session of a request that
+/// blocks or previews the network. The client's session, read from the pipe
+/// by the kernel, is the user's: only programs there are blocked.
+fn network_request(
+    client: Client,
+    keep_online: &[String],
+) -> Result<(KeepOnline, u32), RejectReason> {
+    let keep = KeepOnline::with_names(keep_online).map_err(RejectReason::Invalid)?;
+    let user_session = client.session_id.ok_or_else(|| {
+        RejectReason::Invalid(
+            "The service could not tell which Windows session you are signed in to, so it \
+             cannot tell your programs from others'."
+                .to_owned(),
+        )
+    })?;
+    Ok((keep, user_session))
+}
+
+/// A tracker filled from a fresh process list, when the session has none.
+fn snapshot_tracker(session_id: u64) -> Option<ProcessTracker> {
+    match sys::snapshot() {
+        Ok(snapshot) => {
+            let mut tracker = ProcessTracker::new();
+            tracker.reconcile(snapshot);
+            Some(tracker)
+        }
+        Err(err) => {
+            log_warn!("session {session_id}: reading the process list failed: {err}");
+            None
+        }
+    }
+}
+
 fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
     match sys::snapshot() {
         Ok(snapshot) => {
@@ -1235,12 +1590,17 @@ fn poll_processes(tracker: &mut ProcessTracker, session_id: u64) {
 
 /// The power-plan outcome as a module report.
 fn power_report(outcome: &ApplyOutcome) -> ModuleReport {
+    outcome_report(ModuleId::PowerScheme, outcome)
+}
+
+/// The outcome of one machine-wide change as a module report.
+fn outcome_report(module: ModuleId, outcome: &ApplyOutcome) -> ModuleReport {
     let (changed, skipped, failed) = match outcome {
         ApplyOutcome::Applied { .. } => (1, 0, 0),
         ApplyOutcome::Skipped(_) => (0, 1, 0),
         ApplyOutcome::Failed { .. } | ApplyOutcome::NeedsRestore { .. } => (0, 0, 1),
     };
-    ModuleReport::from_counts(ModuleId::PowerScheme, changed, skipped, failed)
+    ModuleReport::from_counts(module, changed, skipped, failed)
 }
 
 /// Everything left is a record no restorer here knows, so retrying cannot
@@ -1258,6 +1618,7 @@ pub fn restorers() -> Vec<Box<dyn Restorer>> {
         Box::new(OperationRestorer(ProcessPriority)),
         Box::new(OperationRestorer(ProcessEcoQos)),
         Box::new(OperationRestorer(PowerScheme)),
+        Box::new(OperationRestorer(WindowsUpdatePause)),
     ]
 }
 
@@ -1278,6 +1639,16 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
 
     if ProcessTrace::stop_leftover(config.trace_session) {
         log_info!("stopped a process trace left running by a previous instance");
+    }
+    // Network rules end with the WFP session that added them, so none should
+    // be here. One that is belongs to another running copy of the service.
+    match network_engine::wfp::inventory() {
+        Ok(inventory) if !inventory.is_empty() => log_warn!(
+            "WFP lists {} network rule(s) of this product from another running copy",
+            inventory.filters.len()
+        ),
+        Ok(_) => {}
+        Err(err) => log_warn!("could not list this product's network rules: {err}"),
     }
     let mut issues = BTreeSet::new();
     if config.data_dir.is_none() {
@@ -1801,7 +2172,232 @@ mod tests {
         Command::StartSession {
             throttle_background: false,
             high_performance_power: false,
+            block_network: false,
+            keep_online: Vec::new(),
+            hold_updates: false,
         }
+    }
+
+    fn start_blocking(keep_online: &[&str]) -> Command {
+        Command::StartSession {
+            throttle_background: false,
+            high_performance_power: false,
+            block_network: true,
+            keep_online: keep_online.iter().map(|s| (*s).to_owned()).collect(),
+            hold_updates: false,
+        }
+    }
+
+    /// What the fake network rules were asked to do.
+    #[derive(Default)]
+    struct NetLog {
+        opened: u32,
+        blocked: Vec<String>,
+        released: u32,
+        /// Opening fails with this.
+        refuse: Option<network_engine::session::Problem>,
+        /// Release reports rules left.
+        leave: bool,
+    }
+
+    struct FakeRules(Arc<Mutex<NetLog>>);
+
+    impl network::Rules for FakeRules {
+        type Rule = windows::core::GUID;
+
+        fn block(&mut self, image: &str) -> Result<Vec<Self::Rule>, String> {
+            lock(&self.0).blocked.push(image.to_owned());
+            Ok(vec![windows::core::GUID::zeroed()])
+        }
+
+        fn unblock(&mut self, _rules: &[Self::Rule]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release(&mut self) -> Release {
+            let mut log = lock(&self.0);
+            log.released += 1;
+            if log.leave {
+                Release::Left(network_engine::wfp::Inventory {
+                    registration: network_engine::wfp::Registration {
+                        provider: true,
+                        sublayer: false,
+                    },
+                    filters: Vec::new(),
+                })
+            } else {
+                Release::Released
+            }
+        }
+    }
+
+    fn shared_with_network() -> (Arc<Shared>, Arc<Mutex<NetLog>>) {
+        let (games, _) = GameStore::open(None);
+        let mut s = Shared::new(
+            true,
+            None,
+            games,
+            empty_journal(),
+            Vec::new(),
+            BTreeSet::new(),
+        );
+        let log = Arc::new(Mutex::new(NetLog::default()));
+        let opened = log.clone();
+        s.open_network = Box::new(move || {
+            let mut l = lock(&opened);
+            if let Some(problem) = l.refuse.clone() {
+                return Err(problem);
+            }
+            l.opened += 1;
+            Ok(Box::new(FakeRules(opened.clone())) as SessionRules)
+        });
+        (Arc::new(s), log)
+    }
+
+    #[test]
+    fn a_session_that_blocks_the_network_releases_it_at_stop() {
+        let (s, log) = shared_with_network();
+        assert_eq!(
+            s.handle_test(&request(start_blocking(&[]))),
+            Outcome::Accepted
+        );
+        let status = s.status_tx.borrow().clone();
+        let report = status
+            .modules
+            .iter()
+            .find(|m| m.module == ModuleId::NetworkBlocklist)
+            .expect("a network report");
+        assert_eq!(report.failed, 0);
+        assert!(!status.network.expect("a network status").released);
+        assert_eq!(lock(&log).opened, 1);
+        // Only native paths of this PC's programs are named.
+        let other: Vec<String> = lock(&log)
+            .blocked
+            .iter()
+            .filter(|i| !i.starts_with(r"\Device\"))
+            .cloned()
+            .collect();
+        assert!(other.is_empty(), "not native paths: {other:?}");
+
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(lock(&log).released, 1);
+        let status = s.status_tx.borrow().clone();
+        assert!(status.network.is_none());
+        assert!(status.modules.is_empty());
+        assert!(status.issues.is_empty());
+    }
+
+    #[test]
+    fn the_network_can_be_released_during_the_session_and_stop_does_not_repeat_it() {
+        let (s, log) = shared_with_network();
+        assert_eq!(
+            s.handle_test(&request(Command::ReleaseNetwork)),
+            Outcome::NoChange
+        );
+        s.handle_test(&request(start_blocking(&[])));
+        assert_eq!(
+            s.handle_test(&request(Command::ReleaseNetwork)),
+            Outcome::Accepted
+        );
+        assert!(s.status_tx.borrow().network.as_ref().unwrap().released);
+        assert_eq!(
+            s.handle_test(&request(Command::ReleaseNetwork)),
+            Outcome::NoChange
+        );
+        s.handle_test(&request(Command::StopSession));
+        assert_eq!(lock(&log).released, 1);
+    }
+
+    #[test]
+    fn rules_left_after_a_release_are_reported() {
+        let (s, log) = shared_with_network();
+        lock(&log).leave = true;
+        s.handle_test(&request(start_blocking(&[])));
+        s.handle_test(&request(Command::StopSession));
+        assert!(
+            s.status_tx
+                .borrow()
+                .issues
+                .contains(&ServiceIssue::NetworkRulesLeft)
+        );
+        // A clean release later clears it.
+        lock(&log).leave = false;
+        s.handle_test(&request(start_blocking(&[])));
+        s.handle_test(&request(Command::StopSession));
+        assert!(s.status_tx.borrow().issues.is_empty());
+    }
+
+    #[test]
+    fn a_network_block_that_cannot_start_is_a_failed_module_not_a_failed_session() {
+        let (s, log) = shared_with_network();
+        lock(&log).refuse = Some(network_engine::session::Problem::AccessDenied);
+        assert_eq!(
+            s.handle_test(&request(start_blocking(&[]))),
+            Outcome::Accepted
+        );
+        let status = s.status_tx.borrow().clone();
+        assert_eq!(status.state, SessionState::Active);
+        assert!(status.network.is_none());
+        assert_eq!(
+            status.modules,
+            [ModuleReport::from_counts(
+                ModuleId::NetworkBlocklist,
+                0,
+                0,
+                1
+            )]
+        );
+    }
+
+    #[test]
+    fn network_requests_are_checked_before_anything_starts() {
+        let (s, log) = shared_with_network();
+        let bad = s.handle_test(&request(start_blocking(&[r"C:\Apps\brave.exe"])));
+        assert!(matches!(bad, Outcome::Rejected(RejectReason::Invalid(_))));
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        assert_eq!(lock(&log).opened, 0);
+        // A client whose Windows session is unknown cannot ask for a block.
+        let unknown = Client {
+            id: 2,
+            session_id: None,
+        };
+        assert!(matches!(
+            s.handle(&request(start_blocking(&[])), unknown),
+            Outcome::Rejected(RejectReason::Invalid(_))
+        ));
+        let keep = Command::KeepOnline {
+            executable: "../code.exe".into(),
+        };
+        assert!(matches!(
+            s.handle_test(&request(keep)),
+            Outcome::Rejected(RejectReason::Invalid(_))
+        ));
+        let keep = Command::KeepOnline {
+            executable: "code.exe".into(),
+        };
+        // Without a network block there is nothing to lift.
+        assert_eq!(s.handle_test(&request(keep.clone())), Outcome::NoChange);
+        s.handle_test(&request(start_blocking(&[])));
+        assert_eq!(s.handle_test(&request(keep.clone())), Outcome::Accepted);
+        assert_eq!(s.handle_test(&request(keep)), Outcome::NoChange);
+    }
+
+    #[test]
+    fn a_preview_blocks_nothing() {
+        let (s, log) = shared_with_network();
+        let preview = Command::PreviewNetwork {
+            keep_online: vec!["code.exe".into()],
+        };
+        let Outcome::NetworkPreview(preview) = s.handle_test(&request(preview)) else {
+            panic!("expected a preview");
+        };
+        assert!(preview.kept > 0, "Windows' own programs keep their access");
+        assert!(!preview.blocked.iter().any(|n| n == "code.exe"));
+        assert_eq!(lock(&log).opened, 0);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
     }
 
     #[test]

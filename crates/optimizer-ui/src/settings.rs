@@ -1,7 +1,8 @@
 //! Per-user UI preferences (%APPDATA%\GameOptimizer\ui-settings.json).
 //!
-//! Only the theme lives here. The startup checkbox reads the Windows Run
-//! key directly so it always reflects the real registration state.
+//! The theme and the keep-online list (GO-045) live here. The startup
+//! checkbox reads the Windows Run key directly so it always reflects the
+//! real registration state.
 
 use std::fs;
 use std::io;
@@ -25,6 +26,11 @@ pub enum Theme {
 pub struct UiSettings {
     pub schema_version: u32,
     pub theme: Theme,
+    /// Program file names, lowercase, that keep the internet when the
+    /// network block is on (D6). Sent with Start; the service checks them.
+    /// Absent in files saved before it existed.
+    #[serde(default)]
+    pub keep_online: Vec<String>,
 }
 
 impl Default for UiSettings {
@@ -33,7 +39,28 @@ impl Default for UiSettings {
             schema_version: SCHEMA_VERSION,
             // Approved UI draft defaults to Dark.
             theme: Theme::Dark,
+            keep_online: Vec::new(),
         }
+    }
+}
+
+impl UiSettings {
+    /// Adds a program to the keep-online list. False if it was there.
+    pub fn keep(&mut self, file_name: &str) -> bool {
+        let name = file_name.trim().to_lowercase();
+        if name.is_empty() || self.keep_online.contains(&name) {
+            return false;
+        }
+        self.keep_online.push(name);
+        self.keep_online.sort();
+        true
+    }
+
+    /// Takes a program off the keep-online list. False if it was not there.
+    pub fn forget(&mut self, file_name: &str) -> bool {
+        let before = self.keep_online.len();
+        self.keep_online.retain(|n| n != file_name);
+        self.keep_online.len() != before
     }
 }
 
@@ -103,9 +130,30 @@ mod tests {
         let settings = UiSettings {
             schema_version: SCHEMA_VERSION,
             theme: Theme::System,
+            keep_online: vec!["brave.exe".into()],
         };
         let text = serde_json::to_string(&settings).unwrap();
         assert_eq!(parse(&text), settings);
+    }
+
+    #[test]
+    fn a_file_from_before_the_keep_online_list_still_loads() {
+        let text = r#"{"schema_version":1,"theme":"light"}"#;
+        let settings = parse(text);
+        assert_eq!(settings.theme, Theme::Light);
+        assert!(settings.keep_online.is_empty());
+    }
+
+    #[test]
+    fn the_keep_online_list_is_sorted_lowercase_and_without_repeats() {
+        let mut settings = UiSettings::default();
+        assert!(settings.keep("Code.exe"));
+        assert!(settings.keep("brave.exe"));
+        assert!(!settings.keep("CODE.EXE"));
+        assert_eq!(settings.keep_online, ["brave.exe", "code.exe"]);
+        assert!(settings.forget("brave.exe"));
+        assert!(!settings.forget("brave.exe"));
+        assert_eq!(settings.keep_online, ["code.exe"]);
     }
 
     #[test]

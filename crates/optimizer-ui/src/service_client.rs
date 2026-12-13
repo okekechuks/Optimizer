@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use optimizer_core::frame;
 use optimizer_core::protocol::{
-    AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, Outcome,
-    PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue, ServiceStatus,
+    AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, NetworkStatus,
+    Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue,
+    ServiceStatus,
 };
 use optimizer_core::session::SessionState as CoreState;
 use process_engine::{AudioSessions, AudioState};
-use slint::{ModelRc, VecModel, Weak};
+use slint::{ModelRc, SharedString, VecModel, Weak};
 use tokio::io::WriteHalf;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
@@ -83,6 +84,8 @@ enum Answer {
     Home,
     /// Game list commands: the note under the list in Settings.
     Games,
+    /// Network commands: the network panel.
+    Network,
     /// Background reports (foreground): nothing to show.
     Silent,
 }
@@ -91,6 +94,9 @@ impl Answer {
     fn for_command(command: &Command) -> Self {
         match command {
             Command::AddGame { .. } | Command::RemoveGame { .. } => Self::Games,
+            Command::PreviewNetwork { .. }
+            | Command::KeepOnline { .. }
+            | Command::ReleaseNetwork => Self::Network,
             Command::ReportForeground { .. } | Command::ReportAudio { .. } => Self::Silent,
             _ => Self::Home,
         }
@@ -316,10 +322,11 @@ fn apply_message(
             let answer = pending.remove(&request_id).unwrap_or(Answer::Home);
             let text = match &outcome {
                 Outcome::Rejected(reason) => rejection_text(reason),
-                Outcome::Accepted | Outcome::NoChange => String::new(),
+                Outcome::Accepted | Outcome::NoChange | Outcome::NetworkPreview(_) => String::new(),
             };
             let _ = ui.upgrade_in_event_loop(move |ui| match answer {
                 Answer::Games => ui.set_games_note(text.into()),
+                Answer::Network => apply_network_answer(&ui, outcome, text),
                 Answer::Home if !text.is_empty() => ui.set_status_detail(text.into()),
                 Answer::Home | Answer::Silent => {}
             });
@@ -353,9 +360,21 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     let (eco, eco_failed) = count(ModuleId::ProcessEcoqos);
     let (priority, priority_failed) = count(ModuleId::ProcessPriority);
     let (power, power_failed) = count(ModuleId::PowerScheme);
+    let (net, net_failed) = count(ModuleId::NetworkBlocklist);
+    let (updates, updates_failed) = count(ModuleId::WindowsUpdate);
     let mut done = Vec::new();
     if power > 0 {
         done.push("High Performance power plan on".to_owned());
+    }
+    if updates > 0 {
+        done.push("Windows Update paused".to_owned());
+    }
+    if net > 0 {
+        done.push(if net == 1 {
+            "internet cut for 1 program".to_owned()
+        } else {
+            format!("internet cut for {net} programs")
+        });
     }
     if eco > 0 {
         done.push(format!("EcoQoS set on {}", apps(eco)));
@@ -363,7 +382,12 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     if priority > 0 {
         done.push(format!("priority lowered on {}", apps(priority)));
     }
-    let background_on = modules.iter().any(|m| m.module != ModuleId::PowerScheme);
+    let background_on = modules.iter().any(|m| {
+        matches!(
+            m.module,
+            ModuleId::ProcessEcoqos | ModuleId::ProcessPriority
+        )
+    });
     let mut text = if done.is_empty() && background_on && watching {
         "No background apps needed throttling so far; any that start are throttled then.".to_owned()
     } else if done.is_empty() && background_on {
@@ -382,6 +406,14 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     if modules.iter().any(|m| m.module == ModuleId::PowerScheme) && power == 0 && power_failed == 0
     {
         text.push_str(" The power plan was left as it is (see the service log for why).");
+    }
+    if net_failed > 0 && net == 0 {
+        text.push_str(" Internet isolation could not start, so no program was cut off (see the service log for why).");
+    } else if net_failed > 0 {
+        text.push_str(" Some programs could not be cut off and keep the internet.");
+    }
+    if updates_failed > 0 {
+        text.push_str(" Windows Update could not be paused (see the service log for why).");
     }
     if eco_failed + priority_failed + power_failed > 0 {
         text.push_str(" Some changes could not be made; they were left as they were.");
@@ -427,8 +459,13 @@ pub fn status_text(status: &ServiceStatus) -> String {
             "Some changes could not be applied or restored. Select Restore settings to try again."
         }
     };
+    let rules_left = if status.issues.contains(&ServiceIssue::NetworkRulesLeft) {
+        " Windows may still hold a network rule of Game Optimizer, so a program may stay offline. Restarting the PC removes it."
+    } else {
+        ""
+    };
     if status.state != CoreState::Active {
-        return base.to_owned();
+        return format!("{base}{rules_left}");
     }
     let mut text = match &status.game {
         Some(game) if game.running => format!("Following {}. {base}", game.display_name),
@@ -444,6 +481,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
             " Game detection is unavailable, so settings will not be restored automatically when the game closes.",
         );
     }
+    text.push_str(rules_left);
     text
 }
 
@@ -499,6 +537,7 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     let following = follows_game(status.state);
     crate::foreground::watch_for(status.session_id.filter(|_| following));
     ui.set_status_detail(status_text(status).into());
+    apply_network_status(ui, status.network.as_ref());
     match games_problem(&status.issues) {
         Some(problem) => {
             ui.set_games_available(false);
@@ -509,6 +548,50 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     if ui.get_exit_pending() && status.state == CoreState::Idle {
         let _ = slint::quit_event_loop();
     }
+}
+
+/// Shows the answer to a network command in the network panel.
+fn apply_network_answer(ui: &MainWindow, outcome: Outcome, text: String) {
+    if let Outcome::NetworkPreview(preview) = outcome {
+        ui.set_net_preview(names_model(&preview.blocked));
+        ui.set_net_preview_more(count(preview.more));
+        ui.set_net_preview_kept(count(preview.kept));
+        ui.set_net_note("".into());
+    } else if !text.is_empty() {
+        ui.set_net_note(text.into());
+    }
+    ui.set_net_preview_loading(false);
+}
+
+/// The session's network block, as the status reports it.
+fn apply_network_status(ui: &MainWindow, network: Option<&NetworkStatus>) {
+    match network {
+        Some(network) => {
+            ui.set_net_blocking(true);
+            ui.set_net_blocked(names_model(&network.blocked));
+            ui.set_net_blocked_more(count(network.more));
+            ui.set_net_released(network.released);
+        }
+        None => {
+            ui.set_net_blocking(false);
+            ui.set_net_blocked(ModelRc::default());
+            ui.set_net_blocked_more(0);
+            ui.set_net_released(false);
+            // The session's list has nothing left to show.
+            if ui.get_net_panel() == 2 {
+                ui.set_net_panel(0);
+            }
+        }
+    }
+}
+
+fn names_model(names: &[String]) -> ModelRc<SharedString> {
+    let rows: Vec<SharedString> = names.iter().map(|n| n.as_str().into()).collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn count(n: u32) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
 }
 
 fn apply_games(ui: &MainWindow, games: &[GameSummary]) {
@@ -536,6 +619,10 @@ fn show_disconnected(ui: &Weak<MainWindow>, version_mismatch: bool) {
         crate::foreground::watch_for(None);
         ui.set_status_detail(detail.into());
         ui.set_games(ModelRc::default());
+        apply_network_status(&ui, None);
+        // A preview cannot arrive any more.
+        ui.set_net_panel(0);
+        ui.set_net_preview_loading(false);
         // Nothing more can be restored from here; the service owns the
         // session and restores it itself when it stops.
         if ui.get_exit_pending() {
@@ -610,6 +697,28 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("power plan was left as it is"), "{text}");
+    }
+
+    #[test]
+    fn active_text_says_what_the_network_block_did() {
+        let mut s = status(CoreState::Active, true);
+        let report = ModuleReport::from_counts;
+        s.modules = vec![report(ModuleId::NetworkBlocklist, 12, 140, 0)];
+        let text = status_text(&s);
+        assert!(text.contains("Internet cut for 12 programs."), "{text}");
+        assert!(!text.contains("background apps"), "{text}");
+        s.modules = vec![report(ModuleId::NetworkBlocklist, 0, 0, 1)];
+        assert!(status_text(&s).contains("Internet isolation could not start"));
+        s.modules = vec![report(ModuleId::NetworkBlocklist, 3, 0, 1)];
+        assert!(status_text(&s).contains("Some programs could not be cut off"));
+        s.modules = vec![report(ModuleId::WindowsUpdate, 1, 0, 0)];
+        assert!(status_text(&s).contains("Windows Update paused."));
+        s.modules = vec![report(ModuleId::WindowsUpdate, 0, 0, 1)];
+        assert!(status_text(&s).contains("could not be paused"));
+        // Rules left behind are mentioned whatever the state.
+        let mut idle = status(CoreState::Idle, true);
+        idle.issues = vec![ServiceIssue::NetworkRulesLeft];
+        assert!(status_text(&idle).contains("Restarting the PC removes it."));
     }
 
     #[test]

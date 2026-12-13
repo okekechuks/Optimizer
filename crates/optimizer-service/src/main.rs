@@ -17,6 +17,7 @@ mod games;
 mod install;
 mod journal;
 mod log;
+mod network;
 mod operation;
 mod os_check;
 mod power;
@@ -25,6 +26,7 @@ mod process_target;
 mod security;
 mod server;
 mod service_host;
+mod updates;
 mod watch;
 
 use std::path::Path;

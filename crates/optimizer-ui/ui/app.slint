@@ -139,6 +139,32 @@ component Pressable inherits FocusScope {
     }
 }
 
+// A small labelled button.
+component SmallButton inherits Pressable {
+    in property <string> text;
+    in property <color> fill;
+    in property <color> text-color;
+    in property <color> border-col;
+    height: 28px;
+    label: root.text;
+
+    Rectangle {
+        border-radius: 8px;
+        background: root.fill;
+        border-width: 1px;
+        border-color: root.border-col;
+        opacity: root.enabled ? 1.0 : 0.5;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            color: root.text-color;
+        }
+    }
+}
+
 component OptionToggle inherits Rectangle {
     in property <string> title;
     in-out property <bool> checked;
@@ -286,9 +312,28 @@ export component MainWindow inherits Window {
     // Set from optimizer_core::protocol::GAME_EXIT_GRACE_SECS.
     in property <int> game-exit-grace: 30;
 
-    // Individual optimisation toggles. bg-ecoqos-apps (ADR-024) and
-    // hw-high-perf-power (ADR-025) are sent with Start. The others are UI
-    // only until their modules or reviews land.
+    // Network block (ADR-031). The panel lists the programs that lose the
+    // internet: 1 before Start, from the service's preview; 2 during the
+    // session, from its status. 0: closed.
+    in-out property <int> net-panel: 0;
+    in property <[string]> net-preview;
+    in property <int> net-preview-more: 0;
+    in property <int> net-preview-kept: 0;
+    in property <bool> net-preview-loading: false;
+    // Why the preview or a keep-online request was refused.
+    in property <string> net-note: "";
+    // The session blocks the network; what it blocks now.
+    in property <bool> net-blocking: false;
+    in property <[string]> net-blocked;
+    in property <int> net-blocked-more: 0;
+    in property <bool> net-released: false;
+    // The user's keep-online list, saved with the UI settings (GO-045).
+    in property <[string]> keep-online;
+
+    // Individual optimisation toggles. bg-ecoqos-apps (ADR-024),
+    // hw-high-perf-power (ADR-025), net-isolate-game (ADR-031) and
+    // bg-pause-updates (ADR-041, on at the owner's request) are sent
+    // with Start. The others are UI only until their modules or reviews land.
     // Toggles that conflict with the safety policy (ADR-011) default to off.
     in-out property <bool> net-isolate-game: false;
     in-out property <bool> net-disable-nagle: false;
@@ -316,6 +361,11 @@ export component MainWindow inherits Window {
     callback theme-setting-changed(ThemeMode);
     callback add-game-requested();
     callback remove-game-requested(string);
+    // The user confirmed Start from the network panel.
+    callback start-confirmed();
+    callback keep-online-requested(string);
+    callback remove-keep-online(string);
+    callback release-network-requested();
 
     // Derived session presentation
     property <bool> is-active: root.session-state == SessionState.Active;
@@ -608,6 +658,42 @@ export component MainWindow inherits Window {
                             track-off: root.border-subtle;
                             locked: root.options-locked;
                         }
+                        if root.net-isolate-game && !root.options-locked : Text {
+                            text: "Cuts the internet of every program except your games, launchers, voice chat and Windows. Your browser and other apps go offline too. You see the list before Start.";
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            color: root.attention-amber;
+                        }
+                        if root.net-blocking : HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: root.net-released ? "Internet back for every program."
+                                    : (root.net-blocked.length + root.net-blocked-more) + " programs offline.";
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                color: root.text-secondary;
+                            }
+                            if !root.net-released : SmallButton {
+                                width: 64px;
+                                text: "Show";
+                                ring-color: root.text-primary;
+                                fill: root.bg-card-alt;
+                                text-color: root.text-primary;
+                                border-col: root.border-subtle;
+                                activated => { root.net-panel = 2; }
+                            }
+                            if !root.net-released : SmallButton {
+                                width: 112px;
+                                text: "Restore network";
+                                ring-color: root.text-primary;
+                                fill: root.attention-amber;
+                                text-color: #ffffff;
+                                border-col: root.attention-amber;
+                                enabled: root.service-connected;
+                                activated => { root.release-network-requested(); }
+                            }
+                        }
                         OptionToggle {
                             title: "Disable Nagle packet delay";
                             checked <=> root.net-disable-nagle;
@@ -643,12 +729,18 @@ export component MainWindow inherits Window {
                         spacing: 4px;
                         Rectangle { height: 1px; background: root.border-subtle; }
                         OptionToggle {
-                            title: "Limit Windows & app updates";
+                            title: "Hold Windows & app updates";
                             checked <=> root.bg-pause-updates;
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
                             locked: root.options-locked;
+                        }
+                        if root.bg-pause-updates && !root.options-locked : Text {
+                            text: "Pauses Windows Update and cuts app updaters off the internet until Stop. Security updates wait too.";
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            color: root.text-secondary;
                         }
                         OptionToggle {
                             title: "Throttle idle apps (EcoQoS)";
@@ -824,6 +916,57 @@ export component MainWindow inherits Window {
                             wrap: word-wrap;
                             color: root.attention-amber;
                         }
+
+                        Rectangle { height: 1px; background: root.border-subtle; }
+
+                        // The keep-online list (GO-045).
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Programs kept online";
+                                font-size: 14px;
+                                font-weight: 600;
+                                color: root.text-primary;
+                            }
+                            Text {
+                                text: root.keep-online.length == 0
+                                    ? "None yet. Add one from the list shown before Start."
+                                    : "These keep the internet when isolation is on.";
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                color: root.text-secondary;
+                            }
+                            if root.keep-online.length > 0 : ListView {
+                                height: 90px;
+                                for name in root.keep-online : Rectangle {
+                                    height: 32px;
+                                    HorizontalLayout {
+                                        padding-right: 12px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: name;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                            color: root.text-primary;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SmallButton {
+                                                width: 70px;
+                                                height: 24px;
+                                                text: "Remove";
+                                                ring-color: root.text-primary;
+                                                fill: root.bg-card-alt;
+                                                text-color: root.text-primary;
+                                                border-col: root.border-subtle;
+                                                activated => { root.remove-keep-online(name); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     Rectangle { width: 1px; background: root.border-subtle; }
@@ -936,6 +1079,140 @@ export component MainWindow inherits Window {
                             font-size: 12px;
                             wrap: word-wrap;
                             color: root.attention-amber;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. NETWORK PANEL: the programs that lose the internet (D3). Before
+    // Start it lists the service's preview and asks to go on; during the
+    // session it lists what is blocked now.
+    property <bool> panel-before-start: root.net-panel == 1;
+    property <[string]> panel-names: root.panel-before-start ? root.net-preview : root.net-blocked;
+    property <int> panel-more: root.panel-before-start ? root.net-preview-more : root.net-blocked-more;
+    if root.net-panel != 0 : Rectangle {
+        background: #000000a0;
+        // Clicks outside the card do nothing.
+        TouchArea { }
+
+        Rectangle {
+            width: 540px;
+            height: 420px;
+            border-radius: 12px;
+            background: root.bg-card;
+            border-width: 1px;
+            border-color: root.border-subtle;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+
+                Text {
+                    text: root.panel-before-start ? "These programs lose the internet" : "Programs offline now";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: root.text-primary;
+                }
+                Text {
+                    text: root.panel-before-start
+                        ? "Your games, launchers, voice chat, Windows and security software keep their access (" + root.net-preview-kept + " program files). Select Keep online for any program you need: it is saved for next time."
+                        : "Select Keep online to give a program its internet back for the rest of the session. It is saved for next time.";
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.text-secondary;
+                }
+
+                if root.panel-before-start && root.net-preview-loading : Text {
+                    text: "Checking which programs are running…";
+                    font-size: 12px;
+                    color: root.text-secondary;
+                }
+                if !(root.panel-before-start && root.net-preview-loading) && root.panel-names.length == 0 : Text {
+                    text: "No program would lose the internet.";
+                    font-size: 12px;
+                    color: root.text-secondary;
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for name in root.panel-names : Rectangle {
+                        height: 34px;
+                        HorizontalLayout {
+                            padding-right: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: name;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                color: root.text-primary;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                SmallButton {
+                                    width: 90px;
+                                    height: 26px;
+                                    text: "Keep online";
+                                    ring-color: root.text-primary;
+                                    fill: root.bg-card-alt;
+                                    text-color: root.text-primary;
+                                    border-col: root.border-subtle;
+                                    enabled: root.service-connected;
+                                    activated => { root.keep-online-requested(name); }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.panel-more > 0 : Text {
+                    text: "And " + root.panel-more + " more.";
+                    font-size: 12px;
+                    color: root.text-secondary;
+                }
+                if root.net-note != "" : Text {
+                    text: root.net-note;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.attention-amber;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: end;
+                    if !root.panel-before-start && !root.net-released && root.net-blocking : SmallButton {
+                        width: 130px;
+                        height: 32px;
+                        text: "Restore network";
+                        ring-color: root.text-primary;
+                        fill: root.attention-amber;
+                        text-color: #ffffff;
+                        border-col: root.attention-amber;
+                        enabled: root.service-connected;
+                        activated => { root.release-network-requested(); }
+                    }
+                    SmallButton {
+                        width: 90px;
+                        height: 32px;
+                        text: root.panel-before-start ? "Cancel" : "Close";
+                        ring-color: root.text-primary;
+                        fill: root.bg-card-alt;
+                        text-color: root.text-primary;
+                        border-col: root.border-subtle;
+                        activated => { root.net-panel = 0; }
+                    }
+                    if root.panel-before-start : SmallButton {
+                        width: 150px;
+                        height: 32px;
+                        text: "Start optimisation";
+                        ring-color: root.text-primary;
+                        fill: root.accent-primary;
+                        text-color: #ffffff;
+                        border-col: root.accent-primary;
+                        enabled: root.can-act && !root.net-preview-loading && root.net-note == "";
+                        activated => {
+                            root.net-panel = 0;
+                            root.start-confirmed();
                         }
                     }
                 }

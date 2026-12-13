@@ -172,6 +172,11 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Acceptance:** Stop initiates service restoration and UI remains in Restoring until confirmation.
 - **Status:** Done. While a session is active the main button reads "STOP OPTIMISATION" and sends `StopSession`; in Attention Required it reads "RESTORE SETTINGS" and retries the restore. Tray Exit also restores first. The button shows the state the service reports, never its own guess, and is disabled while Preparing or Restoring. Fixed: the service did not send status updates to a client while that client's own request ran, so the UI that pressed Stop jumped from Active to Idle without showing Restoring. Status changes now reach every client during its request, covered by a test over a real pipe that holds the restore and checks that Restoring arrives before the answer.
 
+### GO-039 — Hold Windows and app updates during a session
+- Added 13 December 2026 at the owner's request: no update the user did not start runs during play, from Windows or from apps Windows does not need.
+- **Acceptance:** Windows Update is paused for the session and the user's own pause values come back at Stop and after a crash; app updaters cannot download during the session; nothing is stopped or disabled (D7); what was not held is said.
+- **Status:** Implemented; unit tests pass, not run live yet (ADR-041). The toggle "Hold Windows & app updates", on by default, is sent with Start (protocol 9). Windows Update gets the Settings app's pause, at most 12 hours, through the journal. Known updater files lose the internet, services at Start from their image paths and the rest within 2 seconds of starting; the keep-online list can keep any of them. Store app updates are not covered. An updater whose folder Windows does not give is kept online, as no rule can name it. To do: a live check that Windows honours the pause.
+
 ## M4 — Network engine
 
 ### GO-040 — Create WFP provider/sublayer wrapper
@@ -199,20 +204,23 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Ready:** the owner accepted D1 to D7 on 9 December 2026 (ADR-031). This step comes first (D1). The foreground program and programs playing sound are blocked like any other (D3). WebView2 stays online and Widgets is blocked (D4). No service is stopped (D7).
 - Decide each program file of the user: kept online (Windows folder, critical classifier category, game list and programs a running game started, launcher, keep-online list, unverified) or blocked. Add one Block per IP version for each blocked file at Start, and for each program that starts during the session. Wire `NetworkSession` into Start, Stop, shutdown and recovery. Add a network option to `StartSession`.
 - **Acceptance:** programs that are not kept online cannot connect out during a session; services, the game, its launcher and anti-cheat are unaffected in test profiles; every Block is gone after Stop and after a killed service; failures are visible.
-- **Status:** In progress. Part 1 done (ADR-038): `process_engine::network` works out which program files keep network access and blocks nothing; crash reporters and installers stay online by the owner's decision of 11 December. Next: the network session in Start, Stop, shutdown and recovery behind an off-by-default option; one Block per file, tested on test programs only; programs that start during a session; the list before Start in the UI.
+- **Status:** Implemented, waiting for elevated tests and a live run (ADR-039). Part 1 (ADR-038) works out the plan. Part 2: the service blocks each file with one Block per IP version, connections that leave the PC only, behind the off-by-default option; programs that start during a session within 2 s; Stop, shutdown and crashes remove every rule; the UI lists the programs before Start. Protocol 9.
 
 ### GO-045 — Implement exceptions and dependency profiles
 - With ADR-031 this is the keep-online list: voice chat by default (D2, accepted), VPN programs the classifier does not already protect as networking software, programs the user adds (D6, accepted), and the list shown before Start of the programs that will lose network access. DNS and DHCP need no exception: they are services under service accounts and are not expected to match (test T3 confirms it).
 - Add user-approved launcher, anti-cheat, DNS/DHCP, voice/VPN, and game service exceptions as applicable.
 - **Acceptance:** unknown dependencies are surfaced rather than silently blocked.
+- **Status:** Implemented (ADR-039). Built-in names: voice chat and WebView2 (ADR-038). The user's list is kept in `ui-settings.json`, sent with Start, added to with one click from the list before Start or during a session, and edited in Settings. The service checks each name.
 
 ### GO-046 — Implement emergency network restore
 - Release the current product WFP dynamic session/rules.
 - **Acceptance:** one action restores normal product-managed network policy; unrelated firewall rules remain untouched.
+- **Status:** Implemented (ADR-039): "Restore network" in the Network card and the list lifts every rule of the session and blocks nothing more in it; the session goes on. Windows is asked afterwards what is left.
 
 ### GO-047 — Test WFP conflicts and third-party firewall coexistence
 - Exercise Windows Firewall and representative third-party products.
 - **Acceptance:** conflicts are detected/reported; the app does not disable another firewall.
+- **Status:** Windows Firewall test written (ADR-039): a firewall block on a test program is not undone by this product's Permit, and removing this product's rules leaves the firewall's rule in place. Elevated, not run yet. Third-party firewalls are not tested yet; the engine can only list and remove the product's own objects (GO-040).
 
 ### GO-048 — Strict Allowlist feasibility and safety review
 - **Status:** Review written (docs/REVIEW_NETWORK_ALLOWLIST.md, 9 December 2026): conditional go. The owner accepted all of section 8, so Step 1 (GO-044) may be built. Step 2 (strict default-deny) also needs the wrapper changes of section 4 and tests T1 to T10 of section 7.
@@ -229,34 +237,42 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-050 — Implement system RAM telemetry
 - Read used/available/total memory.
 - **Acceptance:** values and units are verified; stale/unavailable status is handled.
+- **Status:** Implemented (ADR-040). To verify against Task Manager in the live checks.
 
 ### GO-051 — Implement CPU utilisation telemetry
 - Add low-overhead CPU utilisation provider.
 - **Acceptance:** sample correctness and overhead are measured.
+- **Status:** Implemented (ADR-040); unit tests cover the arithmetic. Overhead: `telemetry::tests::sampling_cost`, to run.
 
 ### GO-052 — Evaluate CPU temperature providers
 - Test supported sensor methods on target hardware.
 - **Acceptance:** provider capability matrix and limitations are documented; unsupported sensors are handled honestly.
+- **Status:** Evaluated (ADR-040). Recommendation for the owner: not shown, because every source needs a kernel driver or is not the CPU's sensor.
 
 ### GO-053 — Implement GPU adapter discovery and utilisation
 - Support integrated and discrete adapter identification.
 - **Acceptance:** correct adapter attribution on hybrid graphics systems.
+- **Status:** Implemented (`optimizer-ui/src/gpu.rs`, ADR-040): DXGI adapters, the one with most dedicated memory shown, usage from the GPU Engine counters. To check on the development PC.
 
 ### GO-054 — Evaluate GPU temperature providers
 - Select supported methods and document driver/vendor restrictions.
 - **Acceptance:** no false value when unavailable; provider failure does not affect other metrics.
+- **Status:** Implemented (ADR-040): the graphics kernel's adapter performance data, asked only while the GPU is active; none shown when the driver has no sensor.
 
 ### GO-055 — Evaluate RAM temperature support
 - Determine if DIMM/module temperature can be read on supported hardware.
 - **Acceptance:** display only when a reliable supported sensor exists; otherwise show unavailable/omit.
+- **Status:** Evaluated (ADR-040). Recommendation for the owner: not shown; module sensors need a kernel driver.
 
 ### GO-056 — Implement telemetry sampling coordinator
 - Coordinate sampling and stop unnecessary polling while idle.
 - **Acceptance:** CPU/memory overhead is measured and meets the agreed budget.
+- **Status:** The 2 s timer runs only while the window is shown; the GPU sources are opened once. Measured 13 December 2026, GPU idle: 355 ms to open once, then 2.7 ms per sample (3 ms at worst, 3.1 ms of CPU time), about 0.15% of one core at one sample per 2 s.
 
 ### GO-057 — Evaluate optional GPU preference/vendor APIs
 - Review Windows graphics preference, NVAPI, ADL, license and packaging requirements.
 - **Acceptance:** written support decision; no overclocking/voltage control included.
+- **Status:** Evaluated (ADR-040). Recommendation for the owner: no vendor API in v1.
 
 ## M6 — UI integration and polish
 

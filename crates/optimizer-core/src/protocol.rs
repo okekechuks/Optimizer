@@ -16,13 +16,23 @@
 //! and counts in module reports (ADR-024). Version 7 added the session
 //! option `high_performance_power` (ADR-025). Version 8 added audio reports
 //! (`ReportAudio`): the service in session 0 cannot see the user's audio
-//! sessions (ADR-021).
+//! sessions (ADR-021). Version 9 added the network block (ADR-031, GO-044 to
+//! GO-046, ADR-041): `block_network`, `keep_online` and `hold_updates` on
+//! `StartSession`, the `windows_update` module,
+//! `PreviewNetwork` and its answer, `KeepOnline`, `ReleaseNetwork`, the
+//! `network` part of the status and the `NetworkRulesLeft` issue. The
+//! keep-online list holds program *file names*, validated like a game's.
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
+
+/// The most program names a preview or the status lists as blocked. Far
+/// above a real desktop; the rest are counted in `more`. With names of at
+/// most 255 characters, the list stays well inside one frame.
+pub const MAX_NETWORK_NAMES: usize = 128;
 
 /// The most audio sessions one report may list. Far above any real desktop;
 /// a longer report is rejected rather than cut, so nothing is silently
@@ -62,8 +72,33 @@ pub enum Command {
         /// Switch to the High performance power plan while plugged in, if
         /// the PC has it (ADR-025).
         high_performance_power: bool,
+        /// Cut the internet of every program the classifier does not
+        /// protect and the keep-online list does not name (ADR-031). Off
+        /// unless the user turns it on (ADR-011).
+        block_network: bool,
+        /// Program file names, such as `app.exe`, that keep network access
+        /// (D6, GO-045). At most `MAX_KEEP_ONLINE` of them.
+        keep_online: Vec<String>,
+        /// Hold updates the user did not start: pause Windows Update and
+        /// cut the network of known app updaters for the session (ADR-041).
+        hold_updates: bool,
     },
     StopSession,
+    /// Which programs a network block started now would cut, with this
+    /// keep-online list (D3). Answered with `Outcome::NetworkPreview`.
+    /// Changes nothing.
+    PreviewNetwork {
+        keep_online: Vec<String>,
+    },
+    /// During a session that blocks the network, give this program file
+    /// name its network access back for the rest of the session (D3: one
+    /// click from the list). The UI adds it to its own list too.
+    KeepOnline {
+        executable: String,
+    },
+    /// Remove every network rule of the session now and block nothing more
+    /// in it (GO-046). The rest of the session goes on.
+    ReleaseNetwork,
     /// Add a game the user picked. `executable` is a file name such as
     /// `game.exe`, never a path.
     AddGame {
@@ -130,6 +165,36 @@ pub enum Outcome {
     /// Valid, but already in the requested state (e.g. repeated Start).
     NoChange,
     Rejected(RejectReason),
+    /// The answer to `PreviewNetwork`.
+    NetworkPreview(NetworkPreview),
+}
+
+/// What a network block started now would do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPreview {
+    /// File names of the programs that would lose network access, in
+    /// alphabetical order, at most `MAX_NETWORK_NAMES`.
+    pub blocked: Vec<String>,
+    /// Blocked programs past the list.
+    pub more: u32,
+    /// Program files that would keep it. The reasons are in the service
+    /// log.
+    pub kept: u32,
+}
+
+/// The network block of the current session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkStatus {
+    /// File names of the programs blocked now, in alphabetical order, at
+    /// most `MAX_NETWORK_NAMES`.
+    pub blocked: Vec<String>,
+    /// Blocked programs past the list.
+    pub more: u32,
+    /// The user released the network (GO-046): nothing is blocked for the
+    /// rest of the session.
+    pub released: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +236,9 @@ pub struct ServiceStatus {
     /// them to come to the foreground before following it (ADR-018).
     #[serde(default)]
     pub choosing_game: bool,
+    /// The session's network block, if it blocks the network.
+    #[serde(default)]
+    pub network: Option<NetworkStatus>,
 }
 
 impl ServiceStatus {
@@ -183,6 +251,7 @@ impl ServiceStatus {
             game: None,
             issues: Vec::new(),
             choosing_game: false,
+            network: None,
         }
     }
 }
@@ -217,6 +286,10 @@ pub enum ServiceIssue {
     /// (made by another version). Restore cannot help; the version that made
     /// them, or an administrator, must deal with them.
     UnrestorableChanges,
+    /// After a network block ended, Windows still listed a rule of this
+    /// product, or could not be asked. Restarting the service or the PC
+    /// removes them: every rule ends with the service's WFP session.
+    NetworkRulesLeft,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +344,8 @@ pub enum ModuleId {
     ProcessPriority,
     ProcessEcoqos,
     PowerScheme,
+    /// Windows Update paused for the session (ADR-041).
+    WindowsUpdate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,24 +400,48 @@ mod tests {
         let start = Command::StartSession {
             throttle_background: true,
             high_performance_power: false,
+            block_network: true,
+            keep_online: vec!["brave.exe".into()],
+            hold_updates: true,
         };
         let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":8,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#
+            r#"{"protocol_version":9,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true}}}"#
         );
         // The option must be stated: an older UI's bare Start does not parse.
-        let bare = r#"{"protocol_version":8,"request_id":7,"command":"start_session"}"#;
+        let bare = r#"{"protocol_version":9,"request_id":7,"command":"start_session"}"#;
         assert!(serde_json::from_str::<Request>(bare).is_err());
-        let empty = r#"{"protocol_version":8,"request_id":7,"command":{"start_session":{}}}"#;
+        let empty = r#"{"protocol_version":9,"request_id":7,"command":{"start_session":{}}}"#;
         assert!(serde_json::from_str::<Request>(empty).is_err());
+        // Nor does a version 8 Start, which says nothing about the network.
+        let v8 = r#"{"protocol_version":9,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
+        assert!(serde_json::from_str::<Request>(v8).is_err());
+        let preview = Command::PreviewNetwork {
+            keep_online: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&Request::new(11, preview)).unwrap(),
+            r#"{"protocol_version":9,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
+        );
+        let keep = Command::KeepOnline {
+            executable: "code.exe".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&Request::new(12, keep)).unwrap(),
+            r#"{"protocol_version":9,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::new(13, Command::ReleaseNetwork)).unwrap(),
+            r#"{"protocol_version":9,"request_id":13,"command":"release_network"}"#
+        );
         let add = Command::AddGame {
             display_name: "Racer".into(),
             executable: "racer.exe".into(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":8,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":9,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -350,7 +449,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":8,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":9,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
         let audio = Command::ReportAudio {
             sessions: vec![AudioUse {
@@ -360,22 +459,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(10, audio)).unwrap(),
-            r#"{"protocol_version":8,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
+            r#"{"protocol_version":9,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":8,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":9,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":8,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":9,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":8,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":9,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
@@ -428,9 +527,23 @@ mod tests {
                     ServiceIssue::DetectionUnavailable,
                     ServiceIssue::JournalUnavailable,
                     ServiceIssue::UnrestorableChanges,
+                    ServiceIssue::NetworkRulesLeft,
                 ],
                 choosing_game: true,
+                network: Some(NetworkStatus {
+                    blocked: vec!["code.exe".into(), "widgets.exe".into()],
+                    more: 0,
+                    released: false,
+                }),
             }),
+            ServerMessage::response(
+                5,
+                Outcome::NetworkPreview(NetworkPreview {
+                    blocked: vec!["code.exe".into()],
+                    more: 2,
+                    kept: 140,
+                }),
+            ),
             ServerMessage::games(vec![GameSummary {
                 id: "racer".into(),
                 display_name: "Racer".into(),

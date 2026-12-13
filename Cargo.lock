@@ -3342,6 +3342,7 @@ name = "optimizer-service"
 version = "0.1.0"
 dependencies = [
  "game-detection",
+ "network-engine",
  "optimizer-core",
  "process-engine",
  "serde",
