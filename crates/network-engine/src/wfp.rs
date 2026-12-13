@@ -29,8 +29,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-    FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL, FWP_UINT16, FWPM_ACTION0,
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
+    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
+    FWP_MATCH_FLAGS_NONE_SET, FWP_UINT16, FWP_UINT32, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
+    FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
     FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
     FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
@@ -83,6 +84,9 @@ pub enum WfpError {
     /// A filter must say which traffic it matches. One with no conditions
     /// would match everything.
     NoConditions,
+    /// A program named by its native path must be named by a whole path in
+    /// Windows' native form, `\Device\...`.
+    NotANativePath,
     /// A set of filters was committed but not all of them could be read
     /// back. The rest of the set was removed.
     NotVerified,
@@ -111,6 +115,9 @@ impl fmt::Display for WfpError {
             Self::NotFound => f.write_str("no such network rule"),
             Self::NotProductOwned => f.write_str("that network rule is not this product's"),
             Self::NoConditions => f.write_str("a network rule needs at least one condition"),
+            Self::NotANativePath => {
+                f.write_str(r"a program must be named by its whole native path, \Device\...")
+            }
             Self::NotVerified => f.write_str(
                 "network rules were applied but could not be confirmed, so they were removed",
             ),
@@ -184,11 +191,22 @@ impl Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Condition<'a> {
     RemotePort(u16),
+    /// The connection leaves this PC: it is not to a loopback address or
+    /// one of this PC's own. A block with it leaves a program's connections
+    /// to its own helpers alone (GO-044).
+    NotLoopback,
     /// Connections made by this program file (GO-043). Windows turns the
     /// path into the file's device path (its app ID), so the same file
     /// matches however it was started, and a copy of it elsewhere does not.
     /// The file must exist when the filter is added.
     App(&'a Path),
+    /// Connections made by the program file at this native path
+    /// (`\Device\HarddiskVolume3\...`), the form the process list gives
+    /// (GO-044). The app ID is built from the path itself: Windows' app ID is
+    /// that path in lowercase. No file is opened, so a program can be named
+    /// while it runs from a folder the service cannot read, and a path that
+    /// names no file matches nothing.
+    NativeApp(&'a str),
 }
 
 /// A filter to add. All of its conditions must match.
@@ -657,6 +675,38 @@ impl Drop for AppId {
     }
 }
 
+/// An app ID built from a native image path: the path in lowercase, as
+/// UTF-16 with its terminating null, which is what
+/// `FwpmGetAppIdFromFileName0` returns for the same file.
+struct NativeAppId {
+    /// The bytes the blob points to. A heap buffer, so it does not move.
+    #[cfg_attr(not(test), allow(dead_code))]
+    data: Vec<u16>,
+    blob: Box<FWP_BYTE_BLOB>,
+}
+
+impl NativeAppId {
+    fn of(image: &str) -> Result<Self, WfpError> {
+        let image = image.trim();
+        let lower = image.to_lowercase();
+        // A whole native path names a device and a file below it.
+        if !lower.starts_with(r"\device\") || lower.ends_with('\\') || lower.contains('\0') {
+            return Err(WfpError::NotANativePath);
+        }
+        let mut data: Vec<u16> = lower.encode_utf16().chain(Some(0)).collect();
+        let blob = Box::new(FWP_BYTE_BLOB {
+            size: (data.len() * 2) as u32,
+            data: data.as_mut_ptr().cast(),
+        });
+        Ok(Self { data, blob })
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> Vec<u8> {
+        self.data.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+}
+
 /// A filter in Windows' form, built before any transaction begins.
 struct Prepared {
     name: Vec<u16>,
@@ -665,6 +715,7 @@ struct Prepared {
     conditions: Vec<FWPM_FILTER_CONDITION0>,
     /// The app IDs the conditions point to, kept alive with them.
     _app_ids: Vec<AppId>,
+    _native_ids: Vec<NativeAppId>,
 }
 
 /// Checks a filter and builds its Windows form. Refuses one with no
@@ -674,6 +725,7 @@ fn prepare(spec: &FilterSpec<'_>) -> Result<Prepared, WfpError> {
         return Err(WfpError::NoConditions);
     }
     let mut app_ids = Vec::new();
+    let mut native_ids = Vec::new();
     let mut conditions = Vec::with_capacity(spec.conditions.len());
     for condition in spec.conditions {
         let mut c = FWPM_FILTER_CONDITION0 {
@@ -686,6 +738,12 @@ fn prepare(spec: &FilterSpec<'_>) -> Result<Prepared, WfpError> {
                 c.conditionValue.r#type = FWP_UINT16;
                 c.conditionValue.Anonymous.uint16 = port;
             }
+            Condition::NotLoopback => {
+                c.fieldKey = FWPM_CONDITION_FLAGS;
+                c.matchType = FWP_MATCH_FLAGS_NONE_SET;
+                c.conditionValue.r#type = FWP_UINT32;
+                c.conditionValue.Anonymous.uint32 = FWP_CONDITION_FLAG_IS_LOOPBACK;
+            }
             Condition::App(path) => {
                 let app = AppId::of(path)?;
                 c.fieldKey = FWPM_CONDITION_ALE_APP_ID;
@@ -693,6 +751,14 @@ fn prepare(spec: &FilterSpec<'_>) -> Result<Prepared, WfpError> {
                 // Windows' allocation does not move when `app` does.
                 c.conditionValue.Anonymous.byteBlob = app.0;
                 app_ids.push(app);
+            }
+            Condition::NativeApp(image) => {
+                let mut app = NativeAppId::of(image)?;
+                c.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+                c.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+                // The box does not move when `app` does.
+                c.conditionValue.Anonymous.byteBlob = &mut *app.blob;
+                native_ids.push(app);
             }
         }
         conditions.push(c);
@@ -703,6 +769,7 @@ fn prepare(spec: &FilterSpec<'_>) -> Result<Prepared, WfpError> {
         action: spec.action.kind(),
         conditions,
         _app_ids: app_ids,
+        _native_ids: native_ids,
     })
 }
 
@@ -1217,6 +1284,440 @@ mod tests {
         // Removing the rules lets the named program through again.
         engine.delete_filters(&keys).unwrap();
         assert_eq!(reach(&named, &targets), [true, true]);
+    }
+
+    /// The native path of the running test binary, as the process list
+    /// gives it.
+    fn own_native_path() -> String {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_NAME_NATIVE, QueryFullProcessImageNameW,
+        };
+        let mut buffer = [0u16; 1024];
+        let mut len = buffer.len() as u32;
+        // SAFETY: the buffer and its length are passed together.
+        unsafe {
+            QueryFullProcessImageNameW(
+                GetCurrentProcess(),
+                PROCESS_NAME_NATIVE,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .expect("own native path");
+        String::from_utf16_lossy(&buffer[..len as usize])
+    }
+
+    /// The native path of `path`, a file on the same volume as this test
+    /// binary.
+    fn native_path_of(path: &Path) -> String {
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_string_lossy();
+        let native = own_native_path();
+        // `C:\rest` and `\Device\HarddiskVolumeN\rest` end alike.
+        let rest = &exe[2..];
+        assert!(native.to_lowercase().ends_with(&rest.to_lowercase()));
+        let device = &native[..native.len() - rest.len()];
+        let path = path.to_string_lossy();
+        assert_eq!(
+            path[..2].to_lowercase(),
+            exe[..2].to_lowercase(),
+            "same volume"
+        );
+        format!("{device}{}", &path[2..])
+    }
+
+    #[test]
+    fn a_native_app_id_is_what_windows_makes_for_the_file() {
+        let ours = NativeAppId::of(&own_native_path()).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let windows = match AppId::of(&exe) {
+            Ok(id) => id,
+            Err(err) if err.is_access_denied() => {
+                eprintln!("skipped: {err}");
+                return;
+            }
+            Err(err) => panic!("{err}"),
+        };
+        // SAFETY: Windows returned a valid blob of `size` bytes.
+        let theirs = unsafe {
+            let blob = &*windows.0;
+            std::slice::from_raw_parts(blob.data, blob.size as usize).to_vec()
+        };
+        assert_eq!(ours.bytes(), theirs);
+        assert_eq!(ours.blob.size as usize, theirs.len());
+    }
+
+    #[test]
+    fn only_a_whole_native_path_names_a_program() {
+        for bad in [
+            "",
+            "   ",
+            r"C:\Program Files\Foo\foo.exe",
+            r"\?\C:\foo.exe",
+            "foo.exe",
+            r"\Device\HarddiskVolume3\Foo\",
+            "\\Device\\Harddisk\0Volume3\\foo.exe",
+        ] {
+            assert!(
+                matches!(NativeAppId::of(bad), Err(WfpError::NotANativePath)),
+                "{bad:?}"
+            );
+        }
+        let id = NativeAppId::of(r" \Device\HarddiskVolume3\Foo\Bar.EXE ").unwrap();
+        let text: Vec<u16> = r"\device\harddiskvolume3\foo\bar.exe"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        assert_eq!(id.data, text);
+    }
+
+    #[test]
+    fn a_rule_can_name_a_program_by_its_native_path() {
+        let Some(_one) = start() else { return };
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-native-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let named = scratch.0.join("Native-Named-Helper.exe");
+        let other = scratch.0.join("native-other-helper.exe");
+        std::fs::copy(&exe, &named).unwrap();
+        std::fs::copy(&exe, &other).unwrap();
+        // In another case than Windows reports it, as a process list may.
+        let native = native_path_of(&named).to_uppercase();
+
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let v6 = std::net::TcpListener::bind("[::1]:0").expect("IPv6 loopback");
+        let targets = [v4.local_addr().unwrap(), v6.local_addr().unwrap()];
+        assert_eq!(reach(&named, &targets), [true, true]);
+
+        let mut engine = open();
+        let v4_conditions = [
+            Condition::NativeApp(&native),
+            Condition::RemotePort(targets[0].port()),
+        ];
+        let v6_conditions = [
+            Condition::NativeApp(&native),
+            Condition::RemotePort(targets[1].port()),
+        ];
+        let keys = engine
+            .add_filters(&[
+                FilterSpec {
+                    name: "Game Optimizer test: block by native path, IPv4",
+                    layer: Layer::ConnectV4,
+                    action: Action::Block,
+                    conditions: &v4_conditions,
+                },
+                FilterSpec {
+                    name: "Game Optimizer test: block by native path, IPv6",
+                    layer: Layer::ConnectV6,
+                    action: Action::Block,
+                    conditions: &v6_conditions,
+                },
+            ])
+            .unwrap();
+        assert_eq!(reach(&named, &targets), [false, false]);
+        assert_eq!(reach(&other, &targets), [true, true]);
+        assert_eq!(reach_here(&targets), [true, true]);
+        engine.delete_filters(&keys).unwrap();
+        assert_eq!(reach(&named, &targets), [true, true]);
+    }
+
+    /// Runs `program` as a connect child and returns each target's outcome
+    /// as the child printed it: `ok` or `refused <code>`.
+    fn outcomes(program: &Path, targets: &[std::net::SocketAddr]) -> Vec<String> {
+        let list: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
+        let output = std::process::Command::new(program)
+            .args([
+                "--exact",
+                "wfp::tests::connect_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CONNECT_TO, list.join(","))
+            .output()
+            .expect("running the connect child");
+        let text = String::from_utf8_lossy(&output.stdout);
+        list.iter()
+            .map(|target| {
+                let prefix = format!("{CONNECT_MARK} {target} ");
+                text.lines()
+                    .find_map(|l| {
+                        l.trim_end()
+                            .strip_prefix(prefix.as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| panic!("no result for {target}: {text}"))
+            })
+            .collect()
+    }
+
+    /// What a connect refused by a WFP block reports: WSAEACCES.
+    const BLOCKED: &str = "refused 10013";
+
+    /// Set in the child of the established-connection test: where to
+    /// connect and hold the connection.
+    const HOLD_AT: &str = "NETWORK_ENGINE_HOLD_AT";
+    const HOLD_MARK: &str = "network-engine hold";
+
+    /// Runs only as a child of the established-connection test: connects,
+    /// sends `a`, waits for a line on stdin, sends `b`, and keeps the
+    /// connection until stdin closes.
+    #[test]
+    fn hold_child() {
+        use std::io::{BufRead, Write};
+        let Some(target) = std::env::var_os(HOLD_AT) else {
+            return;
+        };
+        let address: std::net::SocketAddr = target.to_string_lossy().parse().unwrap();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.write_all(b"a").unwrap();
+        println!("{HOLD_MARK} connected");
+        let mut stdin = std::io::stdin().lock();
+        let mut line = String::new();
+        stdin.read_line(&mut line).unwrap();
+        let sent = stream.write_all(b"b");
+        println!("{HOLD_MARK} sent {sent:?}");
+        while stdin.read_line(&mut line).unwrap_or(0) > 0 {}
+    }
+
+    /// A Windows Firewall rule of a test, deleted on drop. Firewall rules
+    /// persist, so a test killed before the drop leaves it behind; its name
+    /// says what it is, and it names only a deleted test program and a
+    /// documentation address.
+    struct FirewallRule(String);
+
+    impl FirewallRule {
+        fn block_out(name: String, program: &Path, address: &str) -> Self {
+            let status = std::process::Command::new("netsh")
+                .args(["advfirewall", "firewall", "add", "rule"])
+                .arg(format!("name={name}"))
+                .args(["dir=out", "action=block", "enable=yes"])
+                .arg(format!("program={}", program.display()))
+                .arg(format!("remoteip={address}"))
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "netsh could not add the test rule");
+            Self(name)
+        }
+
+        fn exists(&self) -> bool {
+            std::process::Command::new("netsh")
+                .args(["advfirewall", "firewall", "show", "rule"])
+                .arg(format!("name={}", self.0))
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    impl Drop for FirewallRule {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule"])
+                .arg(format!("name={}", self.0))
+                .stdout(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    /// GO-047 and T7 of the allowlist review: a Windows Firewall block is
+    /// not undone by this product's Permit, and removing this product's
+    /// rules leaves the firewall's rule in place.
+    #[test]
+    fn windows_firewall_rules_and_ours_leave_each_other_alone() {
+        let Some(_one) = start() else { return };
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-firewall-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let named = scratch.0.join("firewall-helper.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
+        let native = native_path_of(&named);
+        // TEST-NET-1 (RFC 5737): never routed, so nothing real is reached.
+        let offsite: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let targets = [offsite];
+        assert_ne!(
+            outcomes(&named, &targets)[0],
+            BLOCKED,
+            "nothing blocks it yet"
+        );
+
+        let rule = FirewallRule::block_out(
+            format!("Game Optimizer test {}", std::process::id()),
+            &named,
+            "192.0.2.1",
+        );
+        assert_eq!(
+            outcomes(&named, &targets)[0],
+            BLOCKED,
+            "the firewall blocks it"
+        );
+
+        let mut engine = open();
+        let conditions = [Condition::NativeApp(&native)];
+        let permit = engine
+            .add_filters(&[FilterSpec {
+                name: "Game Optimizer test: permit under a firewall block",
+                layer: Layer::ConnectV4,
+                action: Action::Permit,
+                conditions: &conditions,
+            }])
+            .unwrap();
+        assert_eq!(
+            outcomes(&named, &targets)[0],
+            BLOCKED,
+            "our Permit must not undo the firewall's block"
+        );
+        engine.delete_filters(&permit).unwrap();
+
+        let block = engine
+            .add_filters(&[FilterSpec {
+                name: "Game Optimizer test: block beside a firewall block",
+                layer: Layer::ConnectV4,
+                action: Action::Block,
+                conditions: &conditions,
+            }])
+            .unwrap();
+        assert_eq!(outcomes(&named, &targets)[0], BLOCKED);
+        assert_eq!(engine.remove_all_filters().unwrap(), block.len());
+        assert!(
+            rule.exists(),
+            "removing our rules left the firewall's alone"
+        );
+        assert_eq!(
+            outcomes(&named, &targets)[0],
+            BLOCKED,
+            "the firewall still blocks it"
+        );
+
+        drop(rule);
+        assert_ne!(outcomes(&named, &targets)[0], BLOCKED);
+    }
+
+    /// T4 of the allowlist review (claim c5): a rule added while a program
+    /// holds a connection applies to that connection at its next packet.
+    #[test]
+    fn a_rule_added_later_cuts_a_connection_already_open() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let Some(_one) = start() else { return };
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-hold-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let named = scratch.0.join("held-helper.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
+        let native = native_path_of(&named);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut child = std::process::Command::new(&named)
+            .args([
+                "--exact",
+                "wfp::tests::hold_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HOLD_AT, listener.local_addr().unwrap().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap());
+        let mut next_line = || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(said.read_line(&mut line).unwrap() > 0, "the child ended");
+                if line.contains(HOLD_MARK) {
+                    return line;
+                }
+            }
+        };
+        assert!(next_line().contains("connected"));
+        let (mut held, _) = listener.accept().unwrap();
+        held.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut byte = [0u8];
+        held.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"a", "the connection works before the rule");
+
+        let mut engine = open();
+        // No NotLoopback here: the test connection is to this PC.
+        let conditions = [Condition::NativeApp(&native)];
+        let keys = engine
+            .add_filters(&[FilterSpec {
+                name: "Game Optimizer test: cut an open connection",
+                layer: Layer::ConnectV4,
+                action: Action::Block,
+                conditions: &conditions,
+            }])
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "go").unwrap();
+        let sent = next_line();
+        let started = std::time::Instant::now();
+        let after = held.read(&mut byte);
+        println!(
+            "after the rule: child {} ; parent read {after:?} after {} ms",
+            sent.trim(),
+            started.elapsed().as_millis()
+        );
+        engine.delete_filters(&keys).unwrap();
+        drop(stdin);
+        let _ = child.wait();
+        assert!(
+            !matches!(after, Ok(1)),
+            "the byte sent after the rule arrived: the open connection was not cut"
+        );
+    }
+
+    #[test]
+    fn a_rule_that_spares_loopback_still_blocks_connections_that_leave_the_pc() {
+        let Some(_one) = start() else { return };
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-offsite-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let named = scratch.0.join("offsite-helper.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
+        let native = native_path_of(&named);
+
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // TEST-NET-1 (RFC 5737): reserved for documentation, never routed,
+        // so the test reaches nothing real.
+        let offsite: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let targets = [local.local_addr().unwrap(), offsite];
+        let before = outcomes(&named, &targets);
+        assert_eq!(before[0], "ok");
+        assert_ne!(before[1], BLOCKED, "nothing blocks it yet");
+
+        let mut engine = open();
+        let conditions = [Condition::NativeApp(&native), Condition::NotLoopback];
+        let keys = engine
+            .add_filters(&[
+                FilterSpec {
+                    name: "Game Optimizer test: block leaving the PC, IPv4",
+                    layer: Layer::ConnectV4,
+                    action: Action::Block,
+                    conditions: &conditions,
+                },
+                FilterSpec {
+                    name: "Game Optimizer test: block leaving the PC, IPv6",
+                    layer: Layer::ConnectV6,
+                    action: Action::Block,
+                    conditions: &conditions,
+                },
+            ])
+            .unwrap();
+        let during = outcomes(&named, &targets);
+        assert_eq!(during[0], "ok", "loopback is spared");
+        assert_eq!(during[1], BLOCKED);
+        // This process is not the named program.
+        assert_eq!(reach_here(&targets[..1]), [true]);
+
+        engine.delete_filters(&keys).unwrap();
+        assert_ne!(outcomes(&named, &targets)[1], BLOCKED);
     }
 
     #[test]
