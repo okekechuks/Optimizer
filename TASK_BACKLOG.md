@@ -231,6 +231,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-049 — Safety review: Nagle and adapter power toggles
 - Reopened by ADR-011. Prefer per-application or per-session scope over global changes. Measure latency and throughput effects and document restoration, then decide go or no-go.
 - **Acceptance:** written decision in docs/DECISIONS.md; no code path enabled before approval.
+- **Status:** Review written (ADR-042, 13 December 2026); go or no-go pending the product owner. Recommendations: Nagle no-go, because the only documented per-adapter value is delayed ACK, no benefit was found on Windows 10 or 11, and there is no per-program scope. Adapter power conditional go, narrowed to the Wi-Fi power saving value in the active power plan, plugged in, behind a live link check and an M7 benchmark; on this PC it would change nothing, as the plugged-in value is already at maximum performance. Driver property writes are no-go because they restart the adapter and cut the connection. The review also found six dead switches in the UI that look live; it recommends locking and labelling them.
 
 ## M5 — Monitoring and hardware
 
@@ -279,6 +280,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-060 — Implement home-page status cards
 - Wire CPU/GPU/RAM telemetry and sensor availability.
 - **Acceptance:** loading, unavailable, stale and error states are readable.
+- **Status:** Partly met (checked 13 December 2026 by reading the code; nothing was run or rendered). The tiles show real CPU, RAM and GPU values, and loading and unavailable are produced and readable. Gaps: no stale state exists at all, as the tile has no sample time (UI_SPEC §2.3 and ARCHITECTURE ask for one); an error reads the same as unsupported, both "N/A" or "Usage unavailable" (UI_SPEC wants them told apart); a DXGI failure shows "No GPU found"; a missing GPU counter instance shows "Idle" and "0% usage"; the CPU baseline survives a hidden window, so the first sample after Show averages the hidden time; the GPU "Usage unavailable" branch, the RAM failure and the CPU "Measuring" branch have no test. The CPU temperature is N/A by ADR-040; the owner wants it shown (see GO-052). Fixes are listed in the 13 December review and wait for a build while no game runs.
 
 ### GO-061 — Implement category side navigation
 - Add Network, Background Processes, and Hardware pages/sections.
@@ -302,6 +304,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-065 — Implement user-facing optimisation report
 - Show applied, skipped, failed, and restored operations.
 - **Acceptance:** user can distinguish full success from partial success.
+- **Status:** Partly met (checked 13 December 2026 by reading the code; nothing was run or rendered). Applied operations are shown in words and tested. Skipped is shown only for the all-skipped background case and the power plan; Windows Update "already paused" is silent. Failed is a trailing sentence without counts, and a failed-only module is preceded by "Nothing on the system needed changing". Restored is not shown anywhere: `ModuleOutcome::Restored` is never produced or read, and after Stop the UI says only "Your system is ready for optimisation". The UI never reads `ModuleReport.outcome`, so a partial start that stays Active keeps the green Active styling; only AttentionRequired looks different, and it lists no module results. To do: a per-session full, partial or failed verdict, a per-module list, a restored summary after Stop, skipped and failed counts, wording that tells updaters held from internet cut, and tests for each. Waits for a build while no game runs.
 
 ## M7 — Verification and release
 

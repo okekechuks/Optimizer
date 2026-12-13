@@ -752,3 +752,52 @@ Record decisions here before implementation hardens them into code. Each entry s
   - Windows keeps its own "paused" state until it next reads the values, when Settings opens or at its next scan. The values it reads then say the pause ended on 7 December, so updates resume.
   - Not tested yet: that a blocked updater cannot download while one runs.
 - **Consequences:** security updates wait until the session ends, at most 12 hours after a crash. The toggle text says so.
+
+## ADR-042 — Safety review: Nagle and adapter power toggles (GO-049)
+
+- **Status:** Review written (13 December 2026). **Go or no-go is pending the product owner.** Until then both toggles stay unwired and the service cannot receive them. Recommendations: Nagle no-go; adapter power conditional go, narrowed to one setting.
+- **Date:** 13 December 2026
+- **Context:** ADR-011 reopened two toggles that PROJECT_GUIDELINE §3.2 and OPTIMIZATION_SAFETY §2.4 prohibit: "Disable Nagle packet delay" and "Adapter peak power mode". ADR-011 asks each review to record what changes, the measured benefit, the risks, the saved state and restore path, and a recovery test.
+- **Evidence and its limits:** the review reads Microsoft and vendor documentation and runs read-only queries on the development PC, with no administrator rights and no change. A second pass checked the sources behind 18 claims of the Nagle note and 22 of the adapter note. None was unsupported. One inference was overstated and is worded down below. A few sources could not be opened and are named under Not verified.
+- **Measured benefit, both:** none. No source found measures an in-game latency gain on Windows 10 or 11 from any of these settings, and this product has no benchmark harness yet (M7). Absence in the searches run is not proof that no benefit exists.
+
+### 1. Disable Nagle packet delay
+
+- **What changes:** Nagle's algorithm holds a small TCP write until the last segment is acknowledged. The program that owns a socket turns it off with the `TCP_NODELAY` option, per socket. Microsoft documents one per-adapter registry value near this, `TcpAckFrequency` under `Tcpip\Parameters\Interfaces\<adapter GUID>`, and it controls delayed ACK, not Nagle. Microsoft documents `TcpNoDelay` only for Message Queuing. No Microsoft page found says Windows 10 or 11 reads a `TCPNoDelay` value under Interfaces. The tweak guides that use it give no measurement and cite no Microsoft source.
+- **Scope:** there is no per-program setting from outside the program. The supported options are per adapter, per port range or destination prefix (a transport filter with a TCP template, which has no Nagle parameter), or per socket by the program itself. Reaching a game's sockets from outside would mean opening handles on the game, which the product never does.
+- **Benefit:** only one real trace was found, a 2012 server-to-server case of about 300 ms per transaction, fixed on the server side. It is not a game and not Windows 11. On this PC the default Internet template already uses a 40 ms delayed ACK timeout, not the 200 ms of older articles, so the worst stall on this side is smaller than the guides say. That is an inference. Real-time game traffic is mostly UDP, which neither mechanism touches. A single sample of the running single-player game on this PC showed no internet-facing socket.
+- **Risks:** whether a change applies to live connections or only after a restart is not known for Windows 11, and Microsoft's older notes say restart. If a restart is needed, a per-session change cannot be journaled and restored. A per-adapter change affects every program on that adapter, including bulk transfers, and adds small packets. A VPN or virtual adapter has its own GUID and would not be covered. A client-side ACK change alone cannot shorten the game server's delay, though Microsoft's own 2012 fix did choose the receiving side, so this point is weak. Writing HKLM needs administrator rights.
+- **Saved state and restore:** possible in principle. One journaled operation per adapter, the original as absent or a number, written back only while the live value is still ours, as the update pause does (ADR-041). It cannot meet the contract if a restart is needed.
+- **Baseline on this PC:** none of `TcpAckFrequency`, `TCPNoDelay` or `TcpDelAckTicks` is set, globally or on any of the 11 interface keys. There are no transport filters. Wi-Fi is the only adapter with a default route.
+- **Recommendation: no-go.** Remove the toggle. Reopen only after an administrator test, outside a session, shows on this Windows 11 build that (a) a real Nagle or delayed-ACK stall happens, (b) the value applies to live connections, and (c) restore works live. Even then, at most an opt-in per-session `TcpAckFrequency` change on the adapter holding the default route, never `TCPNoDelay` and never global. A safe use today is read-only: show the current values in a diagnostics view and say "not changed".
+
+### 2. Adapter peak power mode
+
+| Setting | Verdict | Reason |
+|---|---|---|
+| "Allow the computer to turn off this device" | no-go | No benefit while a game sends traffic. Microsoft warns of battery drain on modern-standby PCs. There is no uniform write route: on this PC neither adapter has a WMI instance or a `PnPCapabilities` value, and the PowerShell cmdlets do not expose the checkbox. |
+| Energy-Efficient Ethernet and Green Ethernet | no-go | The saving is a small latency at most, with no measurement. The writes are vendor specific and restart the adapter. Problem reports are about EEE being on, which the user can turn off by hand. |
+| Interrupt moderation | no-go | Microsoft calls it a CPU against latency trade-off for microsecond-sensitive servers. No game measurement, more CPU in a CPU-bound game, and a restart. Revisit only if the M7 harness shows a gain. |
+| Wi-Fi power saving through the power plan | conditional go | The only item inside the existing journal and power API. No adapter restart is documented. Plugged in only. |
+| Vendor driver power modes | no-go | Unknown meaning, vendor specific names, restart. |
+
+- **Why driver properties are out:** Microsoft says the driver is restarted automatically after a change on the Advanced page, and the cmdlets restart the adapter unless told not to. With no restart the registry and the driver disagree, and the journal cannot verify the state. A restart cuts the connection at Start, at Stop and in crash recovery, which can happen mid-game.
+- **The one conditional item:** the Wi-Fi "Power Saving Mode" value in the active power plan (subgroup `19cbb8fa-5279-450e-9fac-8a3d5fedd0c1`, setting `12bbebe6-58d6-4636-95bb-3217ef867c1a`; 0 Maximum Performance, 1 Low, 2 Medium, 3 Maximum). It is read and written with `PowerReadACValueIndex` and `PowerWriteACValueIndex`, then `PowerSetActiveScheme`, as the power module (ADR-025) already does.
+  - **Gate, skip and say why otherwise:** on AC, a Wi-Fi adapter carries the default route, the setting can be read, and the AC value is not already 0. Never on battery. Never touch the battery value.
+  - **Journal first,** with the plan, subgroup, setting, original and desired values. Restore reads the live value; if it is still 0 it writes the original back and re-applies if that plan is active; if it differs it leaves it as the user's; if the plan is gone it is not restorable. It never writes a value that was not recorded. It edits the user's own plan, so a crash between apply and flush leaves the change in it until recovery runs, the same exposure as ADR-026 §3.
+  - **Before any code path:** a live check on a Wi-Fi adapter that the link does not drop and gateway pings continue while the value is applied and restored, and an M7 benchmark of round-trip time and jitter with the value at 2 and at 0, several runs each, on a PC where it was not already 0. Without that benchmark it is no-go.
+  - **Rename** the toggle to say what it does: "Wi-Fi power saving: maximum performance while plugged in". Keep it off by default.
+- **On this PC the toggle would do nothing:** the only plan, Balanced, already has the plugged-in value at 0, so apply would skip it as already in the desired state. The Wi-Fi driver is already at transmit power Highest with U-APSD off. The Ethernet adapter has Green Ethernet and Power Saving Mode enabled and EEE disabled, but its cable is out, so it carries no game traffic.
+- **Not verified:** how long Wi-Fi takes to reconnect after a driver restart. What the Realtek and MediaTek vendor keywords do. `Get-NetAdapterPowerManagement` failed on this PC without administrator rights. Whether `PowerSetActiveScheme` makes the Wi-Fi driver reassociate. Whether the `PnPCapabilities` values of Microsoft's Windows 7 note still hold. The beacon-interval papers and the Linux kernel bug report behind the Wi-Fi power-save anecdotes could not be opened. Whether other Windows builds hide the Wireless Adapter subgroup. Whether a Windscribe VPN adds an adapter when connected, which would move the default route.
+
+### Found during the review: dead switches
+
+- Six toggles in the UI look live and do nothing: "Disable Nagle packet delay", "Adapter peak power mode", "Purge standby RAM on start", "Ultimate Performance CPU plan", "Disable SSD/HDD sleep states" and "Force High-Performance GPU". Nothing in Rust reads them and the service protocol has no field for them. The last one shows ON by default. Only the session lock dims them. ADR-011 says a toggle that is not wired must not pretend to work. This is why the owner found on 13 December that the RAM purge did nothing.
+- **Recommendation:** until each review is decided, show these toggles locked, off, and marked "Under review, not available", and start the GPU one off. Remove a toggle when its review says no-go.
+
+### Decision needed from the product owner
+
+1. Nagle: no-go, remove the toggle.
+2. Adapter power: conditional go as above, with the rename, not wired until the live check and the benchmark pass.
+3. Dead switches: lock and label them now.
+- **Consequences:** nothing in the service changes with this ADR. If the owner agrees, the UI change is small and the first real work is the M7 benchmark harness, which every conditional item here waits for.
