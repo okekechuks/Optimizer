@@ -86,6 +86,82 @@ fn kind(file: &str) -> Option<&'static str> {
         .map(|&(_, what)| what)
 }
 
+/// App updaters, by file name, lowercase, and whose they are. During a
+/// session that holds updates (ADR-041) they lose network access whatever
+/// the classifier says, even when a service or another session runs them:
+/// the owner wants no update during play that they did not start (13
+/// December 2026). None of them is needed for Windows to run. Seen on the
+/// development PC: the Edge and Brave updaters (services), Office's
+/// Click-to-Run service and client, and the HidHide and ViGEm updaters
+/// (scheduled tasks). The others are the vendors' usual names.
+const UPDATERS: &[(&str, &str)] = &[
+    ("microsoftedgeupdate.exe", "Microsoft Edge's updater"),
+    ("braveupdate.exe", "Brave's updater"),
+    ("googleupdate.exe", "Google's updater"),
+    ("officeclicktorun.exe", "Microsoft Office's updater"),
+    ("officec2rclient.exe", "Microsoft Office's updater"),
+    ("adobearm.exe", "Adobe's updater"),
+    ("armsvc.exe", "Adobe's updater"),
+    ("maintenanceservice.exe", "Mozilla's updater"),
+    ("jusched.exe", "Java's updater"),
+    ("jucheck.exe", "Java's updater"),
+    // Squirrel, which Discord and other Electron apps update with. Discord
+    // itself is a separate file and keeps voice chat (D2).
+    ("update.exe", "an app updater"),
+    ("updater.exe", "an app updater"),
+    ("nefarius_hidhide_updater.exe", "HidHide's updater"),
+    ("vigembusupdater.exe", "ViGEm's updater"),
+];
+
+/// Whose updater a file is, if it is one (ADR-041).
+pub fn updater(file: &str) -> Option<&'static str> {
+    let file = file.trim().to_lowercase();
+    UPDATERS
+        .iter()
+        .find(|(name, _)| *name == file)
+        .map(|&(_, whose)| whose)
+}
+
+/// What a network plan blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every file nothing keeps online, and the updaters (ADR-031, ADR-041).
+    Everything,
+    /// The updaters only: updates are held, the rest keeps its access
+    /// (ADR-041).
+    UpdatersOnly,
+}
+
+/// The most programs the user may add to the keep-online list (GO-045). Far
+/// above any real list; a longer one is refused rather than cut, so nothing
+/// the user listed is silently blocked.
+pub const MAX_KEEP_ONLINE: usize = 128;
+
+/// The longest file name Windows allows.
+const MAX_FILE_NAME_LEN: usize = 255;
+
+/// Checks that `name` is a bare program file name such as `app.exe`, as the
+/// user may put on the keep-online list, and returns it in lowercase. The
+/// error says why not, in words the UI can show.
+pub fn check_file_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > MAX_FILE_NAME_LEN
+        || name
+            .chars()
+            .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+    {
+        return Err(format!(
+            "'{name}' must be a program's file name such as app.exe, not a path"
+        ));
+    }
+    let lower = name.to_lowercase();
+    if lower.len() <= 4 || !lower.ends_with(".exe") {
+        return Err(format!("'{name}' must be an .exe file name"));
+    }
+    Ok(lower)
+}
+
 /// The keep-online list: the built-in names, and the programs the user added
 /// (D6, GO-045).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,12 +175,33 @@ impl KeepOnline {
         Self::default()
     }
 
+    /// The built-in names and the programs the user listed, each checked
+    /// with [`check_file_name`]. The first name that fails, or a list longer
+    /// than [`MAX_KEEP_ONLINE`], refuses the whole list.
+    pub fn with_names<S: AsRef<str>>(names: &[S]) -> Result<Self, String> {
+        if names.len() > MAX_KEEP_ONLINE {
+            return Err(format!(
+                "the keep-online list may have at most {MAX_KEEP_ONLINE} programs"
+            ));
+        }
+        let mut keep = Self::new();
+        for name in names {
+            keep.added.insert(check_file_name(name.as_ref())?);
+        }
+        Ok(keep)
+    }
+
     /// Keeps every program file with this name online.
     pub fn add(&mut self, file_name: &str) {
         let name = file_name.trim().to_lowercase();
         if !name.is_empty() {
             self.added.insert(name);
         }
+    }
+
+    /// The programs the user added, lowercase.
+    pub fn added(&self) -> impl Iterator<Item = &str> {
+        self.added.iter().map(String::as_str)
     }
 
     /// Why a file with this name, lowercase, stays online, if it does.
@@ -139,6 +236,36 @@ pub fn access(
     ctx: &Context<'_>,
     keep: &KeepOnline,
 ) -> Access {
+    access_in(Scope::Everything, process, facts, ctx, keep)
+}
+
+/// [`access`] for a plan of `scope`. The user's own keep-online list comes
+/// first, then the updaters, which are blocked in both scopes (ADR-041).
+pub fn access_in(
+    scope: Scope,
+    process: &ProcessInfo,
+    facts: &Facts,
+    ctx: &Context<'_>,
+    keep: &KeepOnline,
+) -> Access {
+    let image = ImagePath::parse(&process.image);
+    let file = image.file;
+    if keep.added.contains(&file) {
+        return Access::Keep(format!("{file} is on your keep-online list"));
+    }
+    if updater(&file).is_some() {
+        // A rule names a full path. Without one, as for a service's process
+        // when this runs without administrator rights, nothing can be
+        // blocked.
+        return if image.has_folders {
+            Access::Block
+        } else {
+            Access::Keep(format!("{file}: its folder is not known"))
+        };
+    }
+    if scope == Scope::UpdatersOnly {
+        return Access::Keep(format!("{file} is not an updater"));
+    }
     let no_audio = AudioSessions::default();
     let ctx = Context {
         profiles: ctx.profiles,
@@ -151,7 +278,7 @@ pub fn access(
     if let Classification::Protected(p) = classify(process, facts, &ctx) {
         return Access::Keep(format!("{}: {}", p.category.label(), p.detail));
     }
-    match keep.reason(&ImagePath::parse(&process.image).file) {
+    match keep.reason(&file) {
         Some(why) => Access::Keep(why),
         None => Access::Block,
     }
@@ -235,13 +362,25 @@ impl Plan {
 /// live system).
 pub fn plan<'a>(
     processes: impl IntoIterator<Item = &'a ProcessInfo>,
+    facts: impl FnMut(&ProcessInfo) -> Facts,
+    ctx: &Context<'_>,
+    keep: &KeepOnline,
+) -> Plan {
+    plan_in(Scope::Everything, processes, facts, ctx, keep)
+}
+
+/// [`plan`] for a plan of `scope` (ADR-041).
+pub fn plan_in<'a>(
+    scope: Scope,
+    processes: impl IntoIterator<Item = &'a ProcessInfo>,
     mut facts: impl FnMut(&ProcessInfo) -> Facts,
     ctx: &Context<'_>,
     keep: &KeepOnline,
 ) -> Plan {
     let mut plan = Plan::new();
     for process in processes {
-        let access = access(process, &facts(process), ctx, keep);
+        // An updater needs no facts: it is blocked whatever they say.
+        let access = access_in(scope, process, &facts(process), ctx, keep);
         plan.add(process, access);
     }
     plan
@@ -544,5 +683,92 @@ mod tests {
                 .map(|p| p.category),
             None::<Category>
         );
+    }
+
+    #[test]
+    fn the_user_lists_program_file_names_only() {
+        assert_eq!(check_file_name(" Brave.EXE ").unwrap(), "brave.exe");
+        for bad in [
+            "",
+            ".exe",
+            "brave",
+            "notes.txt",
+            r"C:\Apps\brave.exe",
+            "../brave.exe",
+            "a:b.exe",
+            "tab\tname.exe",
+        ] {
+            assert!(check_file_name(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert!(check_file_name(&format!("{}.exe", "a".repeat(251))).is_ok());
+        assert!(check_file_name(&format!("{}.exe", "a".repeat(252))).is_err());
+
+        let keep = KeepOnline::with_names(&["Brave.exe", "code.exe", "brave.exe"]).unwrap();
+        assert_eq!(keep.added().collect::<Vec<_>>(), ["brave.exe", "code.exe"]);
+        assert_eq!(
+            keep.reason("brave.exe").as_deref(),
+            Some("brave.exe is on your keep-online list")
+        );
+        // One bad name refuses the whole list, so nothing is half applied.
+        assert!(KeepOnline::with_names(&["code.exe", r"C:\code.exe"]).is_err());
+        let long: Vec<String> = (0..=MAX_KEEP_ONLINE).map(|i| format!("p{i}.exe")).collect();
+        assert!(KeepOnline::with_names(&long[..]).is_err());
+        assert!(KeepOnline::with_names(&long[..MAX_KEEP_ONLINE]).is_ok());
+    }
+
+    const BRAVE_EXE: &str = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+
+    #[test]
+    fn updaters_lose_the_internet_even_as_services_unless_the_user_keeps_them() {
+        let edge = info(
+            30,
+            600,
+            Some(0),
+            r"\Device\HarddiskVolume3\Program Files (x86)\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe",
+        );
+        let brave = app(31, BRAVE_EXE);
+        let mut world = World::new(&[edge.clone(), brave.clone()]);
+        // A service in session 0 is otherwise kept online.
+        let system = Facts {
+            account: Some(Account::Windows),
+            ..Facts::ordinary()
+        };
+        assert_eq!(world.access_with(&edge, &system), Access::Block);
+        let ctx = world.ctx();
+        let only = |p: &ProcessInfo| access_in(Scope::UpdatersOnly, p, &system, &ctx, &world.keep);
+        assert_eq!(only(&edge), Access::Block);
+        // Holding updates alone leaves every other program online.
+        assert!(matches!(only(&brave), Access::Keep(_)));
+        // Without its folder, as Windows gives a service's process to a
+        // program without administrator rights, there is no path to block.
+        let bare = info(32, 600, Some(0), "OfficeClickToRun.exe");
+        assert!(matches!(only(&bare), Access::Keep(_)));
+        assert!(matches!(world.access_with(&bare, &system), Access::Keep(_)));
+        // The user's own list wins.
+        world.keep.add("microsoftedgeupdate.exe");
+        assert!(matches!(world.access_with(&edge, &system), Access::Keep(_)));
+    }
+
+    #[test]
+    fn the_updater_names_are_well_formed_and_not_on_the_other_lists() {
+        let mut seen = BTreeSet::new();
+        for (name, whose) in UPDATERS {
+            assert!(
+                name.ends_with(".exe") && *name == name.to_lowercase(),
+                "{name}"
+            );
+            assert!(seen.insert(*name), "{name} listed twice");
+            assert!(!whose.is_empty());
+            assert!(crate::rules::by_name(name).is_none(), "{name} is protected");
+            assert!(
+                BUILT_IN.iter().all(|(n, _)| n != name),
+                "{name} is kept online"
+            );
+        }
+        assert_eq!(
+            updater("MicrosoftEdgeUpdate.exe"),
+            Some("Microsoft Edge's updater")
+        );
+        assert_eq!(updater("discord.exe"), None);
     }
 }
