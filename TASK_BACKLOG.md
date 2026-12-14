@@ -349,3 +349,11 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **M5:** telemetry is honest about unsupported sensors and has measured overhead.
 - **M6:** approved UI controls map to service-reported state.
 - **M7:** compatibility, performance, recovery, signing, and release checks pass.
+
+## Later features (not scheduled)
+
+### GO-080 — Improve input delay during a session
+- Owner request, 15 December 2026: input delay has been bad lately and should be improved in a later feature.
+- Evidence to start from: the 13 December diagnosis in memory (RAM nearly full, heavy page reads during Apex, Windows Update and Store installs busy, DPC time low).
+- **Acceptance:** a measured before and after on the development PC for input-to-frame latency and page reads, in the same scenario; no claim of a gain that is not measured; every change journaled and restorable; no process killed, suspended or given Realtime priority.
+- **Status:** Not started. Builds on the background throttle (ADR-032) and the memory trim idea in the 13 December discussion. Needs a measurement harness first (GO-070).
