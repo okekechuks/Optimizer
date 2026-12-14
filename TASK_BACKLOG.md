@@ -318,7 +318,11 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 
 ### GO-072 — Test optimisation benefit and regressions
 - Run repeated baseline/optimised trials.
-- **Acceptance:** report median FPS, 1% lows, frame-time distribution, temperatures and variance; no unsupported performance claim.
+- **Owner request, 15 December 2026:** once production is done, compare the app active and inactive side by side, to see whether it actually helps: input latency, ping and packet loss, frame rate and smoothness.
+- **Protocol to use:** the same game, scenario, map or route and time of day for both states. Alternate off and on runs so drift cannot favour one side. Several runs each, with medians and spread reported. The app's state, power source and background load are recorded for each run.
+- **Measures:** frame rate and 1% lows, and frame-time distribution, from PresentMon. Input latency from a measured source such as the NVIDIA overlay's PC latency, or a measurement tool, and never from an estimate. Ping and packet loss to the game server, recorded for the same route. ICMP to the gateway is not a substitute for the game's own UDP traffic and is reported as a different measure.
+- **Acceptance:** report median FPS, 1% lows, frame-time distribution, latency, ping and packet loss, temperatures and variance for both states; no unsupported performance claim. A null result is reported as a null result.
+- **Dependency:** GO-070 harness and GO-071 overhead. Live game runs need the owner's go and the dev PC checks (idle, no foreground surprise, no build running).
 
 ### GO-073 — Test crash/reboot/recovery matrix
 - Kill UI, crash service, interrupt apply/restore, reboot mid-session.
