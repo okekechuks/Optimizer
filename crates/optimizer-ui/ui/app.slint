@@ -13,11 +13,14 @@ export enum SessionState { Idle, Preparing, Active, Restoring, Attention }
 
 // One telemetry tile. `usage` is -1 when the value is not available;
 // `usage-text` then explains why instead of showing a made-up number.
+// `stale` is true when the value is the last real reading, shown dimmed
+// because the latest read failed (GO-060).
 export struct MetricView {
     value: string,
     sub: string,
     usage: int,
     usage-text: string,
+    stale: bool,
 }
 
 export struct SystemStats {
@@ -66,7 +69,7 @@ component TelemetryCard inherits Rectangle {
                 text: root.metric.value;
                 font-size: 22px;
                 font-weight: 700;
-                color: root.text-main;
+                color: root.metric.stale ? root.text-muted : root.text-main;
             }
             Text {
                 text: root.metric.sub;

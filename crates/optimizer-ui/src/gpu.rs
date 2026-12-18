@@ -71,12 +71,11 @@ impl From<Luid> for LUID {
     }
 }
 
-/// The hardware GPUs of this PC.
-pub fn adapters() -> Vec<Adapter> {
+/// The hardware GPUs of this PC. `None` when DXGI could not be opened, which
+/// is a failure and not the same as a PC with no GPU (an empty list).
+pub fn try_adapters() -> Option<Vec<Adapter>> {
     // SAFETY: creates a COM object; no apartment is needed for DXGI.
-    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-        return Vec::new();
-    };
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
     let mut found = Vec::new();
     for index in 0.. {
         // SAFETY: plain COM calls; the error ends the list.
@@ -104,7 +103,7 @@ pub fn adapters() -> Vec<Adapter> {
             dedicated: desc.DedicatedVideoMemory as u64,
         });
     }
-    found
+    Some(found)
 }
 
 /// The GPU to show: the one with the most memory of its own, which is the
@@ -351,11 +350,18 @@ pub struct Reading {
     pub idle: bool,
     /// The usage counters could not be read.
     pub usage_unavailable: bool,
+    /// DXGI could not be opened, so it is not known whether there is a GPU.
+    pub adapter_failed: bool,
+    /// The driver reports no temperature sensor, as against a read that
+    /// failed.
+    pub no_temperature_sensor: bool,
 }
 
 /// Samples the main GPU. Sampled only while the window is shown.
 pub struct Sampler {
     adapter: Option<Adapter>,
+    /// DXGI could not be opened when the sampler was made.
+    adapters_failed: bool,
     usage: Option<UsageCounter>,
     temperature: Option<Temperature>,
     /// The usage counters have been collected once.
@@ -364,22 +370,35 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new() -> Self {
-        let adapter = main_adapter(&adapters()).cloned();
+        let listed = try_adapters();
+        let adapters_failed = listed.is_none();
+        let adapter = listed.as_deref().and_then(main_adapter).cloned();
         let temperature = adapter.as_ref().and_then(|a| Temperature::open(a.luid));
         Self {
             usage: adapter.as_ref().and_then(|_| UsageCounter::open()),
             adapter,
+            adapters_failed,
             temperature,
             primed: false,
         }
     }
 
+    /// Starts the usage rate over: the next sample only sets a baseline. Used
+    /// after a gap in sampling, so that no figure averages the gap.
+    pub fn restart(&mut self) {
+        self.primed = false;
+    }
+
     pub fn sample(&mut self) -> Reading {
         let Some(adapter) = &self.adapter else {
-            return Reading::default();
+            return Reading {
+                adapter_failed: self.adapters_failed,
+                ..Reading::default()
+            };
         };
         let mut reading = Reading {
             name: Some(adapter.name.clone()),
+            no_temperature_sensor: self.temperature.is_none(),
             ..Reading::default()
         };
         let Some(counter) = self.usage.as_mut() else {
