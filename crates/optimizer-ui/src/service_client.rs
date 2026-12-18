@@ -464,11 +464,17 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
             was(left_alone)
         ));
     }
+    // True whatever the block's scope: a session that cuts only the app
+    // updaters leaves every other program online too.
     if net.changed > 0 && net.skipped > 0 {
         text.push_str(&format!(
-            " {} {} kept online.",
-            programs(net.skipped),
-            was(net.skipped)
+            " {} other {} the internet.",
+            net.skipped,
+            if net.skipped == 1 {
+                "program keeps"
+            } else {
+                "programs keep"
+            }
         ));
     }
     if power.present && power.changed == 0 && power.failed == 0 {
@@ -957,7 +963,10 @@ mod tests {
             text.contains("3 background apps were left alone."),
             "{text}"
         );
-        assert!(text.contains("140 programs were kept online."), "{text}");
+        assert!(
+            text.contains("140 other programs keep the internet."),
+            "{text}"
+        );
         assert!(text.contains("Windows Update was left as it is"), "{text}");
         // All of it is a full success: nothing failed.
         assert!(!text.contains("Partly applied"), "{text}");

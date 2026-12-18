@@ -814,7 +814,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-043 — The report says how the session went and what a Stop put back (GO-065)
 
-- **Status:** Implemented; unit tests pass (18 December 2026). Protocol version 10. Not seen on screen yet. Not run against the installed service: it needs the new service installed.
+- **Status:** Implemented; unit tests pass (18 December 2026). Protocol version 10. Run live against the installed service on 19 December 2026 (see below). Not seen on screen yet.
 - **Date:** 18 December 2026
 - **Context:** The 13 December review of GO-065 found that the app could not tell full success from partial success. A start in which one module failed stayed green "Console Mode Active". A failed-only module was preceded by "Nothing on the system needed changing". Skipped and failed counts were mostly not shown. After Stop the app said only that the system was ready: the service clears every module at Stop, and `ModuleOutcome::Restored` was never produced, so nothing said what was put back, or that a change was left because its setting had moved.
 - **Decision:**
@@ -825,3 +825,9 @@ Record decisions here before implementation hardens them into code. Each entry s
   - **The text stays compact on purpose.** The home card is a fixed 220 px with a button, so there is room for about five lines of 13 px text. A per-module list does not fit there. If the owner wants one, it needs its own place on the screen.
 - **Not done:** `ModuleOutcome::Restored` is still never produced; the restore report replaces it for the UI. A report for the Stop that restores nothing is not kept (`restore` is empty). The text stays until the next session starts, so a day-old "Settings restored" can show; this is deliberate, because it also tells the user that recovery cleaned up after a crash.
 - **Consequences:** a UI and a service of different versions say so and ask for a reinstall, as for every protocol change. The service must be reinstalled to send `restore`.
+- **Tested live** on 19 December 2026. The new service (hash 98D7C77A…DD910F) replaced the installed one and answered with protocol version 10. One session with the background throttle and the update hold on, no game running, nothing else:
+  - The status listed the two background modules with 0 changed, 0 skipped and 0 failed (no game was running; why nothing was throttled was not checked), Windows Update applied with 1 change, and the network block applied with 4 changes (`braveupdate.exe`, `microsoftedgeupdate.exe`, `officeclicktorun.exe`, `updater.exe`) and 126 to 127 kept.
+  - Through the app's own text code that status reads "Session active. Windows Update paused, internet cut for 4 programs. 126 other programs keep the internet." The verdict was full.
+  - Stop finished in the same second it was sent, and the status then carried `restore` with 1 restored, 0 not restorable and 0 remaining, which reads "Settings restored: 1 change put back. Your system is ready for optimisation."
+  - The six Windows Update pause values were back exactly as before, and Windows listed no rule of this product.
+- **Scope wording, found live:** in a session that only holds updates, the network module counts every running program that is not an updater as "kept", which is 126 here. "Kept online" would suggest a choice, so the text says "126 other programs keep the internet", which is true in both scopes. The text still says "internet cut for 4 programs" and cannot say they are updaters, because the status does not carry the block's scope. Saying so needs a new field on the network status and another protocol version. Not done.
