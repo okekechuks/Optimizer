@@ -539,7 +539,7 @@ fn restore_text(restore: &RestoreReport) -> String {
     if restore.not_restorable > 0 {
         let n = restore.not_restorable;
         parts.push(format!(
-            "{} {} left as {} because the setting was no longer as the session left it (see the service log).",
+            "{} {} left as {} because the program closed or its setting changed (see the service log).",
             changes(n),
             was(n),
             if n == 1 { "it is" } else { "they are" }
