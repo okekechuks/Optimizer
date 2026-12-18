@@ -11,8 +11,8 @@ use std::time::Duration;
 use optimizer_core::frame;
 use optimizer_core::protocol::{
     AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, ModuleId, ModuleReport, NetworkStatus,
-    Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, ServerMessage, ServiceIssue,
-    ServiceStatus,
+    Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request, RestoreReport, ServerMessage,
+    ServiceIssue, ServiceStatus,
 };
 use optimizer_core::session::SessionState as CoreState;
 use process_engine::{AudioSessions, AudioState};
@@ -22,7 +22,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-use crate::{GameRow, MainWindow, SessionState};
+use crate::{GameRow, MainWindow, ReportVerdict, SessionState};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -335,90 +335,217 @@ fn apply_message(
     Ok(())
 }
 
+/// "1 background app", "3 background apps".
+fn plural(n: u32, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn apps(n: u32) -> String {
+    plural(n, "background app", "background apps")
+}
+
+fn programs(n: u32) -> String {
+    plural(n, "program", "programs")
+}
+
+fn changes(n: u32) -> String {
+    plural(n, "change", "changes")
+}
+
+/// "it was" for one, "they were" for more.
+fn was(n: u32) -> &'static str {
+    if n == 1 { "was" } else { "were" }
+}
+
+/// What one module reported, or nothing when it is not in the report.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    present: bool,
+    changed: u32,
+    skipped: u32,
+    failed: u32,
+}
+
+fn tally(modules: &[ModuleReport], id: ModuleId) -> Tally {
+    modules
+        .iter()
+        .find(|m| m.module == id)
+        .map_or_else(Tally::default, |m| Tally {
+            present: true,
+            changed: m.changed,
+            skipped: m.skipped,
+            failed: m.failed,
+        })
+}
+
+/// How the session's start went, for the title and colour (GO-065). Full
+/// when nothing failed, partial when something failed but something was
+/// changed, failed when something failed and nothing was changed. A module
+/// that left everything alone is not a failure.
+pub fn session_verdict(modules: &[ModuleReport]) -> ReportVerdict {
+    let failed = modules.iter().any(|m| m.failed > 0);
+    let changed = modules.iter().any(|m| m.changed > 0);
+    match (failed, changed) {
+        (false, _) => ReportVerdict::Full,
+        (true, true) => ReportVerdict::Partial,
+        (true, false) => ReportVerdict::Failed,
+    }
+}
+
 /// What the service reports it changed, in words. Only what it reports:
 /// nothing is claimed that the service did not do (ADR-011). `watching` is
 /// whether the service still sees programs start, which background
 /// throttling of later programs needs.
+///
+/// A session that was not fully applied says so first, then what was done,
+/// what was left alone, and what failed, with counts (GO-065).
 fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     if modules.is_empty() {
         // Some toggles are shown but not yet applied by the service.
         return "None of the optimisations this version can apply are turned on, so nothing on the system was changed.".into();
     }
-    let count = |id| {
-        modules
-            .iter()
-            .find(|m| m.module == id)
-            .map_or((0, 0), |m| (m.changed, m.failed))
-    };
-    let apps = |n: u32| {
-        if n == 1 {
-            "1 background app".to_owned()
-        } else {
-            format!("{n} background apps")
-        }
-    };
-    let (eco, eco_failed) = count(ModuleId::ProcessEcoqos);
-    let (priority, priority_failed) = count(ModuleId::ProcessPriority);
-    let (power, power_failed) = count(ModuleId::PowerScheme);
-    let (net, net_failed) = count(ModuleId::NetworkBlocklist);
-    let (updates, updates_failed) = count(ModuleId::WindowsUpdate);
+    let eco = tally(modules, ModuleId::ProcessEcoqos);
+    let priority = tally(modules, ModuleId::ProcessPriority);
+    let power = tally(modules, ModuleId::PowerScheme);
+    let net = tally(modules, ModuleId::NetworkBlocklist);
+    let updates = tally(modules, ModuleId::WindowsUpdate);
+    let verdict = session_verdict(modules);
+    let failures = verdict != ReportVerdict::Full;
+
     let mut done = Vec::new();
-    if power > 0 {
+    if power.changed > 0 {
         done.push("High Performance power plan on".to_owned());
     }
-    if updates > 0 {
+    if updates.changed > 0 {
         done.push("Windows Update paused".to_owned());
     }
-    if net > 0 {
-        done.push(if net == 1 {
-            "internet cut for 1 program".to_owned()
-        } else {
-            format!("internet cut for {net} programs")
-        });
+    if net.changed > 0 {
+        done.push(format!("internet cut for {}", programs(net.changed)));
     }
-    if eco > 0 {
-        done.push(format!("EcoQoS set on {}", apps(eco)));
+    if eco.changed > 0 {
+        done.push(format!("EcoQoS set on {}", apps(eco.changed)));
     }
-    if priority > 0 {
-        done.push(format!("priority lowered on {}", apps(priority)));
+    if priority.changed > 0 {
+        done.push(format!("priority lowered on {}", apps(priority.changed)));
     }
-    let background_on = modules.iter().any(|m| {
-        matches!(
-            m.module,
-            ModuleId::ProcessEcoqos | ModuleId::ProcessPriority
-        )
-    });
-    let mut text = if done.is_empty() && background_on && watching {
-        "No background apps needed throttling so far; any that start are throttled then.".to_owned()
-    } else if done.is_empty() && background_on {
-        "No background apps were throttled.".to_owned()
-    } else if done.is_empty() {
-        "Nothing on the system needed changing.".to_owned()
-    } else {
+    let background_on = eco.present || priority.present;
+    let mut text = match verdict {
+        ReportVerdict::Partial => "Partly applied. ".to_owned(),
+        ReportVerdict::Failed => "Nothing could be applied. ".to_owned(),
+        ReportVerdict::Full => String::new(),
+    };
+    if !done.is_empty() {
         let joined = done.join(", ");
         let mut chars = joined.chars();
         let first = chars
             .next()
             .map(|c| c.to_uppercase().collect::<String>())
             .unwrap_or_default();
-        format!("{first}{}.", chars.as_str())
-    };
-    if modules.iter().any(|m| m.module == ModuleId::PowerScheme) && power == 0 && power_failed == 0
-    {
+        text.push_str(&format!("{first}{}.", chars.as_str()));
+    } else if !failures && background_on && watching {
+        text.push_str(
+            "No background apps needed throttling so far; any that start are throttled then.",
+        );
+    } else if !failures && background_on {
+        text.push_str("No background apps were throttled.");
+    } else if !failures {
+        text.push_str("Nothing on the system needed changing.");
+    }
+    // What was left alone, so a count that looks small is not a surprise.
+    let left_alone = eco.skipped.max(priority.skipped);
+    if eco.changed + priority.changed > 0 && left_alone > 0 {
+        text.push_str(&format!(
+            " {} {} left alone.",
+            apps(left_alone),
+            was(left_alone)
+        ));
+    }
+    if net.changed > 0 && net.skipped > 0 {
+        text.push_str(&format!(
+            " {} {} kept online.",
+            programs(net.skipped),
+            was(net.skipped)
+        ));
+    }
+    if power.present && power.changed == 0 && power.failed == 0 {
         text.push_str(" The power plan was left as it is (see the service log for why).");
     }
-    if net_failed > 0 && net == 0 {
-        text.push_str(" Internet isolation could not start, so no program was cut off (see the service log for why).");
-    } else if net_failed > 0 {
-        text.push_str(" Some programs could not be cut off and keep the internet.");
+    if updates.present && updates.changed == 0 && updates.failed == 0 {
+        text.push_str(" Windows Update was left as it is (see the service log for why).");
     }
-    if updates_failed > 0 {
+    // What failed, and that a failed change was left as it was.
+    if net.failed > 0 && net.changed == 0 {
+        text.push_str(" Internet isolation could not start, so no program was cut off (see the service log for why).");
+    } else if net.failed > 0 {
+        text.push_str(&format!(
+            " {} could not be cut off and {} the internet.",
+            programs(net.failed),
+            if net.failed == 1 { "keeps" } else { "keep" }
+        ));
+    }
+    if updates.failed > 0 {
         text.push_str(" Windows Update could not be paused (see the service log for why).");
     }
-    if eco_failed + priority_failed + power_failed > 0 {
-        text.push_str(" Some changes could not be made; they were left as they were.");
+    if power.failed > 0 {
+        text.push_str(" The power plan could not be changed and was left as it was.");
     }
-    text
+    let left = |n: u32| {
+        if n == 1 {
+            "it was left as it was"
+        } else {
+            "they were left as they were"
+        }
+    };
+    if eco.failed > 0 {
+        text.push_str(&format!(
+            " EcoQoS could not be set on {}; {}.",
+            apps(eco.failed),
+            left(eco.failed)
+        ));
+    }
+    if priority.failed > 0 {
+        text.push_str(&format!(
+            " Priority could not be lowered on {}; {}.",
+            apps(priority.failed),
+            left(priority.failed)
+        ));
+    }
+    // The verdict ends in a space and a sentence after it starts with one.
+    text.replace("  ", " ").trim().to_owned()
+}
+
+/// What a Stop, or the recovery at service start, put back, in words
+/// (GO-065). Only what the service counted.
+fn restore_text(restore: &RestoreReport) -> String {
+    let mut parts = Vec::new();
+    if restore.restored > 0 {
+        parts.push(format!(
+            "Settings restored: {} put back.",
+            changes(restore.restored)
+        ));
+    } else if restore.remaining == 0 {
+        parts.push("Nothing was put back.".to_owned());
+    }
+    if restore.not_restorable > 0 {
+        let n = restore.not_restorable;
+        parts.push(format!(
+            "{} {} left as {} because the setting was no longer as the session left it (see the service log).",
+            changes(n),
+            was(n),
+            if n == 1 { "it is" } else { "they are" }
+        ));
+    }
+    if restore.remaining > 0 {
+        parts.push(format!(
+            "{} could not be put back yet.",
+            changes(restore.remaining)
+        ));
+    }
+    parts.join(" ")
 }
 
 fn ui_state(state: CoreState) -> SessionState {
@@ -434,6 +561,20 @@ fn ui_state(state: CoreState) -> SessionState {
 pub fn status_text(status: &ServiceStatus) -> String {
     let watching = !status.issues.contains(&ServiceIssue::DetectionUnavailable);
     let applied = modules_text(&status.modules, watching);
+    // After a Stop the modules are gone, so what was put back comes from the
+    // restore report (GO-065).
+    let restore = status.restore.as_ref().map(restore_text);
+    let ready = match &restore {
+        Some(done) => format!("{done} Your system is ready for optimisation."),
+        None => "Your system is ready for optimisation.".to_owned(),
+    };
+    let needs_restore = match &restore {
+        Some(done) => format!("{done} Select Restore settings to try again."),
+        None => {
+            "Some changes could not be applied or restored. Select Restore settings to try again."
+                .to_owned()
+        }
+    };
     let base = match status.state {
         CoreState::Idle if !status.os_supported => {
             "This Windows version is not supported. Game Optimizer needs Windows 11 24H2 or later."
@@ -446,7 +587,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         CoreState::Idle if status.issues.contains(&ServiceIssue::JournalUnavailable) => {
             journal_problem()
         }
-        CoreState::Idle => "Your system is ready for optimisation.",
+        CoreState::Idle => ready.as_str(),
         CoreState::Preparing => "Checking which optimisations can be applied.",
         CoreState::Active => applied.as_str(),
         CoreState::Restoring => "Returning settings to their previous values.",
@@ -455,9 +596,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         {
             "Changes made by another version of Game Optimizer are still in effect, and this version cannot undo them. Install the version that made them, or ask an administrator to check the recovery journal in %ProgramData%\\GameOptimizer\\journal."
         }
-        CoreState::AttentionRequired => {
-            "Some changes could not be applied or restored. Select Restore settings to try again."
-        }
+        CoreState::AttentionRequired => needs_restore.as_str(),
     };
     let rules_left = if status.issues.contains(&ServiceIssue::NetworkRulesLeft) {
         " Windows may still hold a network rule of Game Optimizer, so a program may stay offline. Restarting the PC removes it."
@@ -537,6 +676,7 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     let following = follows_game(status.state);
     crate::foreground::watch_for(status.session_id.filter(|_| following));
     ui.set_status_detail(status_text(status).into());
+    ui.set_report_verdict(session_verdict(&status.modules));
     apply_network_status(ui, status.network.as_ref());
     match games_problem(&status.issues) {
         Some(problem) => {
@@ -686,7 +826,13 @@ mod tests {
         );
         assert!(!text.contains("could not"));
         s.modules[1] = report(ModuleId::ProcessPriority, 1, 0, 1);
-        assert!(status_text(&s).contains("Some changes could not be made"));
+        let text = status_text(&s);
+        assert!(
+            text.contains(
+                "Priority could not be lowered on 1 background app; it was left as it was."
+            ),
+            "{text}"
+        );
 
         s.modules = vec![report(ModuleId::PowerScheme, 1, 0, 0)];
         assert!(status_text(&s).contains("High Performance power plan on."));
@@ -710,7 +856,7 @@ mod tests {
         s.modules = vec![report(ModuleId::NetworkBlocklist, 0, 0, 1)];
         assert!(status_text(&s).contains("Internet isolation could not start"));
         s.modules = vec![report(ModuleId::NetworkBlocklist, 3, 0, 1)];
-        assert!(status_text(&s).contains("Some programs could not be cut off"));
+        assert!(status_text(&s).contains("1 program could not be cut off and keeps the internet."));
         s.modules = vec![report(ModuleId::WindowsUpdate, 1, 0, 0)];
         assert!(status_text(&s).contains("Windows Update paused."));
         s.modules = vec![report(ModuleId::WindowsUpdate, 0, 0, 1)];
@@ -719,6 +865,171 @@ mod tests {
         let mut idle = status(CoreState::Idle, true);
         idle.issues = vec![ServiceIssue::NetworkRulesLeft];
         assert!(status_text(&idle).contains("Restarting the PC removes it."));
+    }
+
+    #[test]
+    fn the_verdict_tells_full_success_from_partial_and_failed() {
+        let report = ModuleReport::from_counts;
+        assert_eq!(session_verdict(&[]), ReportVerdict::Full);
+        // Leaving things alone is not a failure.
+        assert_eq!(
+            session_verdict(&[
+                report(ModuleId::PowerScheme, 0, 1, 0),
+                report(ModuleId::ProcessEcoqos, 0, 4, 0),
+            ]),
+            ReportVerdict::Full
+        );
+        assert_eq!(
+            session_verdict(&[
+                report(ModuleId::PowerScheme, 1, 0, 0),
+                report(ModuleId::WindowsUpdate, 0, 0, 1),
+            ]),
+            ReportVerdict::Partial
+        );
+        // A module that changed some and failed some is partial on its own.
+        assert_eq!(
+            session_verdict(&[report(ModuleId::NetworkBlocklist, 3, 0, 1)]),
+            ReportVerdict::Partial
+        );
+        assert_eq!(
+            session_verdict(&[
+                report(ModuleId::PowerScheme, 0, 1, 0),
+                report(ModuleId::NetworkBlocklist, 0, 0, 1),
+            ]),
+            ReportVerdict::Failed
+        );
+    }
+
+    #[test]
+    fn a_session_not_fully_applied_says_so_first_with_counts() {
+        let mut s = status(CoreState::Active, true);
+        let report = ModuleReport::from_counts;
+        s.modules = vec![
+            report(ModuleId::PowerScheme, 1, 0, 0),
+            report(ModuleId::WindowsUpdate, 0, 0, 1),
+            report(ModuleId::ProcessEcoqos, 5, 0, 2),
+        ];
+        let text = status_text(&s);
+        assert!(
+            text.starts_with("Session active. Partly applied. "),
+            "{text}"
+        );
+        assert!(text.contains("High Performance power plan on, EcoQoS set on 5 background apps."));
+        assert!(
+            text.contains("Windows Update could not be paused"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "EcoQoS could not be set on 2 background apps; they were left as they were."
+            ),
+            "{text}"
+        );
+
+        // Nothing changed and something failed: no claim that nothing needed
+        // changing, even with a module that only left things alone first.
+        s.modules = vec![
+            report(ModuleId::PowerScheme, 0, 1, 0),
+            report(ModuleId::NetworkBlocklist, 0, 0, 1),
+        ];
+        let text = status_text(&s);
+        assert!(text.contains("Nothing could be applied."), "{text}");
+        assert!(!text.contains("needed changing"), "{text}");
+        assert!(text.contains("power plan was left as it is"), "{text}");
+        assert!(
+            text.contains("Internet isolation could not start"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_was_left_alone_is_counted() {
+        let mut s = status(CoreState::Active, true);
+        let report = ModuleReport::from_counts;
+        s.modules = vec![
+            report(ModuleId::ProcessEcoqos, 2, 3, 0),
+            report(ModuleId::ProcessPriority, 2, 3, 0),
+            report(ModuleId::NetworkBlocklist, 12, 140, 0),
+            report(ModuleId::WindowsUpdate, 0, 1, 0),
+        ];
+        let text = status_text(&s);
+        assert!(
+            text.contains("3 background apps were left alone."),
+            "{text}"
+        );
+        assert!(text.contains("140 programs were kept online."), "{text}");
+        assert!(text.contains("Windows Update was left as it is"), "{text}");
+        // All of it is a full success: nothing failed.
+        assert!(!text.contains("Partly applied"), "{text}");
+        s.modules = vec![report(ModuleId::ProcessEcoqos, 1, 1, 0)];
+        assert!(status_text(&s).contains("1 background app was left alone."));
+    }
+
+    #[test]
+    fn what_a_stop_put_back_is_said_after_it() {
+        let restored = RestoreReport {
+            restored: 14,
+            not_restorable: 0,
+            remaining: 0,
+        };
+        let mut s = status(CoreState::Idle, true);
+        assert_eq!(status_text(&s), "Your system is ready for optimisation.");
+        s.restore = Some(restored);
+        assert_eq!(
+            status_text(&s),
+            "Settings restored: 14 changes put back. Your system is ready for optimisation."
+        );
+        s.restore = Some(RestoreReport {
+            restored: 1,
+            not_restorable: 2,
+            remaining: 0,
+        });
+        let text = status_text(&s);
+        assert!(
+            text.starts_with(
+                "Settings restored: 1 change put back. 2 changes were left as they are"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("(see the service log)"), "{text}");
+        // Nothing put back at all is not called a restore.
+        s.restore = Some(RestoreReport {
+            restored: 0,
+            not_restorable: 1,
+            remaining: 0,
+        });
+        let text = status_text(&s);
+        assert!(
+            text.starts_with("Nothing was put back. 1 change was left as it is"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_failed_stop_says_how_much_is_still_to_do() {
+        let mut s = status(CoreState::AttentionRequired, true);
+        // A failed start has no restore report: the general text.
+        assert!(status_text(&s).starts_with("Some changes could not be applied or restored."));
+        s.restore = Some(RestoreReport {
+            restored: 12,
+            not_restorable: 0,
+            remaining: 2,
+        });
+        let text = status_text(&s);
+        assert_eq!(
+            text,
+            "Settings restored: 12 changes put back. 2 changes could not be put back yet. Select Restore settings to try again."
+        );
+        // Nothing was put back and everything is still to do.
+        s.restore = Some(RestoreReport {
+            restored: 0,
+            not_restorable: 0,
+            remaining: 3,
+        });
+        assert_eq!(
+            status_text(&s),
+            "3 changes could not be put back yet. Select Restore settings to try again."
+        );
     }
 
     #[test]

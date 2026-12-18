@@ -25,7 +25,7 @@ use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
     AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, MAX_AUDIO_SESSIONS, ModuleId,
     ModuleReport, NetworkStatus, Outcome, PIPE_NAME, PROTOCOL_VERSION, RejectReason, Request,
-    ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
+    RestoreReport, ServerMessage, ServiceIssue, ServiceStatus, SessionGame,
 };
 use optimizer_core::session::{SessionMachine, SessionState, StartDecision, StopDecision};
 use process_engine::network::{KeepOnline, Scope, check_file_name};
@@ -152,6 +152,9 @@ struct Core {
     /// What the network block did, and what it blocks now; `None` when not
     /// turned on. The status is `None` when the block could not start.
     network: Option<(ModuleReport, Option<NetworkStatus>)>,
+    /// What the last restore did, kept until the next session starts
+    /// (GO-065). `None` when there was nothing to restore.
+    restore: Option<RestoreReport>,
 }
 
 /// A session's network block.
@@ -361,6 +364,7 @@ impl Shared {
             power: None,
             updates: None,
             network: None,
+            restore: restore_report(&summary),
         };
         let (status_tx, _) = watch::channel(ServiceStatus::idle(os_supported));
         let (games_tx, _) = watch::channel(games.summaries());
@@ -405,6 +409,7 @@ impl Shared {
             issues: core.issues.iter().copied().collect(),
             choosing_game: core.choosing_game,
             network: core.network.as_ref().and_then(|(_, status)| status.clone()),
+            restore: core.restore,
         }
     }
 
@@ -655,6 +660,8 @@ impl Shared {
             .as_ref()
             .map(|o| outcome_report(ModuleId::WindowsUpdate, o));
         core.network = network;
+        // A new session: the last restore is old news.
+        core.restore = None;
         core.game = follower.game().map(session_game);
         core.choosing_game = follower.choosing();
         let follow = match started {
@@ -978,6 +985,7 @@ impl Shared {
         core.power = None;
         core.updates = None;
         core.network = None;
+        core.restore = after_retry(core.restore, restore_report(&summary));
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
         if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
@@ -1603,6 +1611,36 @@ fn outcome_report(module: ModuleId, outcome: &ApplyOutcome) -> ModuleReport {
     ModuleReport::from_counts(module, changed, skipped, failed)
 }
 
+/// What a restore did, for the status. `None` when it had nothing to do.
+fn restore_report(summary: &RestoreSummary) -> Option<RestoreReport> {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let report = RestoreReport {
+        restored: count(summary.restored),
+        not_restorable: count(summary.not_restorable),
+        remaining: count(summary.remaining),
+    };
+    (!report.is_empty()).then_some(report)
+}
+
+/// The report of a restore that follows one which left changes behind: a
+/// retry only does what the first pass left, so the first pass's counts are
+/// added and the user sees the whole session's total. A report that left
+/// nothing behind starts afresh.
+fn after_retry(
+    earlier: Option<RestoreReport>,
+    now: Option<RestoreReport>,
+) -> Option<RestoreReport> {
+    match (earlier.filter(|e| e.remaining > 0), now) {
+        (Some(e), Some(n)) => Some(RestoreReport {
+            restored: e.restored.saturating_add(n.restored),
+            not_restorable: e.not_restorable.saturating_add(n.not_restorable),
+            remaining: n.remaining,
+        }),
+        (Some(e), None) => Some(RestoreReport { remaining: 0, ..e }),
+        (None, now) => now,
+    }
+}
+
 /// Everything left is a record no restorer here knows, so retrying cannot
 /// help. With a failure among them, Restore may still undo some.
 fn only_unrestorable_left(summary: &RestoreSummary) -> bool {
@@ -2054,8 +2092,19 @@ mod tests {
             lock(&s.journal).records()[0].status,
             crate::journal::Status::Restored
         );
+        // The status says what recovery put back (GO-065) until a session
+        // starts.
+        assert_eq!(
+            s.status_tx.borrow().restore,
+            Some(RestoreReport {
+                restored: 1,
+                not_restorable: 0,
+                remaining: 0,
+            })
+        );
         assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
         assert_eq!(s.lock().machine.session_id(), Some(5));
+        assert_eq!(s.status_tx.borrow().restore, None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2086,6 +2135,16 @@ mod tests {
             Outcome::Accepted
         );
         assert_eq!(s.lock().machine.state(), SessionState::AttentionRequired);
+        // The status says how much is still not put back, though the
+        // session's modules are gone.
+        assert_eq!(
+            s.status_tx.borrow().restore,
+            Some(RestoreReport {
+                restored: 0,
+                not_restorable: 0,
+                remaining: 1,
+            })
+        );
 
         // The target is free now: Restore succeeds and sessions can start,
         // with a number above the old one.
@@ -2095,6 +2154,14 @@ mod tests {
             Outcome::Accepted
         );
         assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        assert_eq!(
+            s.status_tx.borrow().restore,
+            Some(RestoreReport {
+                restored: 1,
+                not_restorable: 0,
+                remaining: 0,
+            })
+        );
         assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
         assert_eq!(s.lock().machine.session_id(), Some(10));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2987,5 +3054,65 @@ mod tests {
         assert_eq!(result.rested, Duration::ZERO);
         drop(kit);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restore_is_reported_for_the_status() {
+        assert_eq!(restore_report(&RestoreSummary::default()), None);
+        let summary = RestoreSummary {
+            restored: 12,
+            not_restorable: 1,
+            failed: 2,
+            unknown: 0,
+            unsaved: 0,
+            remaining: 2,
+        };
+        assert_eq!(
+            restore_report(&summary),
+            Some(RestoreReport {
+                restored: 12,
+                not_restorable: 1,
+                remaining: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_retry_adds_to_the_first_pass_until_nothing_is_left() {
+        let first_pass = RestoreReport {
+            restored: 10,
+            not_restorable: 1,
+            remaining: 3,
+        };
+        let first = Some(first_pass);
+        let retry = Some(RestoreReport {
+            restored: 3,
+            not_restorable: 0,
+            remaining: 0,
+        });
+        assert_eq!(
+            after_retry(first, retry),
+            Some(RestoreReport {
+                restored: 13,
+                not_restorable: 1,
+                remaining: 0,
+            })
+        );
+        // A retry that finds nothing to do still reports the first pass, with
+        // nothing left.
+        assert_eq!(
+            after_retry(first, None),
+            Some(RestoreReport {
+                remaining: 0,
+                ..first_pass
+            })
+        );
+        // A report that left nothing behind is not carried into a later one.
+        let done = Some(RestoreReport {
+            restored: 5,
+            ..RestoreReport::default()
+        });
+        assert_eq!(after_retry(done, retry), retry);
+        assert_eq!(after_retry(None, None), None);
     }
 }

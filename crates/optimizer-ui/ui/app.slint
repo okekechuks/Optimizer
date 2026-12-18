@@ -11,6 +11,11 @@ export enum ThemeMode { Light, Dark, System }
 // Mirrors docs/UI_SPEC.md §4 session states.
 export enum SessionState { Idle, Preparing, Active, Restoring, Attention }
 
+// How an active session's start went (GO-065): Full when nothing failed,
+// Partial when something failed but something was changed, Failed when
+// something failed and nothing was changed.
+export enum ReportVerdict { Full, Partial, Failed }
+
 // One telemetry tile. `usage` is -1 when the value is not available;
 // `usage-text` then explains why instead of showing a made-up number.
 // `stale` is true when the value is the last real reading, shown dimmed
@@ -289,6 +294,7 @@ export component MainWindow inherits Window {
     // Session state (set by Rust from service-reported results)
     in property <SessionState> session-state: SessionState.Idle;
     in property <string> status-detail: "Connecting to the Game Optimizer service…";
+    in property <ReportVerdict> report-verdict: ReportVerdict.Full;
     in property <bool> service-connected: false;
     in property <bool> os-supported: true;
     // Every change left needs another version or an administrator, so the
@@ -375,6 +381,11 @@ export component MainWindow inherits Window {
     property <bool> is-busy: root.session-state == SessionState.Preparing
         || root.session-state == SessionState.Restoring;
     property <bool> needs-attention: root.session-state == SessionState.Attention;
+    // Active, but not everything was applied: amber, not the green of a
+    // full success.
+    property <bool> is-partial: root.is-active && root.report-verdict != ReportVerdict.Full;
+    property <bool> is-amber: root.needs-attention || root.is-partial;
+    property <bool> is-green: root.is-active && !root.is-partial;
     // The options are chosen before Start and sent with it. From Start until
     // the session is back to Idle they cannot be changed, so what is shown
     // is what the session runs with.
@@ -402,8 +413,8 @@ export component MainWindow inherits Window {
     property <color> active-green: #10b981;
     property <color> attention-amber: #f59e0b;
     property <color> accent-primary: root.is-active ? root.active-green : #3b82f6;
-    property <color> status-color: root.is-active ? root.active-green
-        : root.needs-attention ? root.attention-amber
+    property <color> status-color: root.is-green ? root.active-green
+        : root.is-amber ? root.attention-amber
         : root.text-secondary;
 
     // Keep std widgets (the Settings checkbox) in step with the app theme.
@@ -445,17 +456,18 @@ export component MainWindow inherits Window {
                         height: 22px;
                         min-width: 72px;
                         border-radius: 11px;
-                        background: root.is-active ? #10b98126
-                            : root.needs-attention ? #f59e0b26
+                        background: root.is-green ? #10b98126
+                            : root.is-amber ? #f59e0b26
                             : root.bg-card-alt;
                         border-width: 1px;
-                        border-color: root.is-active || root.needs-attention ? root.status-color : root.border-subtle;
+                        border-color: root.is-green || root.is-amber ? root.status-color : root.border-subtle;
                         HorizontalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
                             Text {
                                 text: !root.service-connected ? "OFFLINE"
-                                    : root.session-state == SessionState.Active ? "ACTIVE"
+                                    : root.session-state == SessionState.Active
+                                        ? (root.is-partial ? "PARTIAL" : "ACTIVE")
                                     : root.session-state == SessionState.Preparing ? "STARTING"
                                     : root.session-state == SessionState.Restoring ? "RESTORING"
                                     : root.session-state == SessionState.Attention ? "ATTENTION"
@@ -511,8 +523,8 @@ export component MainWindow inherits Window {
                     border-radius: 12px;
                     background: root.bg-card;
                     border-width: 1px;
-                    border-color: root.is-active ? #10b98180
-                        : root.needs-attention ? #f59e0b80
+                    border-color: root.is-green ? #10b98180
+                        : root.is-amber ? #f59e0b80
                         : root.border-subtle;
 
                     VerticalLayout {
@@ -523,7 +535,10 @@ export component MainWindow inherits Window {
                             spacing: 6px;
                             Text {
                                 text: !root.service-connected ? "Service unavailable"
-                                    : root.session-state == SessionState.Active ? "Console Mode Active"
+                                    : root.session-state == SessionState.Active
+                                        ? (root.report-verdict == ReportVerdict.Partial ? "Console Mode Partly Active"
+                                            : root.report-verdict == ReportVerdict.Failed ? "Nothing Could Be Applied"
+                                            : "Console Mode Active")
                                     : root.session-state == SessionState.Preparing ? "Preparing…"
                                     : root.session-state == SessionState.Restoring ? "Restoring settings…"
                                     : root.session-state == SessionState.Attention ? "Attention required"

@@ -1,4 +1,4 @@
-//! UI <-> service IPC protocol, version 8 (docs/ARCHITECTURE.md §4).
+//! UI <-> service IPC protocol, version 10 (docs/ARCHITECTURE.md §4).
 //!
 //! The UI may only send the fixed commands below. There is no way to pass
 //! paths, command lines or other free-form instructions to the service.
@@ -22,12 +22,14 @@
 //! `PreviewNetwork` and its answer, `KeepOnline`, `ReleaseNetwork`, the
 //! `network` part of the status and the `NetworkRulesLeft` issue. The
 //! keep-online list holds program *file names*, validated like a game's.
+//! Version 10 added `restore` to the status: what the last Stop put back
+//! (GO-065).
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// The most program names a preview or the status lists as blocked. Far
 /// above a real desktop; the rest are counted in `more`. With names of at
@@ -239,6 +241,11 @@ pub struct ServiceStatus {
     /// The session's network block, if it blocks the network.
     #[serde(default)]
     pub network: Option<NetworkStatus>,
+    /// What the last Stop, or the recovery at service start, did with the
+    /// recorded changes. Kept until the next session starts, so the UI can
+    /// say what was put back even when the status is Idle again.
+    #[serde(default)]
+    pub restore: Option<RestoreReport>,
 }
 
 impl ServiceStatus {
@@ -252,7 +259,28 @@ impl ServiceStatus {
             issues: Vec::new(),
             choosing_game: false,
             network: None,
+            restore: None,
         }
+    }
+}
+
+/// What one restore did with the journal's recorded changes (GO-065).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreReport {
+    /// Changes put back as they were.
+    pub restored: u32,
+    /// Changes left as they are because putting them back would have been a
+    /// guess: the setting had changed since, or no longer exists (§6.4).
+    pub not_restorable: u32,
+    /// Changes still not put back. Restore tries them again.
+    pub remaining: u32,
+}
+
+impl RestoreReport {
+    /// Whether the restore had anything to report.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -407,33 +435,33 @@ mod tests {
         let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":9,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true}}}"#
+            r#"{"protocol_version":10,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true}}}"#
         );
         // The option must be stated: an older UI's bare Start does not parse.
-        let bare = r#"{"protocol_version":9,"request_id":7,"command":"start_session"}"#;
+        let bare = r#"{"protocol_version":10,"request_id":7,"command":"start_session"}"#;
         assert!(serde_json::from_str::<Request>(bare).is_err());
-        let empty = r#"{"protocol_version":9,"request_id":7,"command":{"start_session":{}}}"#;
+        let empty = r#"{"protocol_version":10,"request_id":7,"command":{"start_session":{}}}"#;
         assert!(serde_json::from_str::<Request>(empty).is_err());
         // Nor does a version 8 Start, which says nothing about the network.
-        let v8 = r#"{"protocol_version":9,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
+        let v8 = r#"{"protocol_version":10,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
         assert!(serde_json::from_str::<Request>(v8).is_err());
         let preview = Command::PreviewNetwork {
             keep_online: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(11, preview)).unwrap(),
-            r#"{"protocol_version":9,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
+            r#"{"protocol_version":10,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
         );
         let keep = Command::KeepOnline {
             executable: "code.exe".into(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(12, keep)).unwrap(),
-            r#"{"protocol_version":9,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
+            r#"{"protocol_version":10,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::new(13, Command::ReleaseNetwork)).unwrap(),
-            r#"{"protocol_version":9,"request_id":13,"command":"release_network"}"#
+            r#"{"protocol_version":10,"request_id":13,"command":"release_network"}"#
         );
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -441,7 +469,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":9,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":10,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -449,7 +477,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":9,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":10,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
         let audio = Command::ReportAudio {
             sessions: vec![AudioUse {
@@ -459,22 +487,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(10, audio)).unwrap(),
-            r#"{"protocol_version":9,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
+            r#"{"protocol_version":10,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":9,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":10,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":9,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":10,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":9,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":10,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
@@ -490,6 +518,25 @@ mod tests {
         };
         assert_eq!(protocol_version, 1);
         assert_eq!(status, ServiceStatus::idle(true));
+    }
+
+    #[test]
+    fn a_status_without_a_restore_report_has_none() {
+        // The field defaults, so an older status still parses and the
+        // version mismatch can be shown.
+        let json = r#"{"kind":"status","protocol_version":9,"status":{"state":"idle","session_id":null,"os_supported":true,"modules":[]}}"#;
+        let ServerMessage::Status { status, .. } = serde_json::from_str(json).unwrap() else {
+            panic!("expected a status");
+        };
+        assert_eq!(status.restore, None);
+        assert!(RestoreReport::default().is_empty());
+        assert!(
+            !RestoreReport {
+                restored: 1,
+                ..RestoreReport::default()
+            }
+            .is_empty()
+        );
     }
 
     #[test]
@@ -534,6 +581,11 @@ mod tests {
                     blocked: vec!["code.exe".into(), "widgets.exe".into()],
                     more: 0,
                     released: false,
+                }),
+                restore: Some(RestoreReport {
+                    restored: 12,
+                    not_restorable: 1,
+                    remaining: 2,
                 }),
             }),
             ServerMessage::response(
