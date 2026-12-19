@@ -179,21 +179,33 @@ component OptionToggle inherits Rectangle {
     in property <color> text-main;
     in property <color> accent;
     in property <color> track-off;
+    in property <color> text-muted;
     // While a session runs the options it started with stay as they are:
     // the switch cannot be changed until the session has stopped.
     in property <bool> locked;
+    // A switch the service does not apply yet (ADR-042): shown off, locked,
+    // and marked so it does not pretend to work (ADR-011).
+    in property <bool> unavailable;
+    property <bool> fixed: root.locked || root.unavailable;
     callback toggled(bool);
 
-    height: 30px;
-    opacity: root.locked ? 0.5 : 1.0;
+    height: root.unavailable ? 32px : 30px;
+    opacity: root.fixed ? 0.5 : 1.0;
 
     HorizontalLayout {
         alignment: space-between;
-        Text {
-            text: root.title;
-            font-size: 12px;
-            vertical-alignment: center;
-            color: root.text-main;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.title;
+                font-size: 12px;
+                color: root.text-main;
+            }
+            if root.unavailable : Text {
+                text: "Under review, not available";
+                font-size: 10px;
+                color: root.text-muted;
+            }
         }
 
         VerticalLayout {
@@ -203,15 +215,16 @@ component OptionToggle inherits Rectangle {
                 width: 36px;
                 height: 20px;
                 radius: 10px;
-                enabled: !root.locked;
+                enabled: !root.fixed;
                 label: root.title;
                 ring-color: root.text-main;
                 accessible-role: checkbox;
                 accessible-checkable: true;
                 accessible-checked: root.checked;
-                accessible-enabled: !root.locked;
+                accessible-enabled: !root.fixed;
+                accessible-description: root.unavailable ? "Under review, not available" : "";
                 activated => {
-                    if (root.locked) {
+                    if (root.fixed) {
                         return;
                     }
                     root.checked = !root.checked;
@@ -342,21 +355,17 @@ export component MainWindow inherits Window {
     // Individual optimisation toggles. bg-ecoqos-apps (ADR-024),
     // hw-high-perf-power (ADR-025), net-isolate-game (ADR-031) and
     // bg-pause-updates (ADR-041, on at the owner's request) are sent
-    // with Start. The others are UI only until their modules or reviews land.
-    // Toggles that conflict with the safety policy (ADR-011) default to off.
+    // with Start. The other switches on the screen are not applied by the
+    // service, so they have no property: they are shown off, locked and
+    // marked "Under review, not available" until their reviews are decided
+    // (ADR-042).
     in-out property <bool> net-isolate-game: false;
-    in-out property <bool> net-disable-nagle: false;
-    in-out property <bool> net-max-adapter: false;
 
     in-out property <bool> bg-pause-updates: true;
     in-out property <bool> bg-ecoqos-apps: true;
-    in-out property <bool> bg-purge-standby: false;
 
     // Off by default: a machine-wide change (ADR-025).
     in-out property <bool> hw-high-perf-power: false;
-    in-out property <bool> hw-ultimate-power: false;
-    in-out property <bool> hw-high-perf-gpu: true;
-    in-out property <bool> hw-prevent-disk-sleep: false;
 
     // Live hardware telemetry
     in property <SystemStats> stats;
@@ -528,11 +537,12 @@ export component MainWindow inherits Window {
                         : root.border-subtle;
 
                     VerticalLayout {
-                        padding: 22px;
-                        alignment: space-between;
+                        padding: 18px;
+                        spacing: 10px;
 
                         VerticalLayout {
                             spacing: 6px;
+                            vertical-stretch: 1;
                             Text {
                                 text: !root.service-connected ? "Service unavailable"
                                     : root.session-state == SessionState.Active
@@ -547,17 +557,28 @@ export component MainWindow inherits Window {
                                 font-weight: 700;
                                 color: root.text-primary;
                             }
-                            Text {
-                                text: root.status-detail;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                                color: root.text-secondary;
+                            // The text has the room left above the button and
+                            // never runs into it: a text too long for the card
+                            // ends in "…" instead.
+                            Rectangle {
+                                vertical-stretch: 1;
+                                clip: true;
+                                Text {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    text: root.status-detail;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                    overflow: elide;
+                                    vertical-alignment: top;
+                                    color: root.text-secondary;
+                                }
                             }
                         }
 
                         // Primary Action Button
                         Pressable {
-                            height: 50px;
+                            height: 46px;
                             radius: 10px;
                             enabled: root.can-act;
                             label: root.primary-label;
@@ -714,19 +735,21 @@ export component MainWindow inherits Window {
                         }
                         OptionToggle {
                             title: "Disable Nagle packet delay";
-                            checked <=> root.net-disable-nagle;
+                            checked: false;
+                            unavailable: true;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
-                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Adapter peak power mode";
-                            checked <=> root.net-max-adapter;
+                            checked: false;
+                            unavailable: true;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
-                            locked: root.options-locked;
                         }
                     }
                 }
@@ -770,11 +793,12 @@ export component MainWindow inherits Window {
                         }
                         OptionToggle {
                             title: "Purge standby RAM on start";
-                            checked <=> root.bg-purge-standby;
+                            checked: false;
+                            unavailable: true;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
-                            locked: root.options-locked;
                         }
                     }
                 }
@@ -804,27 +828,30 @@ export component MainWindow inherits Window {
                         }
                         OptionToggle {
                             title: "Ultimate Performance CPU plan";
-                            checked <=> root.hw-ultimate-power;
+                            checked: false;
+                            unavailable: true;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
-                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Force High-Performance GPU";
-                            checked <=> root.hw-high-perf-gpu;
+                            checked: false;
+                            unavailable: true;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
-                            locked: root.options-locked;
                         }
                         OptionToggle {
                             title: "Disable SSD/HDD sleep states";
-                            checked <=> root.hw-prevent-disk-sleep;
+                            checked: false;
+                            unavailable: true;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
-                            locked: root.options-locked;
                         }
                     }
                 }

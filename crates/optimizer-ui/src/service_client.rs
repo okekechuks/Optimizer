@@ -427,10 +427,15 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
         done.push(format!("internet cut for {}", programs(net.changed)));
     }
     if eco.changed > 0 {
-        done.push(format!("EcoQoS set on {}", apps(eco.changed)));
+        done.push(format!("EcoQoS on {}", apps(eco.changed)));
     }
-    if priority.changed > 0 {
-        done.push(format!("priority lowered on {}", apps(priority.changed)));
+    // The home card has room for about five lines, so the second count
+    // leans on the first: "EcoQoS on 82 background apps, lower priority
+    // on 73".
+    if priority.changed > 0 && eco.changed > 0 {
+        done.push(format!("lower priority on {}", priority.changed));
+    } else if priority.changed > 0 {
+        done.push(format!("lower priority on {}", apps(priority.changed)));
     }
     let background_on = eco.present || priority.present;
     let mut text = match verdict {
@@ -478,14 +483,16 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
         ));
     }
     if power.present && power.changed == 0 && power.failed == 0 {
-        text.push_str(" The power plan was left as it is (see the service log for why).");
+        text.push_str(" Power plan unchanged (see the service log).");
     }
     if updates.present && updates.changed == 0 && updates.failed == 0 {
-        text.push_str(" Windows Update was left as it is (see the service log for why).");
+        text.push_str(" Windows Update unchanged (see the service log).");
     }
     // What failed, and that a failed change was left as it was.
     if net.failed > 0 && net.changed == 0 {
-        text.push_str(" Internet isolation could not start, so no program was cut off (see the service log for why).");
+        text.push_str(
+            " Internet isolation could not start, so no program was cut off (see the service log).",
+        );
     } else if net.failed > 0 {
         text.push_str(&format!(
             " {} could not be cut off and {} the internet.",
@@ -494,7 +501,7 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
         ));
     }
     if updates.failed > 0 {
-        text.push_str(" Windows Update could not be paused (see the service log for why).");
+        text.push_str(" Windows Update could not be paused (see the service log).");
     }
     if power.failed > 0 {
         text.push_str(" The power plan could not be changed and was left as it was.");
@@ -827,7 +834,7 @@ mod tests {
         ];
         let text = status_text(&s);
         assert!(
-            text.contains("EcoQoS set on 2 background apps, priority lowered on 1 background app."),
+            text.contains("EcoQoS on 2 background apps, lower priority on 1."),
             "{text}"
         );
         assert!(!text.contains("could not"));
@@ -848,7 +855,13 @@ mod tests {
             text.contains("Nothing on the system needed changing."),
             "{text}"
         );
-        assert!(text.contains("power plan was left as it is"), "{text}");
+        assert!(
+            text.contains("Power plan unchanged (see the service log)."),
+            "{text}"
+        );
+        // Without EcoQoS the priority count says what it counts.
+        s.modules = vec![report(ModuleId::ProcessPriority, 3, 0, 0)];
+        assert!(status_text(&s).contains("Lower priority on 3 background apps."));
     }
 
     #[test]
@@ -920,7 +933,7 @@ mod tests {
             text.starts_with("Session active. Partly applied. "),
             "{text}"
         );
-        assert!(text.contains("High Performance power plan on, EcoQoS set on 5 background apps."));
+        assert!(text.contains("High Performance power plan on, EcoQoS on 5 background apps."));
         assert!(
             text.contains("Windows Update could not be paused"),
             "{text}"
@@ -941,7 +954,7 @@ mod tests {
         let text = status_text(&s);
         assert!(text.contains("Nothing could be applied."), "{text}");
         assert!(!text.contains("needed changing"), "{text}");
-        assert!(text.contains("power plan was left as it is"), "{text}");
+        assert!(text.contains("Power plan unchanged"), "{text}");
         assert!(
             text.contains("Internet isolation could not start"),
             "{text}"
@@ -967,7 +980,7 @@ mod tests {
             text.contains("140 other programs keep the internet."),
             "{text}"
         );
-        assert!(text.contains("Windows Update was left as it is"), "{text}");
+        assert!(text.contains("Windows Update unchanged"), "{text}");
         // All of it is a full success: nothing failed.
         assert!(!text.contains("Partly applied"), "{text}");
         s.modules = vec![report(ModuleId::ProcessEcoqos, 1, 1, 0)];
@@ -1039,6 +1052,34 @@ mod tests {
             status_text(&s),
             "3 changes could not be put back yet. Select Restore settings to try again."
         );
+    }
+
+    /// The counts of the 19 December Apex Legends session, whose text ran
+    /// into the Stop button. The home card has room for about five lines of
+    /// about 60 characters.
+    #[test]
+    fn a_busy_session_fits_the_home_card() {
+        let mut s = status(CoreState::Active, true);
+        s.game = Some(SessionGame {
+            id: "apex".into(),
+            display_name: "r5apex_dx12".into(),
+            running: true,
+            foreground: true,
+        });
+        let report = ModuleReport::from_counts;
+        s.modules = vec![
+            report(ModuleId::PowerScheme, 0, 1, 0),
+            report(ModuleId::WindowsUpdate, 1, 0, 0),
+            report(ModuleId::NetworkBlocklist, 4, 134, 0),
+            report(ModuleId::ProcessEcoqos, 82, 16, 0),
+            report(ModuleId::ProcessPriority, 73, 16, 0),
+        ];
+        let text = status_text(&s);
+        assert_eq!(
+            text,
+            "Following r5apex_dx12. Windows Update paused, internet cut for 4 programs, EcoQoS on 82 background apps, lower priority on 73. 16 background apps were left alone. 134 other programs keep the internet. Power plan unchanged (see the service log)."
+        );
+        assert!(text.chars().count() <= 260, "{}", text.chars().count());
     }
 
     #[test]
