@@ -186,10 +186,14 @@ component OptionToggle inherits Rectangle {
     // A switch the service does not apply yet (ADR-042): shown off, locked,
     // and marked so it does not pretend to work (ADR-011).
     in property <bool> unavailable;
+    // A short second line under the title, for a condition that does not
+    // fit on the title's line.
+    in property <string> note;
     property <bool> fixed: root.locked || root.unavailable;
+    property <string> second-line: root.unavailable ? "Under review, not available" : root.note;
     callback toggled(bool);
 
-    height: root.unavailable ? 32px : 30px;
+    height: root.second-line != "" ? 32px : 30px;
     opacity: root.fixed ? 0.5 : 1.0;
 
     HorizontalLayout {
@@ -201,8 +205,8 @@ component OptionToggle inherits Rectangle {
                 font-size: 12px;
                 color: root.text-main;
             }
-            if root.unavailable : Text {
-                text: "Under review, not available";
+            if root.second-line != "" : Text {
+                text: root.second-line;
                 font-size: 10px;
                 color: root.text-muted;
             }
@@ -222,7 +226,7 @@ component OptionToggle inherits Rectangle {
                 accessible-checkable: true;
                 accessible-checked: root.checked;
                 accessible-enabled: !root.fixed;
-                accessible-description: root.unavailable ? "Under review, not available" : "";
+                accessible-description: root.second-line;
                 activated => {
                     if (root.fixed) {
                         return;
@@ -277,7 +281,11 @@ component CategoryCard inherits Rectangle {
             label: root.title;
             ring-color: root.text-main;
             accessible-description: root.subtitle;
+            // Screen readers say whether the card is open: Slint reports
+            // the expanded state only for a control marked expandable.
+            accessible-expandable: true;
             accessible-expanded: root.selected;
+            accessible-action-expand => { root.activated(); }
             activated => { root.activated(); }
             VerticalLayout {
                 alignment: center;
@@ -819,9 +827,11 @@ export component MainWindow inherits Window {
                         spacing: 4px;
                         Rectangle { height: 1px; background: root.border-subtle; }
                         OptionToggle {
-                            title: "High Performance power plan (plugged in)";
+                            title: "High Performance power plan";
+                            note: "Only while plugged in";
                             checked <=> root.hw-high-perf-power;
                             text-main: root.text-primary;
+                            text-muted: root.text-secondary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
                             locked: root.options-locked;

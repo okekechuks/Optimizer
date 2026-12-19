@@ -38,7 +38,7 @@ Suggested categories:
 - Background Processes.
 - Hardware Optimisation.
 
-Selecting a category card expands its toggles inline below that card, and only one card is expanded at a time. The draft toggles are listed in ADR-011. Several conflict with the safety policy and are not wired to anything yet.
+Selecting a category card expands its toggles inline below that card, and only one card is expanded at a time. The draft toggles are listed in ADR-011. The six that the service does not apply are shown off, locked and marked "Under review, not available" until their reviews are decided (ADR-042).
 
 ### 2.3 Hardware cards/indicators
 

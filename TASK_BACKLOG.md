@@ -285,6 +285,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-061 — Implement category side navigation
 - Add Network, Background Processes, and Hardware pages/sections.
 - **Acceptance:** navigation is keyboard accessible and consistent with approved mock-up.
+- **Status:** Built as the approved draft lays it out (ADR-010, UI_SPEC §2.2): three category cards in the right rail, one open at a time, each opening its switches below it. Each card is a `Pressable`, so it can be reached with Tab and opened with Space or Enter, with a focus ring. Checked on 19 December 2026 through Windows UI Automation on the running app, with no clicks or key presses: every card and switch is listed with its name and type, opening each card through its accessible action shows its switches, and the locked switches report off and disabled. Fixed: the cards now tell a screen reader whether they are open (`accessible-expandable`, which Slint needs before it reports the expanded state), and the power plan switch no longer pushes its switch onto the card border ("(plugged in)" moved to a second line, "Only while plugged in"). Not yet tested: the Tab order and Space/Enter by keyboard, which need key presses in the owner's window; the expanded state on screen after the next rebuild.
 
 ### GO-062 — Implement theme selector
 - **Status:** Implemented. Light/Dark/System are persisted to `%APPDATA%`. System mode re-reads the Windows setting each time the window is shown.

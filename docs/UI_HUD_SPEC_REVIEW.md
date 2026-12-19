@@ -61,7 +61,7 @@ Accessibility also asks for no meaning-bearing text below 11 px, and accent text
   - view: `show-settings`, `selected-category`, `theme-mode`, `launch-on-startup`, `os-dark-mode`, `settings-error`, `window-shown`;
   - games: `games`, `games-available`, `games-note`, `game-exit-grace`;
   - telemetry: `stats`.
-- **Toggles:** `net-isolate-game`, `net-disable-nagle`, `net-max-adapter`, `bg-pause-updates`, `bg-ecoqos-apps`, `bg-purge-standby`, `hw-high-perf-power`, `hw-ultimate-power`, `hw-high-perf-gpu`, `hw-prevent-disk-sleep`.
+- **Toggles:** `net-isolate-game`, `bg-pause-updates`, `bg-ecoqos-apps`, `hw-high-perf-power`. *Update, 19 December 2026:* the six display-only toggle properties (`net-disable-nagle`, `net-max-adapter`, `bg-purge-standby`, `hw-ultimate-power`, `hw-high-perf-gpu`, `hw-prevent-disk-sleep`) were removed. Their switches are now fixed off and marked "Under review, not available" (ADR-042). A switch gets a property again when its module is wired.
 - **Callbacks:** `start-requested`, `stop-requested`, `exit-requested`, `sample-telemetry`, `startup-setting-changed`, `theme-setting-changed`, `add-game-requested`, `remove-game-requested(string)`.
 - **Exported types:** `ThemeMode`, `SessionState`, `MetricView`, `SystemStats`, `GameRow`.
 
