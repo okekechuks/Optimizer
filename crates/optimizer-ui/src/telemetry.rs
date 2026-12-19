@@ -1,10 +1,9 @@
 //! Live CPU / GPU / RAM figures for the home-page strip.
 //!
-//! Real values only: CPU usage (GetSystemTimes), RAM (GlobalMemoryStatusEx),
-//! and GPU usage and temperature (`gpu`, GO-053, GO-054). The CPU's
-//! temperature has no source that works without a driver of our own, so it
-//! shows as unavailable (GO-052). Sampling is driven by a UI timer that runs
-//! only while the window is shown.
+//! Real values only: CPU usage (GetSystemTimes), CPU temperature (`thermal`,
+//! GO-052, ADR-040), RAM (GlobalMemoryStatusEx), and GPU usage and
+//! temperature (`gpu`, GO-053, GO-054). Sampling is driven by a UI timer that
+//! runs only while the window is shown.
 //!
 //! A tile is in one of four states (GO-060), and says which:
 //! - loading: "Measuring…", until a rate has two samples;
@@ -22,12 +21,13 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
-use crate::gpu;
 use crate::{MetricView, SystemStats};
+use crate::{gpu, thermal};
 
 const UNAVAILABLE: &str = "N/A";
-/// The CPU temperature has no source without a driver (GO-052).
-const NOT_SUPPORTED: &str = "Not supported";
+/// The label under the CPU temperature (owner's choice, ADR-040).
+const CPU_TEMP: &str = "CPU temp";
+const NO_SENSOR: &str = "No sensor";
 const COULD_NOT_READ: &str = "Could not read";
 /// Tiles not refreshed for this long start their rates over.
 const RESUME_AFTER: Duration = Duration::from_secs(5);
@@ -170,6 +170,7 @@ impl Tiles {
         cpu: Option<CpuTimes>,
         memory: Option<Memory>,
         gpu: &gpu::Reading,
+        temp: TempRead,
     ) -> SystemStats {
         // CPU: usage needs two samples; the first call only sets a baseline.
         let usage = match (self.last_cpu, cpu) {
@@ -182,20 +183,34 @@ impl Tiles {
             "Measuring…"
         };
         self.last_cpu = cpu;
-        // No CPU temperature source without a driver of our own (GO-052).
-        let cpu_tile = usage_metric(UNAVAILABLE.into(), NOT_SUPPORTED, usage, missing);
+        // The CPU tile is real only when both its readings are; a failed
+        // temperature read makes it stale like any other failed read.
+        let cpu_real = usage.is_some() && matches!(temp, TempRead::Value(_));
 
         SystemStats {
-            cpu: self.held[0].show(now, cpu_tile, usage.is_some()),
+            cpu: self.held[0].show(now, cpu_metric(temp, usage, missing), cpu_real),
             gpu: self.held[1].show(now, gpu_metric(gpu), gpu.usage.is_some()),
             ram: self.held[2].show(now, ram_metric(memory), memory.is_some_and(|m| m.total > 0)),
         }
     }
 }
 
+/// One reading of the CPU temperature (`thermal`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TempRead {
+    /// The thermal zone's value, in °C.
+    Value(f32),
+    /// This PC has no such counter, so there is no sensor to read.
+    NoSensor,
+    /// The counter is there, but this read failed or gave no temperature.
+    Failed,
+}
+
 pub struct Sampler {
     tiles: Tiles,
     gpu: gpu::Sampler,
+    /// `None` when this PC has no thermal zone counter.
+    temperature: Option<thermal::CpuTemperature>,
 }
 
 impl Sampler {
@@ -203,6 +218,7 @@ impl Sampler {
         Self {
             tiles: Tiles::default(),
             gpu: gpu::Sampler::new(),
+            temperature: thermal::CpuTemperature::open(),
         }
     }
 
@@ -212,9 +228,23 @@ impl Sampler {
             self.gpu.restart();
         }
         let reading = self.gpu.sample();
+        let temp = match self.temperature.as_mut() {
+            None => TempRead::NoSensor,
+            Some(sensor) => sensor.read().map_or(TempRead::Failed, TempRead::Value),
+        };
         self.tiles
-            .stats(now, read_cpu_times(), read_memory(), &reading)
+            .stats(now, read_cpu_times(), read_memory(), &reading, temp)
     }
+}
+
+/// The CPU tile: the temperature, or why there is none, and the CPU load.
+fn cpu_metric(temp: TempRead, usage: Option<u8>, missing: &str) -> MetricView {
+    let (value, sub) = match temp {
+        TempRead::Value(t) => (format!("{t:.0}°C"), CPU_TEMP),
+        TempRead::NoSensor => (UNAVAILABLE.to_owned(), NO_SENSOR),
+        TempRead::Failed => (UNAVAILABLE.to_owned(), COULD_NOT_READ),
+    };
+    usage_metric(value, sub, usage, missing)
 }
 
 /// The RAM tile: used memory and its share, or that it could not be read.
@@ -425,6 +455,11 @@ mod tests {
         }
     }
 
+    /// A thermal read that worked, at 40 °C.
+    const TEMP: TempRead = TempRead::Value(40.0);
+    /// This PC has no thermal zone counter.
+    const NO_SENSOR_READ: TempRead = TempRead::NoSensor;
+
     #[test]
     fn the_cpu_tile_measures_then_reads_then_says_it_could_not() {
         let mut tiles = Tiles::default();
@@ -433,29 +468,76 @@ mod tests {
         let second = Duration::from_secs(1);
 
         // The first sample is only a baseline.
-        let tile = tiles.stats(t0, Some(times(0, 0, 0)), None, &gpu).cpu;
+        let tile = tiles.stats(t0, Some(times(0, 0, 0)), None, &gpu, TEMP).cpu;
         assert_eq!(tile.usage_text.as_str(), "Measuring…");
         assert_eq!(
             (tile.value.as_str(), tile.sub.as_str()),
-            ("N/A", NOT_SUPPORTED)
+            ("40°C", "CPU temp")
         );
 
         let tile = tiles
-            .stats(t0 + second, Some(times(75, 80, 20)), None, &gpu)
+            .stats(t0 + second, Some(times(75, 80, 20)), None, &gpu, TEMP)
             .cpu;
         assert_eq!((tile.usage, tile.stale), (25, false));
 
-        // The read fails: the last figure shows, dimmed, with its age.
-        let tile = tiles.stats(t0 + 3 * second, None, None, &gpu).cpu;
+        // The CPU read fails: the last figure shows, dimmed, with its age.
+        let tile = tiles.stats(t0 + 3 * second, None, None, &gpu, TEMP).cpu;
         assert!(tile.stale);
         assert_eq!(tile.usage, 25);
+        assert_eq!(tile.value.as_str(), "40°C");
         assert_eq!(tile.usage_text.as_str(), "Last read 2s ago");
 
         // It keeps failing: after STALE_FOR the tile says so instead.
-        let tile = tiles.stats(t0 + 9 * second, None, None, &gpu).cpu;
+        let tile = tiles.stats(t0 + 9 * second, None, None, &gpu, TEMP).cpu;
         assert!(!tile.stale);
         assert_eq!(tile.usage, -1);
         assert_eq!(tile.usage_text.as_str(), COULD_NOT_READ);
+    }
+
+    #[test]
+    fn a_failed_temperature_read_makes_the_cpu_tile_stale_too() {
+        let mut tiles = Tiles::default();
+        let gpu = named_gpu();
+        let t0 = Instant::now();
+        let second = Duration::from_secs(1);
+
+        tiles.stats(t0, Some(times(0, 0, 0)), None, &gpu, TEMP);
+        tiles.stats(t0 + second, Some(times(75, 80, 20)), None, &gpu, TEMP);
+        // The CPU load reads fine, but the thermal zone does not.
+        let tile = tiles
+            .stats(
+                t0 + 2 * second,
+                Some(times(150, 160, 40)),
+                None,
+                &gpu,
+                TempRead::Failed,
+            )
+            .cpu;
+        assert!(tile.stale);
+        assert_eq!(tile.value.as_str(), "40°C");
+    }
+
+    #[test]
+    fn the_cpu_temperature_is_shown_or_says_why() {
+        let tile = cpu_metric(TempRead::Value(61.4), Some(12), "Measuring…");
+        assert_eq!(
+            (tile.value.as_str(), tile.sub.as_str()),
+            ("61°C", "CPU temp")
+        );
+        assert_eq!((tile.usage, tile.usage_text.as_str()), (12, "12% usage"));
+
+        let tile = cpu_metric(NO_SENSOR_READ, None, "Measuring…");
+        assert_eq!(
+            (tile.value.as_str(), tile.sub.as_str()),
+            ("N/A", "No sensor")
+        );
+
+        let tile = cpu_metric(TempRead::Failed, Some(12), "Measuring…");
+        assert_eq!(
+            (tile.value.as_str(), tile.sub.as_str()),
+            ("N/A", COULD_NOT_READ)
+        );
+        assert_eq!(tile.usage, 12);
     }
 
     #[test]
@@ -489,10 +571,16 @@ mod tests {
         let second = Duration::from_secs(1);
 
         assert!(!tiles.begin(t0));
-        tiles.stats(t0, Some(times(0, 0, 0)), None, &gpu);
+        tiles.stats(t0, Some(times(0, 0, 0)), None, &gpu, NO_SENSOR_READ);
         assert!(!tiles.begin(t0 + second));
         let tile = tiles
-            .stats(t0 + second, Some(times(75, 80, 20)), None, &gpu)
+            .stats(
+                t0 + second,
+                Some(times(75, 80, 20)),
+                None,
+                &gpu,
+                NO_SENSOR_READ,
+            )
             .cpu;
         assert_eq!(tile.usage, 25);
 
@@ -506,10 +594,18 @@ mod tests {
         assert!(tiles.begin(t0 + 64 * second));
         assert!(tiles.last_cpu.is_none());
         let tile = tiles
-            .stats(t0 + 64 * second, Some(times(900, 950, 60)), None, &gpu)
+            .stats(
+                t0 + 64 * second,
+                Some(times(900, 950, 60)),
+                None,
+                &gpu,
+                NO_SENSOR_READ,
+            )
             .cpu;
         assert_eq!(tile.usage_text.as_str(), "Measuring…");
-        let tile = tiles.stats(t0 + 65 * second, None, None, &gpu).cpu;
+        let tile = tiles
+            .stats(t0 + 65 * second, None, None, &gpu, NO_SENSOR_READ)
+            .cpu;
         assert!(!tile.stale);
         assert_eq!(tile.usage_text.as_str(), COULD_NOT_READ);
     }

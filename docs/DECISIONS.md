@@ -745,6 +745,11 @@ Record decisions here before implementation hardens them into code. Each entry s
   - Also found: Windows gives CPU package power without a driver through the Energy Meter counters (`RAPL_Package0_PKG`). Its unit is unverified. It could feed a real CPU power figure later.
   - **Not verified:** that `THRM` is the CPU. How OMEN gets its reading. The unit of the counter beyond its own help text. Whether the Energy Meter value is in milliwatts. The contents of Microsoft's block list, which could be checked only by name and file-version rules.
 
+- **Update, 19 December 2026 (owner decision, go):** the owner chose to show the thermal zone reading on the CPU tile, labelled **"CPU temp"**. That overrides the recommendation above ("System temp (thermal zone THRM)"). Built in `optimizer-ui/src/thermal.rs`: the counter `\Thermal Zone Information(\_TZ.THRM)\High Precision Temperature`, which reads tenths of a kelvin, so 3402 is 67.05 °C. Checked against the plain `Temperature` counter at the same moment (340 K), and the app's read matched the counter exactly (70.05 °C). It needs no driver and no administrator rights, so ADR-013 still holds: nothing is installed or loaded.
+  - A value outside −40 to 125 °C is not shown. A missing counter shows "No sensor". A failed read shows "Could not read", and the last real figure stays dimmed for 6 seconds, as for every tile (GO-060).
+  - **Not verified, and the label claims more than the reading proves:** that `THRM` is the CPU and not the chassis. Before the label can be called earned, compare the reading with OMEN's CPU figure at the same moment, at idle and under load. Until then "CPU temp" is a known gap, not a finding.
+  - **Not done:** the on-screen check of the new tile, and the OMEN comparison.
+
 ## ADR-041 — Hold Windows and app updates during a session
 
 - **Status:** Decided by the product owner (13 December 2026): no update the user did not start may run during play, from Windows or from any app Windows does not need. The design below is Claude's; D7 (no service is stopped) still holds. Implemented; unit tests pass (13 December 2026). Not run live yet.

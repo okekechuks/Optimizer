@@ -15,6 +15,7 @@ mod single_instance;
 mod startup;
 mod telemetry;
 mod theme;
+mod thermal;
 mod tray;
 mod window;
 

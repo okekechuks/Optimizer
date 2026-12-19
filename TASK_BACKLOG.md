@@ -248,7 +248,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-052 — Evaluate CPU temperature providers
 - Test supported sensor methods on target hardware.
 - **Acceptance:** provider capability matrix and limitations are documented; unsupported sensors are handled honestly.
-- **Status:** Evaluated (ADR-040), and updated 13 December 2026 after the owner asked for a CPU temperature. No driverless source is the CPU's own sensor, but the Windows thermal zone `_TZ.THRM` is readable without a driver or administrator rights and moves with load on the development PC. Recommendation for the owner: show it as "System temp (thermal zone THRM)", never as "CPU temp", after one comparison with OMEN's CPU reading. Waits for the owner's go.
+- **Status:** Evaluated (ADR-040), and updated 13 December 2026 after the owner asked for a CPU temperature. No driverless source is the CPU's own sensor, but the Windows thermal zone `_TZ.THRM` is readable without a driver or administrator rights and moves with load on the development PC. Recommendation for the owner: show it as "System temp (thermal zone THRM)", never as "CPU temp", after one comparison with OMEN's CPU reading. **Owner's go, 19 December 2026:** built as "CPU temp" anyway (`thermal.rs`, ADR-040 update). The reading is the counter's value, checked against the plain Temperature counter and against the live read. Whether `THRM` is the CPU or the chassis is still unproven; the OMEN comparison at idle and under load is open.
 
 ### GO-053 — Implement GPU adapter discovery and utilisation
 - Support integrated and discrete adapter identification.
