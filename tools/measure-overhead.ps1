@@ -41,11 +41,9 @@ param(
   [int]$ProtocolVersion = 10
 )
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'GameOptimizerPipe.psm1') -Force
+if (Test-GameRunning) { throw 'A game or anti-cheat is running. Measure with no game running.' }
 
-$games = 'FortniteClient|EasyAntiCheat|VALORANT|^cs2$|r5apex'
-if (Get-Process | Where-Object { $_.ProcessName -match $games }) {
-  throw 'A game or anti-cheat is running. Measure with no game running.'
-}
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $raw = Join-Path $OutDir 'overhead_raw.csv'
 Remove-Item $raw -ErrorAction SilentlyContinue
@@ -78,54 +76,6 @@ public static class GoMeasure {
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
 }
 "@
-
-# --- service pipe: 4-byte little-endian length, then UTF-8 JSON. One fresh
-# connection per request, so a timed-out read never swallows a later frame.
-function Read-Exact($pipe, [int]$n, [int]$ms) {
-  $buf = New-Object byte[] $n; $got = 0
-  while ($got -lt $n) {
-    $t = $pipe.ReadAsync($buf, $got, $n - $got)
-    if (-not $t.Wait($ms) -or $t.Result -le 0) { return $null }
-    $got += $t.Result
-  }
-  return , $buf
-}
-function Read-Frame($pipe, [int]$ms) {
-  $len = Read-Exact $pipe 4 $ms
-  if ($null -eq $len) { return $null }
-  $body = Read-Exact $pipe ([int][BitConverter]::ToUInt32($len, 0)) $ms
-  if ($null -eq $body) { return $null }
-  return ([Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json)
-}
-$script:requestId = [int](Get-Random -Minimum 100000 -Maximum 900000)
-function Invoke-Service($command, [int]$ms = 15000) {
-  $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'GameOptimizer.Service.v1',
-    [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
-  try {
-    $pipe.Connect(3000)
-    $script:requestId++
-    $id = $script:requestId
-    $body = [Text.Encoding]::UTF8.GetBytes((@{ protocol_version = $ProtocolVersion; request_id = $id; command = $command } | ConvertTo-Json -Depth 10 -Compress))
-    $pipe.Write([BitConverter]::GetBytes([uint32]$body.Length), 0, 4); $pipe.Write($body, 0, $body.Length); $pipe.Flush()
-    $status = $null; $deadline = (Get-Date).AddMilliseconds($ms)
-    while ((Get-Date) -lt $deadline) {
-      $f = Read-Frame $pipe 2000
-      if ($null -eq $f) { continue }
-      if ($f.kind -eq 'status') { $status = $f.status }
-      if ($f.kind -eq 'response' -and $f.request_id -eq $id) { return @{ response = $f.outcome; status = $status } }
-    }
-    return @{ response = $null; status = $status }
-  } finally { $pipe.Dispose() }
-}
-function Wait-State([string]$state, [int]$seconds) {
-  $deadline = (Get-Date).AddSeconds($seconds)
-  while ((Get-Date) -lt $deadline) {
-    $r = Invoke-Service 'get_status' 5000
-    if ($r.status -and $r.status.state -eq $state) { return $r.status }
-    Start-Sleep -Milliseconds 500
-  }
-  return $null
-}
 
 # --- measurement
 $cores = [Environment]::ProcessorCount
@@ -184,7 +134,7 @@ function Get-UpdatePause {
 }
 
 "PC: $cores logical cores, nominal $mhz MHz. Start: $(Get-Date -Format o)"
-$status = (Invoke-Service 'get_status' 5000).status
+$status = (Invoke-GoService 'get_status' -TimeoutMs 5000 -ProtocolVersion $ProtocolVersion).status
 if (-not $status -or $status.state -ne 'idle') { throw "The service must be idle to start (it is '$($status.state)')." }
 
 if (-not (Get-Process game-optimizer -ErrorAction SilentlyContinue)) {
@@ -205,16 +155,16 @@ Measure-Phase 'B idle, window hidden' $app.Id
 
 if ($RunSession) {
   "Update pause before: $(Get-UpdatePause)"
-  $start = Invoke-Service @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true } } 20000
+  $start = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true } } -TimeoutMs 20000 -ProtocolVersion $ProtocolVersion
   "Start: $($start.response | ConvertTo-Json -Compress)"
-  if (-not (Wait-State 'active' 30)) { throw 'The session did not become active.' }
+  if (-not (Wait-GoState 'active' 30)) { throw 'The session did not become active.' }
   try {
     Measure-Phase 'C session active, window hidden' $app.Id
     "Update pause during: $(Get-UpdatePause)"
   } finally {
-    $stop = Invoke-Service 'stop_session' 30000
+    $stop = Invoke-GoService 'stop_session' -TimeoutMs 30000 -ProtocolVersion $ProtocolVersion
     "Stop: $($stop.response | ConvertTo-Json -Compress)"
-    $idle = Wait-State 'idle' 60
+    $idle = Wait-GoState 'idle' 60
     "Restore: $($idle.restore | ConvertTo-Json -Compress)"
     "Update pause after: $(Get-UpdatePause)"
   }
