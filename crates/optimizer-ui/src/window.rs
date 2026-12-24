@@ -1,8 +1,11 @@
 //! Show / hide the main window without ending the tray host.
 
+use std::time::Duration;
+
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::ComponentHandle;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 
 use crate::{MainWindow, theme};
@@ -20,10 +23,31 @@ pub fn show(ui: &MainWindow) -> Result<(), slint::PlatformError> {
     Ok(())
 }
 
+/// How long after hiding the app gives memory back, so the hide has
+/// finished drawing and a quick reopen does not pay for it.
+const TRIM_AFTER_HIDE: Duration = Duration::from_secs(2);
+
 /// Record that the window is being hidden (X click): stops telemetry
-/// sampling. Does not stop the session or restore settings.
+/// sampling, then gives the memory the hidden window no longer needs back
+/// to Windows (ADR-044). Does not stop the session or restore settings.
 pub fn mark_hidden(ui: &MainWindow) {
     ui.set_window_shown(false);
+    let ui = ui.as_weak();
+    slint::Timer::single_shot(TRIM_AFTER_HIDE, move || {
+        if ui.upgrade().is_some_and(|ui| !ui.get_window_shown()) {
+            trim_own_working_set();
+        }
+    });
+}
+
+/// Asks Windows to take this process's pages out of its working set. The
+/// pages stay in memory as standby and come back on use without reading the
+/// disk. Only this process is touched. A failure only means the memory is
+/// not given back, so it is ignored.
+fn trim_own_working_set() {
+    // SAFETY: the pseudo-handle of the current process needs no closing;
+    // (usize::MAX, usize::MAX) is the documented "trim as much as possible".
+    let _ = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
 /// The native window handle, once the window exists.

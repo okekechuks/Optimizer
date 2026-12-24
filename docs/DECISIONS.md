@@ -73,7 +73,7 @@ Record decisions here before implementation hardens them into code. Each entry s
   7. ~~Whether RAM temperature is displayed.~~ Resolved by ADR-013: only when a reliable sensor exists.
   8. ~~Whether NVIDIA/AMD optional telemetry ships in v1.~~ Resolved by ADR-013: decided by the GO-057 evaluation; not assumed for v1.
   9. ~~What the tray Exit action does if a game session is active.~~ Resolved by ADR-010: Exit restores active changes, then ends the UI host.
-  10. Exact idle/active memory and CPU budgets after a representative prototype is measured. UI host: about 30 MB working set accepted (ADR-009); service budget still open. Measured on 24 December 2026, with proposed budgets for the owner (ADR-044).
+  10. ~~Exact idle/active memory and CPU budgets after a representative prototype is measured.~~ Resolved by ADR-044 (24 December 2026): the owner accepted the measured budgets and the trim on hide. UI host: about 30 MB working set accepted (ADR-009); service budget still open. Measured on 24 December 2026, with proposed budgets for the owner (ADR-044).
 
 ## ADR-009 — Slint for the desktop UI
 
@@ -841,7 +841,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-044 — Measured overhead and proposed budgets (GO-071)
 
-- **Status:** Measured on 24 December 2026. **The budgets below are proposals for the product owner.** Open item 10 of the product decisions stays open until they are accepted.
+- **Status:** Measured on 24 December 2026. **Budgets accepted by the product owner on 24 December 2026, with the trim on hide.** The trim is built and measured (see the update at the end).
 - **Date:** 24 December 2026
 - **Setup:** the development PC (12 logical cores, nominal 3294 MHz, Windows 11 build 26200), 1.5 hours after a restart, with the owner using Discord and other programs (whole-PC CPU 22 to 27%). No game running. The installed service of 19 December (protocol 10) and the release app at commit abff530. Each phase lasted 60 seconds, sampled every 2 seconds. The script is `tools/measure-overhead.ps1`. It reads only the counters of the product's own two processes and needs no administrator rights.
 - **Two clocks, and why they disagree.** "% Processor Time" charges a whole 15.6 ms clock tick to the thread running when the tick fires. Both programs mostly wake on a timer and finish within a few milliseconds, before the next tick, so this counter undercounts them; one 2 s sample reads either 0 or 0.78% of a core. The app's exact CPU cycle count shows it: in one hidden minute it used 3.4 million cycles, about 1.0 ms, while the tick clock showed 0.0 ms. The cycle count is not readable for the service, which runs as SYSTEM, without administrator rights. The service figures below are tick-based and may be low.
@@ -864,3 +864,14 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Not measured yet:** the service with a game running and the follow loop at work; the network block on; the service by cycle count, which needs an elevated run; runs longer than a minute; the first pass after Start on its own.
 - **Repeatable:** `tools/measure-overhead.ps1 -Seconds 60` measures the open and hidden states and changes nothing. With `-RunSession` it also runs one session and stops it, and prints what was put back. It refuses to run while a game is running or a session is active.
 - **Found while building the script.** `Process.MainWindowHandle` names winit's hidden helper window once the main window is hidden. A close message sent to it destroyed it, and the app kept running without it. The app had to be restarted. The script finds the window by its title instead.
+- **Update, 24 December 2026: budgets accepted, trim on hide built.** The owner accepted the budgets above and the recommendation. The app now keeps the 30 MB budget by giving memory back when it hides: two seconds after the window hides, if it is still hidden, it calls `SetProcessWorkingSetSize` on its own process with the "trim as much as possible" values. The pages stay in memory as standby and come back without reading the disk. No other process is touched, and a failure only means nothing is given back.
+  - **Measured on the release app,** 60 seconds each, the same script:
+
+    | State | App CPU, by cycles | App working set | Private |
+    |---|---|---|---|
+    | Window open | 82.5 ms per minute, 0.14% of one core | 29.9 MB at most | 10.6 MB |
+    | Hidden, after the trim | 7.6 ms per minute, 0.013% of one core | 2.6 MB at most, 0.3 MB a few seconds after a second hide | 10.4 MB |
+
+  - The window-open figure by cycles agrees with the telemetry cost measured in ADR-040 (about 0.15% of one core). The hidden figure is higher than the 1 ms of the earlier run, probably because pages taken out come back as the idle app touches them. It stays under the 0.05% budget.
+  - The window was opened again after a trim: it drew normally, showed the service's latest status, and had 8.2 MB in its working set four seconds later.
+  - The PC was short of memory during this run, and Windows had trimmed the service to 1.8 MB on its own, so the open-window figure may be lower than on a PC with free memory. Measure again on another PC before release.
