@@ -47,7 +47,7 @@ foreach ($f in 'game-optimizer.exe', 'game-optimizer-service.exe') {
   if (-not (Test-Path $from)) { throw "$from is missing. Build first, or drop -NoBuild." }
   Copy-Item $from $pkg
 }
-Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Uninstall.ps1') $pkg
+Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Uninstall.ps1'), (Join-Path $PSScriptRoot '..\support\Collect-Diagnostics.ps1') $pkg
 # Bill of materials and licence summary next to the package; the notices
 # go inside it, because the licences require them to travel with the binaries.
 & (Join-Path $PSScriptRoot '..\release\New-ReleaseInventory.ps1') -OutDir $OutDir `

@@ -356,6 +356,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-077 — Prepare v1 release documentation
 - User guide, known issues, recovery instructions, privacy notes, support/diagnostic instructions.
 - **Acceptance:** clean-machine install and first-session walkthrough succeeds.
+- **Status:** Documentation done, 25 December 2026; walkthrough pending. docs/USER_GUIDE.md covers the first session, each switch, the tray, how settings are put back, manual recovery, privacy, known issues and getting help. `Collect-Diagnostics.ps1` (tools/support) ships in the package and the install folder; it zips the log, game list, app settings, version and a system report without administrator rights, and was tried on the development PC. The clean-machine install and first-session walkthrough needs a second PC or a fresh Windows install, so it is an owner step.
 
 ## Milestone exit gates
 

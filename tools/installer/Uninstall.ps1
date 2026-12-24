@@ -83,7 +83,7 @@ if (Test-Path $xml) {
 }
 
 # 4. Files and entries.
-foreach ($f in $app, 'Uninstall.ps1', 'VERSION.txt', 'THIRD_PARTY_NOTICES.txt', $svc) {
+foreach ($f in $app, 'Uninstall.ps1', 'Collect-Diagnostics.ps1', 'VERSION.txt', 'THIRD_PARTY_NOTICES.txt', $svc) {
   Remove-Item (Join-Path $dir $f) -Force -ErrorAction SilentlyContinue
 }
 Remove-Item $dir -Force -ErrorAction SilentlyContinue   # only if empty

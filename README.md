@@ -17,6 +17,7 @@ This documentation pack is the working source of truth for the Game Optimizer pr
 6. Use [`docs/TESTING_RELEASE.md`](docs/TESTING_RELEASE.md) for verification and packaging requirements.
 7. Check [`docs/DECISIONS.md`](docs/DECISIONS.md) before treating an open design question as settled.
 8. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before writing code, and [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) for supported Windows versions.
+9. For users: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) and [`docs/INSTALL.md`](docs/INSTALL.md). Before a release: [`docs/RELEASE_SECURITY_REVIEW.md`](docs/RELEASE_SECURITY_REVIEW.md).
 
 ## Product in one paragraph
 
