@@ -17,7 +17,7 @@
 //! 5. System and service accounts, and the services session.
 //! 6. The user's game list: games, and each profile's listed dependencies.
 //! 7. Protected names whose category is not critical (launchers).
-//! 8. Programs started by a running game.
+//! 8. Programs started by a running game or by a game launcher.
 //! 9. Another Windows session than the one being optimised.
 //! 10. The program in the foreground.
 //! 11. Programs with an audio session.
@@ -140,10 +140,10 @@ fn protection(process: &ProcessInfo, facts: &Facts, ctx: &Context<'_>) -> Option
     if let Some((category, detail)) = rule {
         return protect(category, detail);
     }
-    if let Some(game) = started_by_game(process, ctx) {
+    if let Some(starter) = started_by_game(process, ctx) {
         return protect(
             Category::GameDependency,
-            format!("it was started by {game}"),
+            format!("it was started by {starter}"),
         );
     }
     if let (Some(user), Some(session)) = (ctx.user_session, process.session_id)
@@ -236,7 +236,14 @@ fn listed(profiles: &ProfileSet, name: &str) -> Option<Protection> {
     found
 }
 
-/// The display name of a listed game that this process descends from.
+/// What started this process, when it descends from a listed game or from a
+/// game launcher: the game's display name, or "the launcher <file>".
+///
+/// A launcher's descendants are protected because a game started from Steam,
+/// Epic or a game's own launcher is usually one of them, even when it is not
+/// in the game list yet. Without this, such a game was throttled whenever it
+/// was not in front and silent, and its anti-cheat refused part of the change
+/// (Fortnite under Easy Anti-Cheat, 10 December 2026, GO-074).
 fn started_by_game(process: &ProcessInfo, ctx: &Context<'_>) -> Option<String> {
     let mut current = process;
     for _ in 0..MAX_ANCESTORS {
@@ -254,6 +261,10 @@ fn started_by_game(process: &ProcessInfo, ctx: &Context<'_>) -> Option<String> {
             });
         if game.is_some() {
             return game;
+        }
+        let parent_file = ImagePath::parse(&parent.image).file;
+        if matches!(rules::by_name(&parent_file), Some((Category::Launcher, _))) {
+            return Some(format!("the launcher {parent_file}"));
         }
         current = parent;
     }
@@ -481,6 +492,62 @@ mod tests {
         let mut other = World::new();
         other.tracker.apply_start(reused);
         assert!(!other.classify(&helper, &Facts::ordinary()).is_protected());
+    }
+
+    /// A game that is not in the list yet, started the way Fortnite starts:
+    /// Epic's launcher, then the game's own launcher, then the client
+    /// (GO-074). The client and what it starts are protected; a program the
+    /// launcher did not start is not.
+    #[test]
+    fn what_a_launcher_started_is_protected_even_unlisted() {
+        let mut world = World::new();
+        let epic = info(
+            400,
+            5_000,
+            4,
+            Some(1),
+            r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe",
+        );
+        let launcher = info(
+            401,
+            6_000,
+            400,
+            Some(1),
+            r"D:\Fortnite\FortniteLauncher.exe",
+        );
+        let client = info(
+            402,
+            7_000,
+            401,
+            Some(1),
+            r"D:\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe",
+        );
+        let child = info(403, 8_000, 402, Some(1), r"D:\Fortnite\FortniteHelper.exe");
+        let unrelated = info(300, 9_000, 4, Some(1), FIREFOX);
+        for p in [&epic, &launcher, &client, &child, &unrelated] {
+            world.tracker.apply_start((*p).clone());
+        }
+        let p = world.classify(&client, &Facts::ordinary());
+        let p = p.protection().unwrap();
+        assert_eq!(p.category, Category::GameDependency);
+        assert!(
+            p.detail.contains("the launcher fortnitelauncher.exe"),
+            "{p}"
+        );
+        assert_eq!(world.category(&child), Some(Category::GameDependency));
+        assert!(
+            !world
+                .classify(&unrelated, &Facts::ordinary())
+                .is_protected()
+        );
+
+        // A launcher that has exited, with its PID reused by an ordinary
+        // program, protects nothing.
+        let mut other = World::new();
+        other
+            .tracker
+            .apply_start(info(401, 10_000, 4, Some(1), FIREFOX));
+        assert!(!other.classify(&client, &Facts::ordinary()).is_protected());
     }
 
     #[test]

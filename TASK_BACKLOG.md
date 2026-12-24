@@ -336,6 +336,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-074 — Test game and anti-cheat compatibility
 - Test representative games/launchers/anti-cheat combinations.
 - **Acceptance:** known issues and unsupported combinations are documented; no injection or bypass is used.
+- **Status:** Documented in `docs/COMPATIBILITY.md` (25 December 2026) from the service log and live runs: Apex Legends under Easy Anti-Cheat (two sessions, followed and restored, no warning), Fortnite under Easy Anti-Cheat and BattlEye (followed once listed), and the test games. Known issue found and fixed (ADR-046): a game not in the list could be throttled when not in front, as Fortnite was on 10 December, where Easy Anti-Cheat refused the priority change. Programs started by a game launcher are now protected. Not tested: kernel anti-cheats other than Easy Anti-Cheat and BattlEye, and PresentMon beside an anti-cheat.
 
 ### GO-075 — Installer and upgrade/uninstall
 - Package UI, service, assets, config migration and uninstall cleanup.
