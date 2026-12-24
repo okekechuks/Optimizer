@@ -341,6 +341,12 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-075 — Installer and upgrade/uninstall
 - Package UI, service, assets, config migration and uninstall cleanup.
 - **Acceptance:** service install/upgrade/uninstall is clean; user settings policy is documented; product-owned filters are removed.
+- **Status:** Built, not yet run (25 December 2026).
+  - **Package:** `tools/installer/Build-Package.ps1` makes the package: the app, the service, `Install.ps1`, `Uninstall.ps1`, `VERSION.txt` and `SHA256SUMS.txt`, plus a zip (5.2 MB).
+  - **Install:** checks the hashes and refuses during a game. It upgrades through the service's own installer, which restores any session first. It adds the app, a Start menu entry and an Installed apps entry, then starts the app without administrator rights.
+  - **Uninstall:** removes the service through its own uninstaller, which refuses while the journal lists unrestored changes. It checks that Windows holds no network filter of the product, removes the app, the entries and the user's startup entry, and keeps the data unless asked.
+  - **Settings policy:** in `docs/INSTALL.md`.
+  - **Not run:** the elevated upgrade, uninstall and reinstall cycle. The administrator prompt was declined, and the installed service is unchanged. Not done: an MSI or MSIX package, and signing (GO-076).
 
 ### GO-076 — Code signing and release security review
 - Sign binaries/installer and verify release artifacts.
