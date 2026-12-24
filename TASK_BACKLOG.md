@@ -331,6 +331,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-073 — Test crash/reboot/recovery matrix
 - Kill UI, crash service, interrupt apply/restore, reboot mid-session.
 - **Acceptance:** WFP and non-WFP restoration behave according to the recovery design.
+- **Status:** Run on 25 December 2026 (ADR-045, `tools/recovery/Test-CrashRecovery.ps1`). Live, mid-session with the background throttle and update hold: the app killed (the session went on, the app reconnected), then the service killed. Its WFP filters went from 9 references to 0 at once, the service came back after 5.9 s, and startup recovery restored 23 changes in 9 ms. Windows Update values and every process priority were back as before. Every other row of the failure matrix has a test or an earlier live run, listed in ADR-045. Not run: a Windows restart or shutdown during a session (owner steps in ADR-045), and a forced ETW event loss.
 
 ### GO-074 — Test game and anti-cheat compatibility
 - Test representative games/launchers/anti-cheat combinations.

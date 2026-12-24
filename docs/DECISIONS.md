@@ -875,3 +875,31 @@ Record decisions here before implementation hardens them into code. Each entry s
   - The window-open figure by cycles agrees with the telemetry cost measured in ADR-040 (about 0.15% of one core). The hidden figure is higher than the 1 ms of the earlier run, probably because pages taken out come back as the idle app touches them. It stays under the 0.05% budget.
   - The window was opened again after a trim: it drew normally, showed the service's latest status, and had 8.2 MB in its working set four seconds later.
   - The PC was short of memory during this run, and Windows had trimmed the service to 1.8 MB on its own, so the open-window figure may be lower than on a PC with free memory. Measure again on another PC before release.
+
+## ADR-045 — Recovery matrix results (GO-073)
+
+- **Status:** Run on 25 December 2026. Every row of the failure matrix in TESTING_RELEASE §4 has a result except a Windows restart and shutdown during a session, which need the owner's PC restarted and are left to the owner (steps below). A real ETW event loss has never been forced.
+- **Date:** 25 December 2026
+- **Live run today** (`tools/recovery/Test-CrashRecovery.ps1`, installed service of 19 December, release app at f1343ba, no game). Session 24 had the background throttle and the update hold on: 13 programs given EcoQoS, 9 lowered in priority, Windows Update paused, 4 updaters cut off by 8 WFP filters.
+  - **App killed mid-session:** the service kept session 24 active. A restarted app connected again and later showed the service's report.
+  - **Service killed mid-session (elevated, `Stop-Process -Force`):** the WFP export held 9 references to the product's provider before the kill and 0 half a second after it, so the dynamic session released every filter when the process died. The service control manager started a new instance 5.9 s after the kill. Startup recovery restored 23 changes, newest first, in one save of 2 ms, 9 ms in all, before serving the pipe. It also stopped the process trace the killed instance had left running. The new instance reported Idle with "23 restored, 0 not restorable, 0 remaining".
+  - **After:** the six Windows Update pause values were exactly as before. Of the 118 processes alive before and after, none had a different priority class. The WFP export after the restart held no filter of the product. No warning or error in the service log. The app showed "Settings restored: 23 changes put back."
+
+| Injected failure (TESTING_RELEASE §4) | Result | Evidence |
+|---|---|---|
+| UI closed with X | Passed | GO-014; seen again on 24 December: the window hides, tray and service stay. |
+| UI killed from Task Manager | Passed | Today, mid-session; also GO-017. |
+| UI loses IPC connection | Passed | GO-017: Offline shown, controls disabled, reconnects with backoff. Today the app reconnected after the service restart. |
+| Service crashes during WFP apply | Passed for the dynamic session | GO-041 crash test (a killed process's session and filter both removed); today with 8 live filters. Startup checks the journal first (ADR-019). |
+| Service crashes after a change | Passed | Today: process policy and Windows Update. 11 December (ADR-034): 21 programs mid-pass. The power plan restorer is the same ADR-020 path; the plan switch is skipped on this PC (no High performance plan), so it has no live crash run. |
+| Interrupted apply or restore | Passed in tests | Journal crash tests kill a child at six points of apply and during a restore, and inside a batch restore (ADR-019, ADR-034). |
+| Journal write fails | Passed in tests | `nothing_is_applied_when_the_record_cannot_be_saved`, `a_restore_that_cannot_be_saved_leaves_every_record_incomplete`. |
+| Malformed journal | Passed in tests | `an_unusable_journal_refuses_everything_and_is_left_alone`; the service then reports the journal problem and starts no session. |
+| WFP transaction fails | Passed in tests | GO-042: a failed set leaves none of it. |
+| ETW event loss | Not forced | GO-021: the resync triggers exist and are polled every 5 s, but a real loss has not been produced in a test. |
+| Sensor provider unavailable | Passed in tests | GO-060 tile tests: each tile says why, the others keep working. |
+| Game exits unexpectedly | Passed live | Apex Legends (session 22, 19 December) and a killed test game (11 December): restored after the 30 s grace. |
+| Windows shutdown or restart during a session | **Not run** | Pre-shutdown handling restores the session within 30 s (ADR-015). If it does not finish, the journal is recovered at the next start, the same path as today's crash run. Needs the owner's PC restarted. |
+
+- **Owner steps for the restart test:** start a session with the update hold on, note the time, and restart Windows from the Start menu. After signing in, open the app: it should say "Settings restored" with a count. `C:\ProgramData\GameOptimizer\logs\service.log` should show "session N: restoring" before "service stopped", or, if the restore did not finish, "recovery restored N change(s)" after "service starting". In Settings, Windows Update should not be paused.
+- **Limit of the crash script:** the service restarts itself only twice in 24 hours (install.rs). A third kill in a day leaves it stopped until started by hand, and its journal is then recovered at that start.
