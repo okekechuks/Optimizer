@@ -73,7 +73,7 @@ Record decisions here before implementation hardens them into code. Each entry s
   7. ~~Whether RAM temperature is displayed.~~ Resolved by ADR-013: only when a reliable sensor exists.
   8. ~~Whether NVIDIA/AMD optional telemetry ships in v1.~~ Resolved by ADR-013: decided by the GO-057 evaluation; not assumed for v1.
   9. ~~What the tray Exit action does if a game session is active.~~ Resolved by ADR-010: Exit restores active changes, then ends the UI host.
-  10. Exact idle/active memory and CPU budgets after a representative prototype is measured. UI host: about 30 MB working set accepted (ADR-009); service budget still open.
+  10. Exact idle/active memory and CPU budgets after a representative prototype is measured. UI host: about 30 MB working set accepted (ADR-009); service budget still open. Measured on 24 December 2026, with proposed budgets for the owner (ADR-044).
 
 ## ADR-009 — Slint for the desktop UI
 
@@ -838,3 +838,29 @@ Record decisions here before implementation hardens them into code. Each entry s
   - Stop finished in the same second it was sent, and the status then carried `restore` with 1 restored, 0 not restorable and 0 remaining, which reads "Settings restored: 1 change put back. Your system is ready for optimisation."
   - The six Windows Update pause values were back exactly as before, and Windows listed no rule of this product.
 - **Scope wording, found live:** in a session that only holds updates, the network module counts every running program that is not an updater as "kept", which is 126 here. "Kept online" would suggest a choice, so the text says "126 other programs keep the internet", which is true in both scopes. The text still says "internet cut for 4 programs" and cannot say they are updaters, because the status does not carry the block's scope. Saying so needs a new field on the network status and another protocol version. Not done.
+
+## ADR-044 — Measured overhead and proposed budgets (GO-071)
+
+- **Status:** Measured on 24 December 2026. **The budgets below are proposals for the product owner.** Open item 10 of the product decisions stays open until they are accepted.
+- **Date:** 24 December 2026
+- **Setup:** the development PC (12 logical cores, nominal 3294 MHz, Windows 11 build 26200), 1.5 hours after a restart, with the owner using Discord and other programs (whole-PC CPU 22 to 27%). No game running. The installed service of 19 December (protocol 10) and the release app at commit abff530. Each phase lasted 60 seconds, sampled every 2 seconds. The script is `tools/measure-overhead.ps1`. It reads only the counters of the product's own two processes and needs no administrator rights.
+- **Two clocks, and why they disagree.** "% Processor Time" charges a whole 15.6 ms clock tick to the thread running when the tick fires. Both programs mostly wake on a timer and finish within a few milliseconds, before the next tick, so this counter undercounts them; one 2 s sample reads either 0 or 0.78% of a core. The app's exact CPU cycle count shows it: in one hidden minute it used 3.4 million cycles, about 1.0 ms, while the tick clock showed 0.0 ms. The cycle count is not readable for the service, which runs as SYSTEM, without administrator rights. The service figures below are tick-based and may be low.
+
+| State | Process | CPU, one core = 100% | Working set | Private | Threads, handles |
+|---|---|---|---|---|---|
+| Idle, window open | service | 0 (tick) | 9.5 MB | 2.2 MB | 2, 124 |
+| Idle, window open | app | 0.05% (tick); 0.15% from the measured 3.1 ms per telemetry sample (ADR-040) | 37.6 MB | 10.4 MB | 5 to 8, about 260 |
+| Idle, app hidden | service | 0 (tick) | 9.5 MB | 2.2 MB | 2, 124 |
+| Idle, app hidden | app | 0.002% (cycles: 1.0 ms per minute) | 37.6 MB after the window was shown; 24 MB if never shown | 8 to 10 MB | 4 to 5, about 253 |
+| Session, app hidden | service | 0.10% (tick, includes the first pass) | not read in this run | 2.7 MB | 5, 136 |
+| Session, app hidden | app | 0.29% (tick) | about 37.6 MB | 10.5 MB | 7 to 10, about 286 |
+
+- **The session** had the background throttle and the update hold on, no game. The service picked 15 background programs to throttle (some already had a setting it leaves alone), paused Windows Update and cut 4 updaters. Stop put back 24 changes, with none left or remaining, and the six Windows Update pause values were back exactly as before. No warning or error in the service log.
+- **What the numbers say.** In every state both programs together stay under 0.5% of one core, which is under 0.05% of this 12-thread CPU. The app is busier during a session because it reports the foreground program and the audio sessions to the service. Memory stays small: the service holds about 2 MB of its own, the app about 10 MB.
+- **One budget is missed.** ADR-009 accepted about 30 MB of working set for the app. It is 24 MB until the window is first shown and 37.6 MB after, and hiding the window does not give it back. Most of the difference is shared Windows libraries, fonts and the drawn window, not the app's own memory.
+- **Proposed budgets,** each with room above the measurement:
+  - Service, idle: under 0.1% of one core and 15 MB working set. In a session: under 1% of one core and 25 MB.
+  - App, hidden: under 0.05% of one core. Window open: under 1% of one core. Working set: either accept 40 MB, or keep 30 MB and have the app trim its own working set when it hides (`SetProcessWorkingSetSize` on itself, which Windows supports and which touches no other process). **Recommendation:** trim on hide and keep 30 MB, then measure again.
+- **Not measured yet:** the service with a game running and the follow loop at work; the network block on; the service by cycle count, which needs an elevated run; runs longer than a minute; the first pass after Start on its own.
+- **Repeatable:** `tools/measure-overhead.ps1 -Seconds 60` measures the open and hidden states and changes nothing. With `-RunSession` it also runs one session and stops it, and prints what was put back. It refuses to run while a game is running or a session is active.
+- **Found while building the script.** `Process.MainWindowHandle` names winit's hidden helper window once the main window is hidden. A close message sent to it destroyed it, and the app kept running without it. The app had to be restarted. The script finds the window by its title instead.
