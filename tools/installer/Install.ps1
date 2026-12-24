@@ -83,7 +83,7 @@ if ($LASTEXITCODE -ne 0) { throw "The service installer failed (exit code $LASTE
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item (Join-Path $src $app) (Join-Path $dir $app) -Force
 Copy-Item (Join-Path $src 'Uninstall.ps1') (Join-Path $dir 'Uninstall.ps1') -Force
-Copy-Item (Join-Path $src 'VERSION.txt') (Join-Path $dir 'VERSION.txt') -Force -ErrorAction SilentlyContinue
+foreach ($f in 'VERSION.txt', 'THIRD_PARTY_NOTICES.txt') { Copy-Item (Join-Path $src $f) (Join-Path $dir $f) -Force -ErrorAction SilentlyContinue }
 
 $shell = New-Object -ComObject WScript.Shell
 $lnk = $shell.CreateShortcut($shortcut)

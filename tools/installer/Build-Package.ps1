@@ -29,6 +29,9 @@ if ($dirty) { Write-Warning 'The working tree has uncommitted changes; the packa
 if (-not $NoBuild) {
   $env:CARGO_TARGET_DIR = $TargetDir
   $p = Start-Process cargo -ArgumentList 'build', '--release', '--locked', '-j', '2', '-p', 'optimizer-service', '-p', 'optimizer-ui' -WorkingDirectory $root -NoNewWindow -PassThru
+  # Reading Handle keeps the process handle open; without it ExitCode is
+  # empty after -NoNewWindow -PassThru and a good build reads as a failure.
+  $null = $p.Handle
   $p.PriorityClass = 'Idle'
   $p.WaitForExit()
   if ($p.ExitCode -ne 0) { throw "cargo build failed ($($p.ExitCode))." }
@@ -45,6 +48,11 @@ foreach ($f in 'game-optimizer.exe', 'game-optimizer-service.exe') {
   Copy-Item $from $pkg
 }
 Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Uninstall.ps1') $pkg
+# Bill of materials and licence summary next to the package; the notices
+# go inside it, because the licences require them to travel with the binaries.
+& (Join-Path $PSScriptRoot '..\release\New-ReleaseInventory.ps1') -OutDir $OutDir `
+  -Binaries (Join-Path $pkg 'game-optimizer.exe'), (Join-Path $pkg 'game-optimizer-service.exe') `
+  -NoticesPath (Join-Path $pkg 'THIRD_PARTY_NOTICES.txt') | Select-Object -First 1 -Last 1
 "$version`ncommit $commit$(if ($dirty) { ' (uncommitted changes)' })`nbuilt $((Get-Date).ToString('yyyy-MM-dd HH:mm'))" | Set-Content (Join-Path $pkg 'VERSION.txt') -Encoding ascii
 $sums = Get-ChildItem $pkg -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name |
   ForEach-Object { "{0} *{1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }

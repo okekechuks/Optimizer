@@ -149,6 +149,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Date:** 8 December 2026
 - **Context:** GO-004 needs a licence decision placeholder.
 - **Decision:** Until a licence is chosen, the code is proprietary with all rights reserved, and no LICENSE file is added. Choose a licence before publishing the repository or distributing any binary. That choice must also fit the licences of dependencies. Slint is available under GPLv3, a royalty-free licence for desktop applications, or a paid commercial licence, so the Slint licence terms must be checked against the chosen distribution model.
+- **Update, 25 December 2026 (GO-076):** The dependency inventory found 12 Slint crates in the release binaries; every other shipped crate has a permissive option. The choice between GPL-3.0, Slint Royalty-free 2.0 and the commercial licence is still open and blocks distribution. The package also needs a third-party notices file. See docs/RELEASE_SECURITY_REVIEW.md.
 
 ## ADR-015 — Service identity, start type and IPC trust
 

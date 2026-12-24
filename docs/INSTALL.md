@@ -9,6 +9,7 @@ The package is built by `tools/installer/Build-Package.ps1` (GO-075). It is a fo
 | `Install.ps1` | Installs or upgrades. |
 | `Uninstall.ps1` | Removes the product. |
 | `VERSION.txt` | The version and the commit it was built from. |
+| `THIRD_PARTY_NOTICES.txt` | Licences and copyright notices of the open-source crates built into the binaries. Install copies it next to the app. |
 | `SHA256SUMS.txt` | Hashes of the other files. Install checks them first. |
 
 The binaries are not code-signed yet (GO-076).
