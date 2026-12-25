@@ -72,7 +72,7 @@ Updated 25 December 2026. The licence (ADR-014), the service memory and CPU budg
 - Final iconography.
 - The owner's confirmation of three outcomes taken on the reviewer's recommendation: the Nagle no-go, the conditional go for the Wi-Fi setting (ADR-042) and the deferral of the GPU preference (ADR-040, GO-057).
 - Whether Store app updates stay a limit of the update hold, or the Delivery Optimization cap, which could at most slow their automatic downloads, is built (GO-039).
-- Checks that need the owner or other hardware: a Windows restart or shutdown during a session, the internet block during a match, blocking IPv6 to a remote host (needs a network with IPv6), a real High performance plan switch, the "CPU temp" figure against OMEN Gaming Hub, whether switching to a throttled program feels immediate, and third-party firewalls.
+- Checks that need the owner or other hardware: shutting down during a session, the internet block during a match, blocking IPv6 to a remote host (needs a network with IPv6), a real High performance plan switch, the "CPU temp" figure against OMEN Gaming Hub, whether switching to a throttled program feels immediate, and third-party firewalls.
 - The app's working set with its window open: 39.9 MB on build d6e5b47, above the 30 MB budget (GO-056, ADR-044).
 
 Do not silently resolve these questions in code. Record an agreed answer in `docs/DECISIONS.md` first.

@@ -79,7 +79,7 @@ Your settings are put back when any of these happens:
 - Windows shuts down or restarts.
 - The service crashes. Windows restarts it after 5 seconds, and it puts back everything in its journal before doing anything else. Windows does this for two crashes. After a third within a day the service stays stopped until the PC restarts or someone starts it. Network rules end at once, because they live only as long as the service process.
 
-When it is done, the card says, for example, "Settings restored: 23 changes put back."
+When it is done, the card says, for example, "Settings restored: 23 changes put back." After a restart of Windows you normally see no such line, because the settings are put back before Windows closes.
 
 One limit concerns lower priority. A program started by a throttled program takes on its lower priority. Stop looks for these and puts them back, but it can miss one, for example when a program in between has already closed, or after a crash of the service. Such a program keeps the lower priority until you close it.
 
@@ -125,7 +125,7 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **Keyboard.** While the list of programs that will lose the internet is open, Tab can still reach the controls behind it. Starting with **Game-only internet isolation** on always shows the list first.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
-- **Not yet tested:** a restart or shutdown during a session on real hardware, a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
+- **Not yet tested:** shutting down during a session (a restart was tested), a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
 - **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, the app no longer misses one of its checks for newly started programs, and the line about Edge and Microsoft 365 updates is new.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 

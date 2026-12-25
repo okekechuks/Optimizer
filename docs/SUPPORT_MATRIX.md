@@ -68,7 +68,8 @@ Note of 25 December 2026: the results below come from one machine, the developme
 | Pause Windows Update for the session | Supported | Live 13 and 25 December: paused, and the earlier values put back at Stop. Tests run it against a registry key of their own |
 | Restore network during a session | Supported | Live, through the service command. A headless test shows that both buttons send it. No click on the installed app's button is recorded |
 | Remove every rule at Stop and when the service dies | Supported | Live on d6e5b47, no game: Stop with 20 program files blocked left no rule, and the service killed with 19 blocked left no filter of the product after the kill or after the restart. Earlier runs with the updater rules only, and an engine crash test, showed the same |
-| Restore after a Windows shutdown or restart during a session | Untested | Not run |
+| Restore after a Windows restart during a session | Supported | Live, 25 December, build 3e32e2e: restored before the service stopped, nothing left to recover after boot |
+| Restore after shutting down during a session | Untested | Not run. Fast Startup is off on the development PC |
 | Leave Windows Defender Firewall's blocks in force | Supported | Engine test: a firewall block stayed, with our rules added and removed |
 | Work beside third-party firewalls and VPNs | Untested | NetLimiter and Windscribe services were running live and the block still refused the test program. That is not a conflict test |
 | Notice that Windows dropped the rules during a session | Untested | Checked every 30 s, only in a session that can follow programs. Unit tested with fake rules, the timer at a shorter interval. Windows' own listing has an elevated test, which runs on CI. No real engine restart has been tried |
