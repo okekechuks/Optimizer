@@ -907,7 +907,7 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-046 — Programs started by a game launcher are protected (GO-074)
 
-- **Status:** Implemented in the classifier on 25 December 2026; unit tests pass. The installed service gets it with the next install.
+- **Status:** Implemented in the classifier on 25 December 2026; unit tests pass. Installed on the development PC on 25 December 2026, with the narrowing below.
 - **Date:** 25 December 2026
 - **Context:** The GO-074 review of the service log found that on 10 December, before Fortnite was in the game list, the background policy set EcoQoS on the Fortnite client while it was not in front, and its priority change failed with "Access is denied" because Easy Anti-Cheat protects the process. A game not in the list was protected only while it was in front or playing sound. That is against the product's rule never to change a game or its anti-cheat, and the failed attempt touched an anti-cheat-protected process.
 - **Decision:** rule 8 of the classifier now protects a program whose parent chain, up to 32 levels, holds a running program on the protected list as a game launcher (Steam, Epic, Battle.net, EA, Ubisoft, Riot Client, the Xbox app, a game's own launcher such as `FortniteLauncher.exe`), as it already did for a running listed game. The category is game dependency, and the reason names the launcher. Parent links are checked against creation times, so a launcher that exited and whose process ID was reused protects nothing.

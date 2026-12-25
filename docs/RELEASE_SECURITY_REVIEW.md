@@ -1,6 +1,6 @@
 # Release security review (GO-076)
 
-Reviewed 25 December 2026. Covers the source at this document's commit, the 0.1.0 package built that day, and the service installed on the development PC. That installed service is the 19 December build; its install settings are the same in the current code.
+Reviewed 25 December 2026. Covers the source at this document's commit, the 0.1.0 package built that day, and the service installed on the development PC. The service and its settings were checked again after the elevated install cycle of 25 December, which installed commit a1ab75f.
 
 ## Verdict
 
@@ -96,7 +96,7 @@ Each item was checked in the code and, where marked, on the installed service on
 ### Open risks
 
 - **Any interactive user can start or stop a session.** Accepted in ADR-015 for a single-user gaming PC. On a shared PC, one signed-in user could lower the priority of another user's programs for a session. Every change is still journaled and restored. Revisit if multi-user support matters.
-- **Install runs elevated from the extracted folder.** It checks the hashes, then copies the files. A program running as the same user could swap a file between the check and the copy. That program would already be running as the person who is installing, and signing plus an MSI installer would close the gap.
+- **Install and uninstall run elevated.** Both now run what they execute from an admin-only folder inside `%ProgramFiles%\GameOptimizer`, and Install checks the hashes of those copies, so a program running as the user cannot swap a file between the check and its use. `SHA256SUMS.txt` still proves integrity only, not origin, until the files are signed.
 - **No fuzzing.** The frame reader has tests for oversized and malformed frames, but no fuzzer has been run against it.
 - **Unsigned binaries,** covered above.
 

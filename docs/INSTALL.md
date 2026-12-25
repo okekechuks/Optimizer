@@ -19,8 +19,8 @@ The binaries are not code-signed yet (GO-076).
 
 Unpack the zip, then run `Install.ps1`. Right-click it and choose "Run with PowerShell", or run it from a terminal. It asks for administrator rights.
 
-- **It checks the package:** every file against `SHA256SUMS.txt`. A file that does not match stops the install before anything changes.
-- **It refuses while a game is running.** An upgrade stops the service, and stopping the service restores an active session. `-Force` overrides this.
+- **It checks the package:** it copies the files into `%ProgramFiles%\GameOptimizer\.staging`, which only administrators can change, and checks each copy against `SHA256SUMS.txt`. A file that does not match stops the install before anything changes. Everything after runs from the checked copies, and the staging folder is removed at the end.
+- **It refuses while a session is active or a game is running:** any game in your game list, plus known games and anti-cheats. An upgrade stops the service, and stopping the service restores an active session. `-Force` overrides this.
 - **It installs the service with the service's own installer:**
   - It copies the service to `%ProgramFiles%\GameOptimizer`, a folder standard users cannot write to.
   - It registers the service as LocalSystem with delayed automatic start, restart after a crash, and 30 seconds to restore a session at shutdown (ADR-015).
@@ -57,4 +57,3 @@ Use Settings, Installed apps, Game Optimizer, Uninstall, or run `Uninstall.ps1` 
 
 - Code signing of the binaries and the package (GO-076). Until then Windows SmartScreen may warn about the package.
 - An MSI or MSIX package. The PowerShell installer is enough for testing and for the owner's PC, but a signed MSI is the usual form for distribution.
-- The install, uninstall and reinstall cycle has been prepared as a test, but has not been run: the administrator prompt was declined on 25 December 2026.

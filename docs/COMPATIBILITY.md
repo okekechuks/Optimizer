@@ -22,9 +22,9 @@ What has been run with Game Optimizer, what happened, and what is not supported 
 
 ## Known issues
 
-1. **A game not in the game list could be throttled. Fixed on 25 December 2026 (ADR-046), not yet installed.**
+1. **A game not in the game list could be throttled. Fixed and installed on 25 December 2026 (ADR-046).**
    - **What happened:** on 10 December, before Fortnite was in the list, the background policy treated the Fortnite client as an ordinary program while it was not in front. It set EcoQoS on it. The priority change failed with "Access is denied", because Easy Anti-Cheat protects the process. The launcher and bootstrapper were throttled as well; both have been on the protected list since 11 December.
-   - **What changed:** a program started by a known game launcher is now protected, as a program started by a listed game already was. The installed service gets this with the next install.
+   - **What changed:** a program started by a known game launcher is now protected, as a program started by a listed game already was. Installed on the development PC on 25 December.
    - **Still true:** a game started some other way, for example from a desktop shortcut straight to its file, is protected only while it is in front or playing sound. Add your games to the game list.
 2. **A game not in the game list loses the internet** when "Game-only internet isolation" is on and it was not started by a launcher. The list shown before Start names every program that will be cut off, and one click keeps it online (ADR-039).
 3. **Process tracing needs administrator rights.** The service runs as SYSTEM, so this does not affect normal use. A service run by hand without rights falls back to reading the process list every 2 seconds, and says so in its log.

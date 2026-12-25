@@ -341,12 +341,12 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-075 — Installer and upgrade/uninstall
 - Package UI, service, assets, config migration and uninstall cleanup.
 - **Acceptance:** service install/upgrade/uninstall is clean; user settings policy is documented; product-owned filters are removed.
-- **Status:** Built, not yet run (25 December 2026).
+- **Status:** Done on the development PC, 25 December 2026. With administrator rights: an upgrade from the 19 December service, an uninstall and a reinstall, each with exit code 0. After each install the service and app matched the package hashes, the Start menu and Installed apps entries were there, and no staging folder was left. The uninstall removed the service, the files, the folder and both entries, and Windows listed no network filter of the product. The data folder and the app settings were kept; the 4 games in the game list were still there after the reinstall. The reinstalled service had SeChangeNotifyPrivilege only, delayed automatic start and restart after 5 s. The installed app started as the signed-in user and connected.
   - **Package:** `tools/installer/Build-Package.ps1` makes the package: the app, the service, `Install.ps1`, `Uninstall.ps1`, `Collect-Diagnostics.ps1`, `THIRD_PARTY_NOTICES.txt`, `VERSION.txt` and `SHA256SUMS.txt`, plus a zip (5.3 MB).
   - **Install:** checks the hashes and refuses during a game. It upgrades through the service's own installer, which restores any session first. It adds the app, a Start menu entry and an Installed apps entry, then starts the app without administrator rights.
   - **Uninstall:** removes the service through its own uninstaller, which refuses while the journal lists unrestored changes. It checks that Windows holds no network filter of the product, removes the app, the entries and the user's startup entry, and keeps the data unless asked.
   - **Settings policy:** in `docs/INSTALL.md`.
-  - **Not run:** the elevated upgrade, uninstall and reinstall cycle. The administrator prompt was declined, and the installed service is unchanged. Not done: an MSI or MSIX package, and signing (GO-076).
+  - **Not done:** an MSI or MSIX package, and signing (GO-076). An upgrade during an active session (refused without -Force) was not tried.
 
 ### GO-076 — Code signing and release security review
 - Sign binaries/installer and verify release artifacts.
