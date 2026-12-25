@@ -109,7 +109,7 @@ As built (25 December 2026):
 
 Initial purpose: reduce avoidable background resource use.
 
-As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. It shows while the switch is on and no session runs. It is not yet seen on screen. *Later:* seen on the installed build d6e5b47. In the current source the line also says "Edge and Microsoft 365 updates may still download." (not installed).
+As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. It shows while the switch is on and no session runs. It is not yet seen on screen. *Later:* seen on the installed build d6e5b47. In the current source the line also says "Edge and Microsoft 365 updates may still download." (installed at the end of that day as build 3e32e2e, not yet seen on screen).
 
 Potential controls:
 
@@ -147,7 +147,7 @@ The primary button changes according to session state:
 
 A Stop/Restore control is required for user control and reversibility. Its final visual placement is not yet confirmed, but it must not be hidden in an inaccessible settings screen.
 
-As built (25 December 2026): a button that is greyed out, as during Preparing and Restoring, ignores a click, the keyboard and a screen reader. The keyboard and screen reader part is a fix in the current source, not yet installed.
+As built (25 December 2026): a button that is greyed out, as during Preparing and Restoring, ignores a click, the keyboard and a screen reader. The keyboard and screen reader part is a fix installed at the end of that day as build 3e32e2e, not yet tried on screen.
 
 ## 5. Window and notification-area behaviour
 

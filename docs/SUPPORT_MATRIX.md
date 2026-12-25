@@ -64,7 +64,7 @@ Note of 25 December 2026: the results below come from one machine, the developme
 | Block a program started through a junction | Untested | Not run (ADR-030) |
 | Block a program on a network share | Untested | Not run (ADR-030) |
 | Block a program file that is replaced or updated while its rule is active | Untested | Not run (ADR-030) |
-| Block a program started through a short 8.3 path | Supported in source | The current source names it by its long names. An elevated test on the CI runner (Windows Server 2025) blocked it, and showed that a rule with the short names did not. Not run on Windows 11 or in the installed app |
+| Block a program started through a short 8.3 path | Supported in source | The current source names it by its long names. An elevated test on the CI runner (Windows Server 2025) blocked it, and showed that a rule with the short names did not. Not run on Windows 11. It is in the installed build 3e32e2e, and was not tried there |
 | Pause Windows Update for the session | Supported | Live 13 and 25 December: paused, and the earlier values put back at Stop. Tests run it against a registry key of their own |
 | Restore network during a session | Supported | Live, through the service command. A headless test shows that both buttons send it. No click on the installed app's button is recorded |
 | Remove every rule at Stop and when the service dies | Supported | Live on d6e5b47, no game: Stop with 20 program files blocked left no rule, and the service killed with 19 blocked left no filter of the product after the kill or after the restart. Earlier runs with the updater rules only, and an engine crash test, showed the same |

@@ -526,7 +526,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Update, 25 December 2026, later (UDP, IPv6 and short paths):**
   - **The elevated tests ran.** The UDP send to 192.0.2.1 returned success, not the error 10013 the test expected. The test was removed, and the UDP assertion of the IPv6 test with it. The IPv6 test skipped itself, as this PC has no IPv6 route, so **remote IPv6 is still not shown**.
   - **UDP is blocked, without an error.** Live on build d6e5b47, a blocked program asked a DNS server on the local network over IPv4. Its sends reported success and it got no reply, on a socket opened before the session and on new ones. Replies came back after Stop. Windows 11 build 26200 drops the packet; a program cannot tell from the send that it was blocked. Only IPv4 and one server.
-  - **Short 8.3 paths.** A program started through a short path keeps the short names in the process list, while Windows matches rules by the long ones. In the current source a rule names the program by its long names (unit tested on the development PC, not installed). The elevated test `a_program_started_by_its_short_path_is_blocked` returns early without administrator rights and ran on CI (Windows Server 2025 runner, 25 December): the process list kept the short names, a rule with the short names did not block the program, and the rule with the long names did. So the gap was real and the fix closes it. Not run on the development PC.
+  - **Short 8.3 paths.** A program started through a short path keeps the short names in the process list, while Windows matches rules by the long ones. In the current source a rule names the program by its long names (unit tested on the development PC; installed at the end of that day as build 3e32e2e, not run live). The elevated test `a_program_started_by_its_short_path_is_blocked` returns early without administrator rights and ran on CI (Windows Server 2025 runner, 25 December): the process list kept the short names, a rule with the short names did not block the program, and the rule with the long names did. So the gap was real and the fix closes it. Not run on the development PC.
 
 ## ADR-031 — Network mode is an allowlist (owner direction)
 
@@ -746,7 +746,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 ## ADR-039 — How a session blocks the network (GO-044 to GO-047, protocol 9)
 
-- **Status:** Implemented. Unit tests and the elevated engine tests passed (13 December 2026). Run live with the block on in the Fortnite lobby on 25 December 2026 (installed build dcfac37, protocol 10), not during a match. That run found a bug. A fix for it and a check that Windows still lists the rules are in source, with protocol 11. They are unit tested with fake rules and are not installed (update below). *Later that day build d6e5b47, which has them, was installed and run live with no game; the changes made after that build are not installed (updates at the end).*
+- **Status:** Implemented. Unit tests and the elevated engine tests passed (13 December 2026). Run live with the block on in the Fortnite lobby on 25 December 2026 (installed build dcfac37, protocol 10), not during a match. That run found a bug. A fix for it and a check that Windows still lists the rules are in source, with protocol 11. They are unit tested with fake rules and are not installed (update below). *Later that day build d6e5b47, which has them, was installed and run live with no game; the changes made after that build were installed at the end of that day as build 3e32e2e and not run live (updates at the end).*
 - **Date:** 12 December 2026
 - **Context:** ADR-038 works out which program files keep network access. This ADR records how the service applies that plan during a session, how the user sees and changes it, and how it is undone. It follows ADR-031 and the owner's answers D1 to D7.
 - **Decision:**
@@ -792,7 +792,8 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **A new program is online until it is seen:** a copy of curl started during the session that finished in 0.3 s was not blocked.
   - **UDP** over IPv4 is dropped, without an error to the program (ADR-030).
   - **Not tried:** the lifted-block case of the bug above, the lost-rules message, and the block during a match.
-- **Update, 25 December 2026, later: changes after d6e5b47 (in source, not installed).**
+- **Installed, 25 December 2026:** build 3e32e2e replaced d6e5b47 on the development PC. The installed files match the package, and the service started Idle with no issues. Nothing else was run on it.
+- **Update, 25 December 2026, later: changes after d6e5b47 (installed at the end of that day as build 3e32e2e, not run live).**
   - **The 2 s check is not skipped.** The pass could skip a tick, which left a new program online for up to about 4 s (3.5 s was measured on build dcfac37). The tick is now reset after each pass. No test covers this, and it has not been measured again.
   - **Short 8.3 paths** are named by their long names (ADR-030).
   - **A greyed-out button can no longer be activated** from the keyboard or a screen reader. Before, Stop could be sent during Preparing or Restoring, and the start with isolation could be confirmed before the list of programs going offline was shown (D3). Tests cover both.
@@ -920,7 +921,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Update, 25 December 2026, later:**
   - Tests now run the pause against a registry key of their own: recorded, written and put back value for value, also from a fresh journal as after a crash; a pause the user changes meanwhile is kept; a longer pause, or a value of another type, is left alone.
   - Live on build d6e5b47, after the runs, the six values were as before them. The installed app says under the switch that Store app updates are not held.
-  - In the current source that note also says "Edge and Microsoft 365 updates may still download." It is not installed.
+  - In the current source that note also says "Edge and Microsoft 365 updates may still download." It was installed at the end of that day (build 3e32e2e) and has not been seen on screen.
   - The tick fix of ADR-039 also covers updaters that start during a session.
   - The Delivery Optimization check for D5 has run (ADR-031). The cap is not built.
 

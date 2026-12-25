@@ -157,7 +157,7 @@ Main sources (Microsoft Learn): [Filter Arbitration](https://learn.microsoft.com
 
 The live runs named here used the installed build of commit dcfac37, with Fortnite in the lobby (docs/COMPATIBILITY.md). The exceptions are the service kill (ADR-045), which used the service of 19 December with updater rules only and no game, and the runs a row dates 13 or 19 December.
 
-**Update, later on 25 December:** build d6e5b47 (protocol 11) was installed and run live with no game. What a row says after "*Later:*" comes from that build, its source, or the tests added after it. Changes made after d6e5b47 are not installed.
+**Update, later on 25 December:** build d6e5b47 (protocol 11) was installed and run live with no game. What a row says after "*Later:*" comes from that build, its source, or the tests added after it. Changes made after d6e5b47 were installed at the end of that day as build 3e32e2e and have not been run live, so "not installed" in a row means not in d6e5b47.
 
 ### Decisions (section 8)
 

@@ -126,7 +126,7 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
 - **Not yet tested:** a restart or shutdown during a session on real hardware, a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
-- **Newest changes.** The latest fixes of 25 December 2026 have not yet been tried in the installed app: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, the app no longer misses one of its checks for newly started programs, and the line about Edge and Microsoft 365 updates is new.
+- **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, the app no longer misses one of its checks for newly started programs, and the line about Edge and Microsoft 365 updates is new.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help
