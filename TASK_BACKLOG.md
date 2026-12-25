@@ -336,13 +336,13 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-074 — Test game and anti-cheat compatibility
 - Test representative games/launchers/anti-cheat combinations.
 - **Acceptance:** known issues and unsupported combinations are documented; no injection or bypass is used.
-- **Status:** Documented in `docs/COMPATIBILITY.md` (25 December 2026) from the service log and live runs: Apex Legends under Easy Anti-Cheat (two sessions, followed and restored, no warning), Fortnite under Easy Anti-Cheat and BattlEye (followed once listed), and the test games. Known issue found and fixed (ADR-046): a game not in the list could be throttled when not in front, as Fortnite was on 10 December, where Easy Anti-Cheat refused the priority change. Programs started by a game launcher are now protected. Not tested: kernel anti-cheats other than Easy Anti-Cheat and BattlEye, and PresentMon beside an anti-cheat.
+- **Status:** Documented in `docs/COMPATIBILITY.md` (25 December 2026) from the service log and live runs: Apex Legends under Easy Anti-Cheat (two sessions, followed and restored; the owner mentioned no anti-cheat message after playing), Fortnite under Easy Anti-Cheat and BattlEye (followed once listed), and the test games. Known issue found and fixed (ADR-046): a game not in the list could be throttled when not in front, as Fortnite was on 10 December, where Easy Anti-Cheat refused the priority change. Programs started by a game launcher are now protected. Not tested: kernel anti-cheats other than Easy Anti-Cheat and BattlEye, and PresentMon beside an anti-cheat.
 
 ### GO-075 — Installer and upgrade/uninstall
 - Package UI, service, assets, config migration and uninstall cleanup.
 - **Acceptance:** service install/upgrade/uninstall is clean; user settings policy is documented; product-owned filters are removed.
 - **Status:** Built, not yet run (25 December 2026).
-  - **Package:** `tools/installer/Build-Package.ps1` makes the package: the app, the service, `Install.ps1`, `Uninstall.ps1`, `VERSION.txt` and `SHA256SUMS.txt`, plus a zip (5.2 MB).
+  - **Package:** `tools/installer/Build-Package.ps1` makes the package: the app, the service, `Install.ps1`, `Uninstall.ps1`, `Collect-Diagnostics.ps1`, `THIRD_PARTY_NOTICES.txt`, `VERSION.txt` and `SHA256SUMS.txt`, plus a zip (5.3 MB).
   - **Install:** checks the hashes and refuses during a game. It upgrades through the service's own installer, which restores any session first. It adds the app, a Start menu entry and an Installed apps entry, then starts the app without administrator rights.
   - **Uninstall:** removes the service through its own uninstaller, which refuses while the journal lists unrestored changes. It checks that Windows holds no network filter of the product, removes the app, the entries and the user's startup entry, and keeps the data unless asked.
   - **Settings policy:** in `docs/INSTALL.md`.

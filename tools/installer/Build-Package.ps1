@@ -22,17 +22,22 @@ $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 $version = ((Get-Content (Join-Path $root 'Cargo.toml')) -match '^version\s*=' | Select-Object -First 1) -replace '^version\s*=\s*"([^"]+)".*$', '$1'
 if (-not $version) { throw 'No version found in Cargo.toml.' }
+# Continue, not Stop: in Windows PowerShell 5.1 any git stderr would
+# otherwise end the script, and a missing commit is only a label.
+$ErrorActionPreference = 'Continue'
 $commit = (git -C $root rev-parse --short HEAD 2>$null)
 $dirty = (git -C $root status --porcelain 2>$null)
+$ErrorActionPreference = 'Stop'
 if ($dirty) { Write-Warning 'The working tree has uncommitted changes; the package will not match a commit.' }
 
 if (-not $NoBuild) {
   $env:CARGO_TARGET_DIR = $TargetDir
-  $p = Start-Process cargo -ArgumentList 'build', '--release', '--locked', '-j', '2', '-p', 'optimizer-service', '-p', 'optimizer-ui' -WorkingDirectory $root -NoNewWindow -PassThru
+  # "start /low" makes cargo Idle priority from its first instruction, so
+  # every process it starts inherits that; "/wait" passes its exit code back.
+  $p = Start-Process cmd.exe -ArgumentList '/c', 'start', '/low', '/wait', '/b', 'cargo', 'build', '--release', '--locked', '-j', '2', '-p', 'optimizer-service', '-p', 'optimizer-ui' -WorkingDirectory $root -NoNewWindow -PassThru
   # Reading Handle keeps the process handle open; without it ExitCode is
   # empty after -NoNewWindow -PassThru and a good build reads as a failure.
   $null = $p.Handle
-  $p.PriorityClass = 'Idle'
   $p.WaitForExit()
   if ($p.ExitCode -ne 0) { throw "cargo build failed ($($p.ExitCode))." }
 }

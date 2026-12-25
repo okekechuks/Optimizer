@@ -54,6 +54,15 @@ $logStart = (Get-Content $logPath).Count
 # 1. Session.
 $r = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true } } -TimeoutMs 20000
 "start: $($r.response | ConvertTo-Json -Compress)"
+# Until step 3 hands the session to the crash, any error stops it, so a
+# failed run never leaves Windows Update paused or programs throttled.
+trap {
+  if (-not (Test-Path (Join-Path $S 'crash_result.json'))) {
+    "error: $_. Stopping the session."
+    Invoke-GoService 'stop_session' -TimeoutMs 30000 | Out-Null
+  }
+  break
+}
 if (-not (Wait-GoState 'active' 30)) { throw 'No active session.' }
 Start-Sleep -Seconds 15
 $st = Get-GoStatus
@@ -78,7 +87,9 @@ if ($ui) {
 $out = Join-Path $S 'crash_result.json'
 Remove-Item $out -ErrorAction SilentlyContinue
 try {
-  Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'Stop-ServiceProcess.Elevated.ps1'), '-Out', $out | Out-Null
+  # Quoted: Start-Process joins the list with spaces, so a path with a space
+  # would otherwise split.
+  Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'Stop-ServiceProcess.Elevated.ps1')`"", '-Out', "`"$out`"" | Out-Null
 } catch { "elevation refused or failed: $_"; }
 $deadline = (Get-Date).AddMinutes(4)
 while (-not (Test-Path $out) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }

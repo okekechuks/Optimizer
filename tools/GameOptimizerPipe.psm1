@@ -4,21 +4,28 @@
 # later frame. Used by the measurement and benchmark scripts in tools\.
 
 $script:RequestId = [int](Get-Random -Minimum 100000 -Maximum 900000)
+$script:MaxFrame = 64 * 1024   # optimizer-core::frame::MAX_FRAME_LEN
 
-function Read-Exact($pipe, [int]$n, [int]$ms) {
+# Reads exactly $n bytes before $deadline, or returns $null. A read still
+# pending at the deadline is left on a pipe the caller then closes, so it can
+# never take bytes meant for a later frame.
+function Read-Exact($pipe, [int]$n, [datetime]$deadline) {
   $buf = New-Object byte[] $n; $got = 0
   while ($got -lt $n) {
+    $left = [int][math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
     $t = $pipe.ReadAsync($buf, $got, $n - $got)
-    if (-not $t.Wait($ms) -or $t.Result -le 0) { return $null }
+    if (-not $t.Wait($left) -or $t.Result -le 0) { return $null }
     $got += $t.Result
   }
   return , $buf
 }
 
-function Read-Frame($pipe, [int]$ms) {
-  $len = Read-Exact $pipe 4 $ms
+function Read-Frame($pipe, [datetime]$deadline) {
+  $len = Read-Exact $pipe 4 $deadline
   if ($null -eq $len) { return $null }
-  $body = Read-Exact $pipe ([int][BitConverter]::ToUInt32($len, 0)) $ms
+  $n = [BitConverter]::ToUInt32($len, 0)
+  if ($n -gt $script:MaxFrame) { return $null }
+  $body = Read-Exact $pipe ([int]$n) $deadline
   if ($null -eq $body) { return $null }
   return ([Text.Encoding]::UTF8.GetString($body) | ConvertFrom-Json)
 }
@@ -37,7 +44,8 @@ function Invoke-GoService {
   $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'GameOptimizer.Service.v1',
     [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
   try {
-    $pipe.Connect(3000)
+    # The service not running is "no answer", not an error.
+    try { $pipe.Connect(3000) } catch { return @{ response = $null; status = $null } }
     $script:RequestId++
     $id = $script:RequestId
     $json = @{ protocol_version = $ProtocolVersion; request_id = $id; command = $Command } | ConvertTo-Json -Depth 10 -Compress
@@ -48,8 +56,10 @@ function Invoke-GoService {
     $status = $null
     $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
     while ((Get-Date) -lt $deadline) {
-      $f = Read-Frame $pipe 2000
-      if ($null -eq $f) { continue }
+      $f = Read-Frame $pipe $deadline
+      # Time is up, the pipe closed, or a frame was too long: either way
+      # this connection is done.
+      if ($null -eq $f) { break }
       if ($f.kind -eq 'status') { $status = $f.status }
       if ($f.kind -eq 'response' -and $f.request_id -eq $id) { return @{ response = $f.outcome; status = $status } }
     }

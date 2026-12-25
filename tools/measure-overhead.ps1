@@ -157,8 +157,9 @@ if ($RunSession) {
   "Update pause before: $(Get-UpdatePause)"
   $start = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true } } -TimeoutMs 20000 -ProtocolVersion $ProtocolVersion
   "Start: $($start.response | ConvertTo-Json -Compress)"
-  if (-not (Wait-GoState 'active' 30)) { throw 'The session did not become active.' }
   try {
+    # Inside the try, so a session that is slow to start is still stopped.
+    if (-not (Wait-GoState 'active' 30)) { throw 'The session did not become active.' }
     Measure-Phase 'C session active, window hidden' $app.Id
     "Update pause during: $(Get-UpdatePause)"
   } finally {

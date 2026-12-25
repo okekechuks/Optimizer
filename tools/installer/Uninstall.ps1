@@ -28,19 +28,39 @@
 param(
   [switch]$RemoveServiceData,
   [switch]$RemoveUserData,
-  [switch]$Force
+  [switch]$Force,
+  # Set by the script itself when it relaunches with administrator rights.
+  [switch]$Elevated
 )
 $ErrorActionPreference = 'Stop'
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+  $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Elevated')
   foreach ($s in 'RemoveServiceData', 'RemoveUserData', 'Force') { if ((Get-Variable $s).Value) { $argList += "-$s" } }
-  Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait
-  exit
+  $p = Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait -PassThru
+  exit $p.ExitCode
 }
 
 $dir = Join-Path $env:ProgramFiles 'GameOptimizer'
+# Where the service runs from while it removes itself: inside the install
+# folder, so only administrators can change it.
+$stage = Join-Path $dir '.uninstall'
+function Close-Run([int]$code) {
+  Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+  if ($Elevated) { [void](Read-Host 'Press Enter to close this window') }
+  exit $code
+}
+trap {
+  Write-Host "Uninstall stopped: $_" -ForegroundColor Red
+  Close-Run 1
+}
+
+# HKCU and APPDATA are the elevated account's. When an administrator's
+# password was typed for a standard user, they are not the signed-in user's.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$signedIn = (Get-CimInstance Win32_ComputerSystem).UserName
+$otherUser = $signedIn -and ($signedIn -ne $me)
 $app = 'game-optimizer.exe'
 $svc = 'game-optimizer-service.exe'
 $shortcut = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Game Optimizer.lnk'
@@ -54,18 +74,18 @@ foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='$app'" | Where-Obj
   Stop-Process -Id $p.ProcessId -Force
 }
 
-# 2. The service. Run from a temporary copy, so that it can delete its own
-# installed file.
+# 2. The service. Run from a copy in the admin-only staging folder, so that
+# it can delete its own installed file.
 $installed = Join-Path $dir $svc
 if (Test-Path $installed) {
-  $tmp = Join-Path ([IO.Path]::GetTempPath()) ("go-uninstall-" + [guid]::NewGuid().ToString('N'))
-  New-Item -ItemType Directory $tmp | Out-Null
-  Copy-Item $installed (Join-Path $tmp $svc)
+  Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory $stage | Out-Null
+  Copy-Item $installed (Join-Path $stage $svc)
   $svcArgs = @('uninstall')
   if ($Force) { $svcArgs += '--force' }
-  & (Join-Path $tmp $svc) @svcArgs
+  & (Join-Path $stage $svc) @svcArgs
   $code = $LASTEXITCODE
-  Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
   if ($code -ne 0) { throw "The service was not removed (exit code $code): see the message above. Nothing else was changed." }
 } elseif (Get-Service GameOptimizerSvc -ErrorAction SilentlyContinue) {
   throw "The service is registered but $installed is missing. Reinstall, then uninstall."
@@ -86,15 +106,21 @@ if (Test-Path $xml) {
 foreach ($f in $app, 'Uninstall.ps1', 'Collect-Diagnostics.ps1', 'VERSION.txt', 'THIRD_PARTY_NOTICES.txt', $svc) {
   Remove-Item (Join-Path $dir $f) -Force -ErrorAction SilentlyContinue
 }
-Remove-Item $dir -Force -ErrorAction SilentlyContinue   # only if empty
+# Only an empty folder is removed. Remove-Item would ask before deleting a
+# folder with files in it, and a Yes would delete them all.
+if ((Test-Path $dir) -and -not (Get-ChildItem $dir -Force)) { [IO.Directory]::Delete($dir) }
 if (Test-Path $dir) { "Note: $dir still holds files this installer did not put there; it was left." }
 Remove-Item $shortcut -Force -ErrorAction SilentlyContinue
 Remove-Item $uninstallKey -Recurse -Force -ErrorAction SilentlyContinue
-$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$entry = (Get-ItemProperty $run -Name GameOptimizer -ErrorAction SilentlyContinue).GameOptimizer
-if ($entry -and $entry -like "*$dir*") {
-  Remove-ItemProperty $run -Name GameOptimizer
-  'Launch at startup removed for this user.'
+if ($otherUser) {
+  "Note: this ran as $me while $signedIn is signed in. $signedIn's launch-at-startup entry and app settings were not touched; run Uninstall.ps1 again from $signedIn's account to remove them."
+} else {
+  $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+  $entry = (Get-ItemProperty $run -Name GameOptimizer -ErrorAction SilentlyContinue).GameOptimizer
+  if ($entry -and $entry -like "*$dir*") {
+    Remove-ItemProperty $run -Name GameOptimizer
+    'Launch at startup removed for this user.'
+  }
 }
 
 # Data.
@@ -107,10 +133,13 @@ if ($RemoveServiceData -and $Force) {
   "Kept $serviceData (logs, game list, recovery journal)."
 }
 $userData = Join-Path $env:APPDATA 'GameOptimizer'
-if ($RemoveUserData -and (Test-Path $userData)) {
+if ($otherUser) {
+  if ($RemoveUserData) { "Not removed: -RemoveUserData would reach $me's settings, not $signedIn's." }
+} elseif ($RemoveUserData -and (Test-Path $userData)) {
   Remove-Item $userData -Recurse -Force
   "Removed $userData."
 } elseif (Test-Path $userData) {
   "Kept $userData (your settings)."
 }
 'Game Optimizer is removed.'
+Close-Run 0
