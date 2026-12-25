@@ -39,7 +39,23 @@ Suggested categories:
 - Background Processes.
 - Hardware Optimisation.
 
-Selecting a category card expands its toggles inline below that card, and only one card is expanded at a time. The draft toggles are listed in ADR-011. The six that the service does not apply are shown off, locked and marked "Under review, not available" until their reviews are decided (ADR-042).
+Selecting a category card expands its toggles inline below that card, and only one card is expanded at a time. The draft toggles are listed in ADR-011.
+
+Toggles on screen (updated 25 December 2026):
+
+| Card | Toggle | State |
+|---|---|---|
+| Network Optimisation | Game-only internet isolation | Applied by the service, off by default |
+| Network Optimisation | Wi-Fi max performance while plugged in | Off, locked, "Not available in this version" TEST-PENDING |
+| Background Processes | Hold Windows & app updates | Applied by the service, on by default |
+| Background Processes | Throttle idle apps (EcoQoS) | Applied by the service, on by default |
+| Hardware Optimisation | High Performance power plan ("Only while plugged in") | Applied by the service, off by default |
+| Hardware Optimisation | Force High-Performance GPU | Off, locked, "Not available in this version" TEST-PENDING |
+| Hardware Optimisation | Keep hard disks spinning during play | Off, locked, "Not available in this version" TEST-PENDING |
+
+"Disable Nagle packet delay", "Purge standby RAM on start" and "Ultimate Performance CPU plan" are no longer on the screen (ADR-026, ADR-042). TEST-PENDING A title too long for one line wraps. TEST-PENDING
+
+The owner's "yes for m3" (25 December 2026) was read as accepting the review recommendations for the standby purge, the Ultimate Performance plan and disk sleep. The disk sleep go is conditional, and its condition is not met. The Nagle no-go, the Wi-Fi setting's conditional go and the deferral of the GPU preference follow the reviewer's recommendations. The owner has not yet confirmed them.
 
 ### 2.3 Hardware cards/indicators
 
@@ -57,6 +73,12 @@ Rules:
 - Monitoring must not run at a frequency that creates measurable gameplay overhead. Sampling intervals are to be selected after profiling.
 - Distinguish utilisation from temperature and memory capacity; do not present them as interchangeable “performance” percentages.
 
+As built (25 December 2026):
+
+- The tiles are sampled every 2 s, and not while the window is hidden. They are not sampled while it is minimised either, and are refreshed when it comes back. TEST-PENDING No automated test covers the minimised case.
+- The CPU temperature is the Windows thermal zone `_TZ.THRM`, labelled "CPU temp" by owner decision (ADR-040). It is not proven to be the CPU's own sensor.
+- A PC without that zone shows "N/A" with "No sensor", not "Could not read". TEST-PENDING
+
 ## 3. Optimisation categories
 
 ### 3.1 Network Optimisation
@@ -65,7 +87,7 @@ Initial purpose: reduce network use by nonessential apps while preserving the ga
 
 The page should eventually show:
 
-- Current network mode (e.g. Blocklist; Strict mode only if implemented and approved).
+- Current network mode. The v1 mode is an allowlist (ADR-031); strict default-deny only if implemented and approved.
 - Selected apps/rules being restricted.
 - Exceptions/allowed dependencies.
 - Clear warning when a restrictive mode may disrupt connectivity.
@@ -73,9 +95,21 @@ The page should eventually show:
 
 Do not expose low-level firewall terminology as the primary user experience. Provide an Advanced/details view only if justified.
 
+As built (25 December 2026):
+
+- "Game-only internet isolation" is step 1 of the allowlist: the service works out which program files nothing keeps online, and blocks those (ADR-038, ADR-039). Strict default-deny (step 2) is not built.
+- A warning shows under the switch. Before Start, a list shows the running programs that will lose the internet, each with **Keep online**.
+- During a session the card shows how many programs are offline, with **Show** and **Restore network**. The keep-online list is edited under Settings.
+- A session that follows programs checks about every 30 s that Windows still lists the block's rules. If it no longer does, the home card says "The network block ended: Windows no longer holds its rules." and turns amber. If a rule may be left behind, it says "The network block ended." and that restarting the PC removes it. Nothing is blocked again until Stop and Start. TEST-PENDING It says the same in a session that only holds updates and lost the rules on the updaters. TEST-PENDING This has not been run live: the filtering engine was not restarted.
+- Conflicts with third-party firewalls are not detected or reported.
+- The warning under the switch names app updaters as cut off. TEST-PENDING
+- Without game detection, programs that start later are not blocked, and dropped rules are not checked for. In a session that has cut programs off, the home card also says that no further programs will be cut off. TEST-PENDING The card cuts off text that is too long, and whether this note shows has not been seen on screen. TEST-PENDING
+
 ### 3.2 Background Processes
 
 Initial purpose: reduce avoidable background resource use.
+
+As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. TEST-PENDING
 
 Potential controls:
 
@@ -151,7 +185,7 @@ If the service is terminated unexpectedly, WFP dynamic session objects should be
 
 ## 6. Settings page
 
-Only two settings are confirmed:
+Only two settings are confirmed (note, 25 December 2026: the built page also holds the game list, ADR-017, and the programs kept online):
 
 ### 6.1 Theme
 
@@ -195,4 +229,4 @@ Locked by the draft: dimensions, navigation, palettes and theme options. Still o
 
 - Application and tray icon artwork. A green-disc placeholder is used for now.
 - Attention Required presentation: how the specific failure and recovery action are shown in the hero card.
-- Final toggle list per category (ADR-011).
+- Final toggle list per category (ADR-011). The list in §2.2 is the current one; some of its outcomes still await the owner's confirmation (25 December 2026).

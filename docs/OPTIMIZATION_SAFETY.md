@@ -12,14 +12,14 @@ Some prohibited items have been reopened for review (ADR-011). A reopened item s
 
 ### 2.1 Modes
 
-**Mode A — Blocklist (recommended first-release default)**
+**Mode A — Blocklist (replaced as the v1 mode on 9 December 2026, ADR-031)**
 
 - Restrict explicitly selected nonessential applications and background downloaders.
 - Preserve normal Windows networking and known game dependencies.
 - Keep app-level exceptions visible and editable.
 - Report rules that could not be installed or verified.
 
-**Mode B — Strict Allowlist / Console Mode (future, opt-in)**
+**Mode B — Allowlist / Console Mode (the v1 mode, opt-in)**
 
 - Permit the selected game and its approved dependencies.
 - Restrict other application network connections during the session.
@@ -27,9 +27,11 @@ Some prohibited items have been reopened for review (ADR-011). A reopened item s
 - Provide a fast emergency disable/restore command.
 - Require a tested dependency profile and fallback when a dependency is unknown.
 
-Strict mode is not automatically part of the first release. It is a separate security-sensitive milestone with a go/no-go review.
+Strict default-deny is not automatically part of the first release. It is a separate security-sensitive milestone with a go/no-go review.
 
 On 9 December 2026 the product owner made the allowlist the v1 network mode (ADR-031). Every Mode B condition above still applies to it. The review is docs/REVIEW_NETWORK_ALLOWLIST.md.
+
+State on 25 December 2026: step 1 of the review, a computed block list of program files, is built and wired into the service (ADR-039). Strict default-deny (step 2) is not built. Step 1 is opt-in, lists the running programs it will cut before Start, cuts outbound connections only and has a Restore network action. For an unknown dependency the fallback is that list and one click to keep a program online; a program that cannot be verified also stays online, app updaters aside (ADR-041). There is no tested per-game dependency profile. Separately, "Hold Windows & app updates", on by default, cuts app updaters off with the same kind of rule, without a list before Start (ADR-041).
 
 ### 2.2 Allowlist dependencies
 

@@ -2,11 +2,12 @@
 
 Version 0.1.0. For Windows 11 version 24H2 or later (build 26100 or later), x64 only.
 
-Game Optimizer makes temporary changes to Windows while you play, then puts everything back. It never touches the game or its anti-cheat. It never closes, suspends or kills a program, and it never gives anything Realtime priority.
+Game Optimizer makes temporary changes to Windows while you play, then puts everything back. It is built to leave your games and their anti-cheat alone (see [Known issues](#known-issues) for games it does not recognise). It never closes, suspends or kills a program, and it never gives anything Realtime priority.
 
 - [Install](#install)
 - [Your first session](#your-first-session)
 - [What each switch does](#what-each-switch-does)
+- [The figures on the home page](#the-figures-on-the-home-page)
 - [The tray icon](#the-tray-icon)
 - [How your settings are put back](#how-your-settings-are-put-back)
 - [If something was not put back](#if-something-was-not-put-back)
@@ -26,7 +27,7 @@ Game Optimizer is proprietary software. Please do not pass the package on.
 
 1. **Add your games.** Open Settings, then **Games**, then **Add game…**, and pick the game's `.exe` file. The list starts empty. A session follows a game from this list.
 2. **Pick your switches.** On the home page, open a category and turn switches on or off. They are locked while a session runs.
-3. **Select START OPTIMISATION.** If **Game-only internet isolation** is on, you see first which programs will lose the internet. Select **Keep online** next to any you need, then **Start optimisation**.
+3. **Select START OPTIMISATION.** If **Game-only internet isolation** is on, you see first which of the running programs will lose the internet. Select **Keep online** next to any you need, then **Start optimisation**.
 4. **Play.** The card at the top says **Console Mode Active** and lists what was changed, for example "EcoQoS on 12 background apps".
 5. **Stop.** Select **STOP OPTIMISATION**, or just close the game. Your settings are put back 30 seconds after the game closes.
 
@@ -38,12 +39,26 @@ Every change is written to a recovery journal before it is made, so it can be un
 
 | Switch | What it does during a session |
 |---|---|
-| **Game-only internet isolation** | Cuts the internet of every program except your games, their launchers, voice chat, anti-cheat and Windows. Your browser goes offline too. You see the list before Start, and **Restore network** gives every program its internet back at any time during the session. The programs you keep online are remembered under Settings, **Programs kept online**. |
-| **Hold Windows & app updates** | Pauses Windows Update the way the Settings app does, and cuts known app updaters off the internet, such as the Edge, Google, Brave, Office and Adobe updaters. Security updates wait too, until Stop. |
-| **Throttle idle apps (EcoQoS)** | Puts background programs into Windows' efficiency mode and lowers their priority. Not throttled: your game, the program in front, programs playing sound, launchers, anti-cheat, voice chat, programs started by a game or launcher, and Windows itself. |
+| **Game-only internet isolation** | Cuts the internet of your other programs, your browser among them, and of app updaters. These keep it: your games, their launchers and what those start (but not a browser or Wallpaper Engine that a launcher starts), Discord, TeamSpeak and Mumble, anti-cheat, security software, the VPN clients and driver tools the app knows, installers, crash reporters and Windows. A known app updater's file name is cut even if it belongs to one of these, unless you keep it online. Before Start you see the running programs it will cut. **Restore network** gives every program its internet back at any time during the session. The programs you keep online are remembered under Settings, **Programs kept online**. |
+| **Hold Windows & app updates** | Pauses Windows Update the way the Settings app does, and cuts known app updaters off the internet, such as the Edge, Google, Brave, Office and Adobe updaters. Security updates wait too, until Stop. Updates of Microsoft Store apps are not held. Edge and Microsoft 365 updates can also be downloaded by Windows' Delivery Optimization service, which the app does not block, so it does not promise to stop those. This comes from research and has not been observed. |
+| **Throttle idle apps (EcoQoS)** | Puts background programs into Windows' efficiency mode and lowers their priority. Not throttled: your game, the program in front, programs with a sound session open, playing or not (such as a voice call), launchers, anti-cheat, security software, the VPN clients and driver tools the app knows, programs started by a game or launcher (but not a browser or Wallpaper Engine that a launcher starts), and Windows itself. |
 | **High Performance power plan** | Switches to the High Performance plan. Only while plugged in: on battery, or if Windows cannot tell, the plan is left as it is. |
 
-Switches marked **Under review, not available** do nothing in this version.
+Three switches are greyed out, marked **Not available in this version** and do nothing: **Wi-Fi max performance while plugged in**, **Force High-Performance GPU** and **Keep hard disks spinning during play**. TEST-PENDING
+
+**If the block ends on its own.** Windows can drop the block's rules during a session, for example when its filtering service restarts. While the session can follow programs, the app checks for this about every 30 seconds. TEST-PENDING It then turns the card amber and says **The network block ended: Windows no longer holds its rules.** TEST-PENDING It does not block again by itself. Select **STOP OPTIMISATION**, then start again. TEST-PENDING The rest of the session goes on, including the Windows Update pause. The app updaters that had been cut off are back online. TEST-PENDING The app shows the same message if only **Hold Windows & app updates** was on and the rules that cut the updaters off are dropped. TEST-PENDING
+
+**What the app says about the limits.** The line under **Hold Windows & app updates** says that Microsoft Store app updates are not held. TEST-PENDING The warning under **Game-only internet isolation** names app updaters among what is cut. TEST-PENDING
+
+**If game detection is unavailable.** A session that cannot follow programs does not block ones that start later, and does not check whether Windows has dropped the block's rules. TEST-PENDING With **Game-only internet isolation** or **Hold Windows & app updates** on, the card's text also says that no further programs will be cut off, once some have been. TEST-PENDING The card cuts off text that is too long, so the note may not show; this has not been seen on screen. TEST-PENDING
+
+## The figures on the home page
+
+- **CPU:** how busy the processor is, and a temperature labelled **CPU temp**. The temperature comes from a thermal zone that Windows reports. It is not proven to be the processor's own sensor, so it may differ from what your PC maker's app shows. A PC without that zone shows **N/A** and **No sensor**. TEST-PENDING
+- **GPU:** usage and temperature. On a laptop with two GPUs, it is the one with the most memory of its own. While that GPU is idle the tile says **Idle** instead of a temperature, so as not to wake it.
+- **RAM:** memory in use.
+
+The app stops reading these figures while its window is hidden in the notification area. It stops while the window is minimised too. TEST-PENDING When you bring the window back, usage may say **Measuring…** for a moment. TEST-PENDING
 
 ## The tray icon
 
@@ -62,9 +77,11 @@ Your settings are put back when any of these happens:
 - You select **STOP OPTIMISATION** or tray **Exit**.
 - The game has been closed for 30 seconds.
 - Windows shuts down or restarts.
-- The service crashes. Windows restarts it after 5 seconds, and it puts back everything in its journal before doing anything else. Network rules end at once, because they live only as long as the service process.
+- The service crashes. Windows restarts it after 5 seconds, and it puts back everything in its journal before doing anything else. Windows does this for two crashes. After a third within a day the service stays stopped until the PC restarts or someone starts it. Network rules end at once, because they live only as long as the service process.
 
 When it is done, the card says, for example, "Settings restored: 23 changes put back."
+
+One limit concerns lower priority. A program started by a throttled program takes on its lower priority. Stop looks for these and puts them back, but it can miss one, for example when a program in between has already closed, or after a crash of the service. Such a program keeps the lower priority until you close it. TEST-PENDING
 
 ## If something was not put back
 
@@ -99,11 +116,14 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 
 ## Known issues
 
-- **Add your games to the game list.** A game started by a known launcher, such as Steam, Epic or EA, is protected automatically. A game started some other way, for example from a shortcut straight to its file, is protected only while it is in front or playing sound. With **Game-only internet isolation** on, such a game also loses the internet; the list shown before Start names it, and one click keeps it online.
+- **Add your games to the game list.** A game started by a known launcher, such as Steam, Epic or EA, is protected automatically. A game started some other way, for example from a shortcut straight to its file, is protected only while it is in front or has a sound session open. With **Game-only internet isolation** on, such a game also loses the internet, even while in front. If it is running before Start, the list names it; otherwise it shows in the list during the session. One click keeps it online.
 - **Anti-cheat coverage.** Sessions have been run with Apex Legends (Easy Anti-Cheat) and Fortnite (Easy Anti-Cheat and BattlEye). Riot Vanguard, FACEIT, ESEA and other kernel anti-cheats are protected by name, but no session has been run with them. See [COMPATIBILITY.md](COMPATIBILITY.md).
 - **Games run as administrator or in another Windows session** are left alone.
+- **Other firewalls, VPNs and security software.** Game Optimizer does not detect a conflict between them and the internet block, and does not warn you about one.
+- **The internet block** has been run with Fortnite in the lobby, not during a match.
+- **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
-- **Not yet tested:** a restart or shutdown during a session on real hardware, a clean install on a second PC, a desktop PC, and a laptop on battery.
+- **Not yet tested:** a restart or shutdown during a session on real hardware, a restart of the Windows filtering service during a session, a clean install on a second PC, a desktop PC, and a laptop on battery.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help

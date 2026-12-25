@@ -50,7 +50,7 @@ The exact matrix depends on GO-001 and should be kept in the repository.
 
 - Only product-owned WFP filters are removed.
 - Dynamic session cleanup is verified on normal close and crash.
-- Blocklist Mode does not block selected game or required system networking.
+- The network block (a computed list of program files, ADR-031 and ADR-039) does not block the game, its launcher or anti-cheat, or required system networking. (Reworded 25 December 2026: this replaced Blocklist Mode.)
 - IPv4 and IPv6 behaviours are tested.
 - Emergency restore returns product-managed policy to normal.
 - Existing Windows Firewall/third-party rules are not overwritten.

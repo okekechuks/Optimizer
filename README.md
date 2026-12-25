@@ -1,8 +1,8 @@
 # Game Optimizer — Project Documentation
 
 **Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 implemented: a recovery journal records every change before it is made and restores unfinished changes after a crash or restart. A session can lower the priority of and set EcoQoS on every program the classifier does not protect, except the one in use ("Throttle idle apps", on by default, ADR-032), and switch to the High performance power plan while plugged in (off by default). Stop restores everything. The other toggles are not applied yet; three of them await a product decision (ADR-026).  
-**Last updated:** 9 December 2026  
+**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 implemented, with open checks: a recovery journal records every change before it is made and restores unfinished changes after a crash or restart (network rules need no record: they end with the service). A session can lower the priority of and set EcoQoS on every program the classifier does not protect, except the one in use ("Throttle idle apps", on by default, ADR-032), hold Windows and app updates (on by default, ADR-041; Microsoft Store app updates are not held, and Edge and Microsoft 365 updates that Delivery Optimization downloads are not promised to be stopped), and switch to the High performance power plan while plugged in (off by default). Stop restores these, including programs that inherited the lower priority, within the limits in ADR-033. TEST-PENDING M4 step 1 implemented, with open checks: "Game-only internet isolation" (off by default) cuts the internet of the program files that the allowlist does not keep online (ADR-031). Third-party firewall conflicts are not detected. M5 implemented, with open checks: CPU, GPU and RAM tiles; the "CPU temp" figure is not proven to be the CPU's own sensor. The three other toggles on screen are marked "Not available in this version". TEST-PENDING The throttle, the update hold and the internet block ran live on 25 December with Fortnite in the lobby, on the installed build of commit dcfac37; the block was not tried in a match. M6 and M7 work is tracked in [`TASK_BACKLOG.md`](TASK_BACKLOG.md).  
+**Last updated:** 25 December 2026  
 **Working product name:** Game Optimizer (name may change)
 
 This documentation pack is the working source of truth for the Game Optimizer project. It records the product goals, interface requirements, selected technical direction, optimisation policies, safety rules, development workflow, task backlog, and release expectations discussed so far.
@@ -31,7 +31,7 @@ Game Optimizer is a lightweight Windows utility intended to prepare a PC for gam
 - **Background engine:** Windows Service.
 - **UI-to-service communication:** secured Windows Named Pipes.
 - **Game/process awareness:** ETW-based process events with process enumeration and foreground-window context as supporting signals.
-- **Network controls:** Windows Filtering Platform (WFP), beginning with conservative application-specific blocking and adding an explicitly opt-in strict mode only after robust testing.
+- **Network controls:** Windows Filtering Platform (WFP). The network mode is an opt-in allowlist (ADR-031): step 1 blocks, per program file, what nothing keeps online. Strict default-deny (step 2) comes only after more testing.
 - **Background scheduling:** selective QoS / EcoQoS and carefully scoped priority changes.
 - **Performance measurement:** PresentMon and repeatable before/after benchmarks.
 - **No kernel driver, game DLL injection, or Electron-based UI is planned.**
@@ -63,11 +63,16 @@ This is the selected engineering direction from the prior design discussion. Ind
 - Manual start only. Blocklist network mode by default. RAM temperature only from a reliable sensor. Vendor GPU APIs decided by evaluation (ADR-013).
 - All nine draft toggles stay. Six of them are reopened for safety review and stay inactive until approved (ADR-011). A tenth, "High Performance power plan (plugged in)", was added on 9 December 2026 (ADR-025).
 
+Note, 25 December 2026: ADR-031 replaced the blocklist mode with an allowlist, off by default. Three of the ten toggles have since been removed and seven remain on screen (ADR-026, ADR-042). TEST-PENDING
+
 ### Still open
 
-- Licence (ADR-014).
+Updated 25 December 2026. The licence (ADR-014), the service memory and CPU budgets (ADR-044) and the unsigned private beta (ADR-047) are decided.
+
 - Final iconography.
-- Service memory/CPU budget, to be set after the service prototype is measured.
+- The owner's confirmation of three outcomes taken on the reviewer's recommendation: the Nagle no-go, the conditional go for the Wi-Fi setting (ADR-042) and the deferral of the GPU preference (ADR-040, GO-057).
+- Whether Store app updates stay a limit of the update hold, or the Delivery Optimization cap, which could at most slow their automatic downloads, is built (GO-039).
+- Checks that need the owner or other hardware: a Windows restart or shutdown during a session, the internet block during a match, a real High performance plan switch, the "CPU temp" figure against OMEN Gaming Hub, whether switching to a throttled program feels immediate, and third-party firewalls.
 
 Do not silently resolve these questions in code. Record an agreed answer in `docs/DECISIONS.md` first.
 
@@ -108,21 +113,24 @@ The installed service keeps the game list (`profiles.json`) and its log in `%Pro
 
 ```text
 crates/game-detection/     Process tracking (ETW + snapshot), PID-reuse-safe identity, game profiles
-crates/network-engine/     Windows Filtering Platform wrapper that only sees and removes the product's own rules (M4, not used by the service yet)
+crates/network-engine/     Windows Filtering Platform wrapper that only sees and removes the product's own rules (used by the service for the network block)
 crates/optimizer-core/     Shared logic: IPC protocol, framing, session state machine
 crates/process-engine/     Protected-process classification: which processes may never be touched, and why
 crates/optimizer-service/  Windows Service: pipe server, session owner, recovery journal, the
-                           priority, EcoQoS, background and power plan modules, install/uninstall
+                           priority, EcoQoS, background, power plan, update pause and network
+                           modules, install/uninstall
 crates/optimizer-ui/       UI and tray host (Slint)
   ui/app.slint             Main window layout from the approved draft
   src/main.rs              Wiring: settings, telemetry, service client, tray
   src/service_client.rs    Pipe client; shows only service-reported state
   src/file_dialog.rs       Windows file picker for Settings → Add game
   src/foreground.rs        Foreground-window reports to the service during a session
-  src/telemetry.rs         CPU usage and RAM (real); temperatures and GPU pending
+  src/telemetry.rs         The CPU, GPU and RAM tiles
+  src/thermal.rs           CPU temperature from a Windows thermal zone
+  src/gpu.rs               GPU usage and temperature
   src/tray.rs              Notification-area icon and Open/Exit menu
   src/startup.rs           Per-user Run key (--minimized)
-  src/settings.rs          %APPDATA%\GameOptimizer\ui-settings.json (theme)
+  src/settings.rs          %APPDATA%\GameOptimizer\ui-settings.json (theme, keep-online list)
 docs/                      Specification, architecture, safety, decisions
 ```
 
