@@ -244,13 +244,26 @@ fn listed(profiles: &ProfileSet, name: &str) -> Option<Protection> {
 /// in the game list yet. Without this, such a game was throttled whenever it
 /// was not in front and silent, and its anti-cheat refused part of the change
 /// (Fortnite under Easy Anti-Cheat, 10 December 2026, GO-074).
+///
+/// The launcher rule is narrower than the game rule, because a launcher also
+/// starts things that are not games:
+/// - It does not reach through a browser or a wallpaper program. A browser
+///   opened from a link in Steam stays an ordinary program, and so do the
+///   tabs it starts.
+/// - Every link up to the launcher must have known creation times. With an
+///   unknown time a reused parent PID cannot be ruled out.
 fn started_by_game(process: &ProcessInfo, ctx: &Context<'_>) -> Option<String> {
     let mut current = process;
+    let mut launcher_may_apply =
+        !NOT_FROM_LAUNCHER.contains(&process.file_name().to_ascii_lowercase().as_str());
     for _ in 0..MAX_ANCESTORS {
         let parent = ctx
             .tracker
             .get_by_pid(current.parent_pid)
             .filter(|parent| current.is_child_of(parent))?;
+        if !(current.key.create_time_known() && parent.key.create_time_known()) {
+            launcher_may_apply = false;
+        }
         let game = ctx
             .profiles
             .listed_as(parent.file_name())
@@ -263,13 +276,34 @@ fn started_by_game(process: &ProcessInfo, ctx: &Context<'_>) -> Option<String> {
             return game;
         }
         let parent_file = ImagePath::parse(&parent.image).file;
-        if matches!(rules::by_name(&parent_file), Some((Category::Launcher, _))) {
+        if launcher_may_apply
+            && matches!(rules::by_name(&parent_file), Some((Category::Launcher, _)))
+        {
             return Some(format!("the launcher {parent_file}"));
+        }
+        if NOT_FROM_LAUNCHER.contains(&parent_file.to_ascii_lowercase().as_str()) {
+            launcher_may_apply = false;
         }
         current = parent;
     }
     None
 }
+
+/// Programs a launcher may start that are not games: browsers and wallpaper
+/// programs. Neither they nor what they start count as started by the
+/// launcher. Lower case.
+const NOT_FROM_LAUNCHER: &[&str] = &[
+    "firefox.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "opera.exe",
+    "opera_gx.exe",
+    "vivaldi.exe",
+    "iexplore.exe",
+    "wallpaper32.exe",
+    "wallpaper64.exe",
+];
 
 #[cfg(test)]
 mod tests {
@@ -548,6 +582,53 @@ mod tests {
             .tracker
             .apply_start(info(401, 10_000, 4, Some(1), FIREFOX));
         assert!(!other.classify(&client, &Facts::ordinary()).is_protected());
+    }
+
+    /// The launcher rule does not reach through a browser or a wallpaper
+    /// program, nor across a link whose creation time is unknown. A game the
+    /// launcher starts directly is still protected.
+    #[test]
+    fn a_launcher_does_not_protect_browsers_or_unknown_links() {
+        let by_launcher = |p: &Classification| {
+            p.protection()
+                .is_some_and(|p| p.detail.contains("the launcher"))
+        };
+        let mut world = World::new();
+        let steam = info(
+            500,
+            5_000,
+            4,
+            Some(1),
+            r"C:\Program Files (x86)\Steam\steam.exe",
+        );
+        let browser = info(501, 6_000, 500, Some(1), FIREFOX);
+        let tab = info(502, 7_000, 501, Some(1), FIREFOX);
+        let wallpaper = info(
+            503,
+            6_500,
+            500,
+            Some(1),
+            r"C:\Program Files (x86)\Steam\steamapps\common\wallpaper_engine\wallpaper64.exe",
+        );
+        let unknown = info(504, 0, 500, Some(1), r"D:\Games\Racer2\racer2.exe");
+        let below_unknown = info(505, 8_000, 504, Some(1), r"D:\Games\Racer2\helper2.exe");
+        let game = info(506, 9_000, 500, Some(1), r"D:\Games\Racer2\racer2.exe");
+        for p in [
+            &steam,
+            &browser,
+            &tab,
+            &wallpaper,
+            &unknown,
+            &below_unknown,
+            &game,
+        ] {
+            world.tracker.apply_start((*p).clone());
+        }
+        for p in [&browser, &tab, &wallpaper, &unknown, &below_unknown] {
+            let c = world.classify(p, &Facts::ordinary());
+            assert!(!by_launcher(&c), "{} {c:?}", p.image);
+        }
+        assert!(by_launcher(&world.classify(&game, &Facts::ordinary())));
     }
 
     #[test]
