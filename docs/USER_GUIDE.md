@@ -49,6 +49,7 @@ Switches marked **Under review, not available** do nothing in this version.
 - **Open** in the tray menu shows the window again. So does starting Game Optimizer a second time.
 - **Exit** in the tray menu stops a running session, waits for the settings to be put back, then closes the app.
 - **Launch on startup**, under Settings, starts the app in the tray when you sign in.
+- **About**, in the header, shows the version and the open-source notices, including the Slint toolkit the app is built with.
 
 The session belongs to the service, not the app. If the app is closed in Task Manager, the session goes on and is still put back when it ends.
 

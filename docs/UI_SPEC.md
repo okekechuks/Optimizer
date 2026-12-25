@@ -19,6 +19,7 @@ The approved visual draft is implemented in `crates/optimizer-ui/ui/app.slint`. 
 ### 2.1 Header/title bar
 
 - Application name/logo.
+- **About** and **Settings** buttons on the right. On the About or Settings page they become one **Back** button.
 - Standard window controls.
 - The **X** control is special: it hides the main window to the Windows notification area instead of terminating the UI host.
 - Standard resize/minimise behaviour can follow the final visual design. Unless changed, the normal minimise control should behave like a normal Windows minimise action.
@@ -173,6 +174,10 @@ Requirements:
 - Disabling the option must not uninstall or stop the Windows Service.
 - Startup must not automatically initiate optimisation unless a separate explicit feature is later approved.
 - Recommended default: start quietly in the tray. This is pending confirmation.
+
+### 6.3 About page
+
+Reached from **About** in the header. It shows the version, what the product does, that nothing leaves the PC, where the third-party notices are, and Slint's `AboutSlint` widget. The widget is the attribution the Slint Royalty-free licence requires (ADR-014): it must stay on this page, reachable from the header, while that licence is used.
 
 ## 7. Accessibility and interaction standards
 

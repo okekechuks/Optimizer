@@ -351,7 +351,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-076 — Code signing and release security review
 - Sign binaries/installer and verify release artifacts.
 - **Acceptance:** signature validation, dependency/license audit, and software bill of materials are complete.
-- **Status:** Partly done, 25 December 2026; blocked on two owner decisions. Done: bill of materials (CycloneDX, 339 crates with hashes), licence summary, third-party notices in the package, cargo-audit with no vulnerabilities, the yanked serde 1.0.229 replaced with 1.0.230, and the privilege and attack-surface review (docs/RELEASE_SECURITY_REVIEW.md, tools/release/New-ReleaseInventory.ps1). Blocked: signing needs a certificate, and the Slint licence choice (ADR-014) is open. Skia's native notices still need adding by hand.
+- **Status:** Partly done, 25 December 2026; blocked on two owner decisions. Done: bill of materials (CycloneDX, 339 crates with hashes), licence summary, third-party notices in the package, cargo-audit with no vulnerabilities, the yanked serde 1.0.229 replaced with 1.0.230, and the privilege and attack-surface review (docs/RELEASE_SECURITY_REVIEW.md, tools/release/New-ReleaseInventory.ps1). Slint: Royalty-free 2.0, chosen by the owner on 25 December, with the AboutSlint widget on a new About page (ADR-014). Blocked: signing needs a certificate, and the product's own licence is open. Skia's native notices still need adding by hand.
 
 ### GO-077 — Prepare v1 release documentation
 - User guide, known issues, recovery instructions, privacy notes, support/diagnostic instructions.

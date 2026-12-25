@@ -4,10 +4,13 @@ Reviewed 25 December 2026. Covers the source at this document's commit, the 0.1.
 
 ## Verdict
 
-Not ready to distribute. Two owner decisions block a release:
+Not ready to distribute. Two owner decisions and one gap block a release:
 
-1. **Slint licence.** Twelve shipped crates are Slint, which is GPL-3.0 or the Slint Royalty-free or commercial licence. ADR-014 says a licence must be chosen before any binary is distributed.
-2. **Code signing.** Both executables are unsigned. There is no certificate.
+1. **Code signing.** Both executables are unsigned. There is no certificate.
+2. **Skia notices.** The notices file lacks the native Skia library's notices (see Licences).
+3. **The product's own licence.** ADR-014 asks for one before any binary is distributed. Until then the code is proprietary, all rights reserved.
+
+The Slint licence is decided: Royalty-free 2.0, with the AboutSlint widget on the About page (ADR-014).
 
 Everything else in this review was checked and passes, with the open risks listed below.
 
@@ -29,17 +32,17 @@ $pkg = '.\dist\GameOptimizer-0.1.0'
 
 327 of the 339 crates have a permissive licence or a permissive option: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0 or Unlicense. None has a missing licence field.
 
-The other 12 are `slint`, `slint-build`, `slint-macros` and nine `i-slint-*` crates, all 1.19.1. Their licence is `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`. The choice is the owner's:
+The other 12 are `slint`, `slint-build`, `slint-macros` and nine `i-slint-*` crates, all 1.19.1. Their licence is `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`. The owner chose Slint Royalty-free 2.0 on 25 December 2026 (ADR-014). The options were:
 
 | Option | What it means for this product |
 |---|---|
 | GPL-3.0 | The whole application must be released under GPL-3.0, with its source. |
-| Slint Royalty-free 2.0 | No fee for desktop applications, with attribution conditions. Read the licence text for the exact terms before choosing. |
+| Slint Royalty-free 2.0 (chosen) | No fee for desktop applications. Condition: show the `AboutSlint` widget on an About screen reached from the top-level menu, or a badge on a public download page. The app shows the widget on its About page, reached from the header. |
 | Slint commercial | Paid licence, no GPL or attribution duty from Slint. |
 
 **Notices.** MIT, BSD, Apache-2.0 and similar licences require their copyright and licence notices to travel with the binaries. Build-Package.ps1 now writes `THIRD_PARTY_NOTICES.txt` into the package, which lists it in `SHA256SUMS.txt`. Install.ps1 copies it next to the app, and Uninstall.ps1 removes it. For each crate the file gives its licence, authors, source, and the licence, copyright and NOTICE files from its published package. A text seen before is named instead of repeated. 175 distinct texts cover the 339 crates.
 
-33 crates ship no licence file of their own. The 21 that are not Slint each point at a matching MIT, Apache-2.0 or BSL-1.0 text in the same file, and list their authors. The 12 Slint crates point nowhere yet, because their notice text depends on the licence chosen. Add it once the choice is made.
+33 crates ship no licence file of their own. The 21 that are not Slint each point at a matching MIT, Apache-2.0 or BSL-1.0 text in the same file, and list their authors. The 12 Slint crates carry the Slint Royalty-free 2.0 text, once, from `tools/release/licenses`.
 
 **Gap: native code.** skia-bindings compiles Google's Skia C++ library into game-optimizer.exe, through Slint's Skia renderer. Skia's own BSD-3-Clause notice, and those of the libraries built with it, are not in crate metadata, so the script cannot find them. They must be added to the notices by hand, from the skia-bindings build, before release. No other shipped crate was checked for bundled C or C++ code.
 
@@ -102,6 +105,6 @@ Each item was checked in the code and, where marked, on the installed service on
 
 ## Owner decisions needed
 
-1. The Slint licence: GPL-3.0, Royalty-free with attribution, or commercial (ADR-014). Once chosen, add its text and Skia's notices to the notices file.
+1. The product's own licence (ADR-014).
 2. A code-signing certificate, or an explicit decision to ship unsigned for a private beta.
 3. Where the release zip's SHA-256 will be published.

@@ -145,11 +145,12 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-014 — Licence
 
-- **Status:** Pending
+- **Status:** Partly decided. Slint: Royalty-free 2.0, chosen by the owner on 25 December 2026. The product's own licence is still open.
 - **Date:** 8 December 2026
 - **Context:** GO-004 needs a licence decision placeholder.
 - **Decision:** Until a licence is chosen, the code is proprietary with all rights reserved, and no LICENSE file is added. Choose a licence before publishing the repository or distributing any binary. That choice must also fit the licences of dependencies. Slint is available under GPLv3, a royalty-free licence for desktop applications, or a paid commercial licence, so the Slint licence terms must be checked against the chosen distribution model.
 - **Update, 25 December 2026 (GO-076):** The dependency inventory found 12 Slint crates in the release binaries; every other shipped crate has a permissive option. The choice between GPL-3.0, Slint Royalty-free 2.0 and the commercial licence is still open and blocks distribution. The package also needs a third-party notices file. See docs/RELEASE_SECURITY_REVIEW.md.
+- **Slint decision, 25 December 2026:** the owner chose the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0 for the 12 Slint crates. Its condition is attribution, met by option (a) of its section 2: the `AboutSlint` widget on an About page reached from the header, beside Settings. Option (b), a badge on a public download page, is not used because there is no such page. Its limits do not apply: the product is a desktop application, does not ship Slint on its own, does not expose Slint's APIs, and keeps Slint's licence notices. The licence text is in `tools/release/licenses` and goes into `THIRD_PARTY_NOTICES.txt`. The About page must stay while the product uses this licence.
 
 ## ADR-015 — Service identity, start type and IPC trust
 

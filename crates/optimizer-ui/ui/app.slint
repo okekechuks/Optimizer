@@ -4,7 +4,7 @@
 // The UI only presents state; session state and status text are set by Rust
 // from service-reported results (see docs/ARCHITECTURE.md §3.8).
 
-import { CheckBox, ListView, Palette } from "std-widgets.slint";
+import { AboutSlint, CheckBox, ListView, Palette } from "std-widgets.slint";
 
 export enum ThemeMode { Light, Dark, System }
 
@@ -326,6 +326,10 @@ export component MainWindow inherits Window {
 
     // View state
     in-out property <bool> show-settings: false;
+    // The About page: the version, the notices and the AboutSlint widget,
+    // which the Slint Royalty-free licence requires (ADR-014).
+    in-out property <bool> show-about: false;
+    in property <string> app-version: "";
     in-out property <int> selected-category: 0; // 0: Network, 1: Background, 2: Hardware
     in-out property <ThemeMode> theme-mode: ThemeMode.Dark;
     in property <bool> os-dark-mode: true;
@@ -501,32 +505,66 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // Settings Toggle Button
-            Pressable {
-                width: 84px;
-                height: 32px;
-                label: root.show-settings ? "Back to home" : "Settings";
-                ring-color: root.text-primary;
-                activated => { root.show-settings = !root.show-settings; }
-                Rectangle {
-                    border-radius: 8px;
-                    background: root.bg-card;
-                    border-width: 1px;
-                    border-color: root.border-subtle;
-                    Text {
-                        text: root.show-settings ? "← Back" : "Settings";
-                        font-size: 12px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        color: root.text-primary;
+            HorizontalLayout {
+                spacing: 8px;
+
+                // About: on the home page only, beside Settings.
+                if !root.show-settings && !root.show-about : Pressable {
+                    width: 72px;
+                    height: 32px;
+                    label: "About";
+                    ring-color: root.text-primary;
+                    activated => { root.show-about = true; }
+                    Rectangle {
+                        border-radius: 8px;
+                        background: root.bg-card;
+                        border-width: 1px;
+                        border-color: root.border-subtle;
+                        Text {
+                            text: "About";
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: root.text-primary;
+                        }
+                    }
+                }
+
+                // Settings, or Back from Settings and About.
+                Pressable {
+                    width: 84px;
+                    height: 32px;
+                    label: root.show-settings || root.show-about ? "Back to home" : "Settings";
+                    ring-color: root.text-primary;
+                    activated => {
+                        if (root.show-settings || root.show-about) {
+                            root.show-settings = false;
+                            root.show-about = false;
+                        } else {
+                            root.show-settings = true;
+                        }
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        background: root.bg-card;
+                        border-width: 1px;
+                        border-color: root.border-subtle;
+                        Text {
+                            text: root.show-settings || root.show-about ? "← Back" : "Settings";
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: root.text-primary;
+                        }
                     }
                 }
             }
         }
 
         // 2. HOME PAGE VIEW
-        if !root.show-settings : HorizontalLayout {
+        if !root.show-settings && !root.show-about : HorizontalLayout {
             spacing: 16px;
 
             // LEFT STAGE: Primary Trigger + Telemetry
@@ -1136,6 +1174,60 @@ export component MainWindow inherits Window {
                             color: root.attention-amber;
                         }
                     }
+                }
+            }
+        }
+
+        // 4. ABOUT VIEW. AboutSlint must stay here: it is the attribution
+        // the Slint Royalty-free licence requires (ADR-014).
+        if root.show-about : Rectangle {
+            border-radius: 12px;
+            background: root.bg-card;
+            border-width: 1px;
+            border-color: root.border-subtle;
+
+            HorizontalLayout {
+                padding: 24px;
+                spacing: 32px;
+
+                VerticalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Text {
+                        text: "About Game Optimizer";
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: "Version " + root.app-version;
+                        font-size: 13px;
+                        color: root.text-secondary;
+                    }
+                    Text {
+                        text: "Makes temporary changes to Windows while you play, then puts everything back. It never touches the game or its anti-cheat.";
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: "Nothing leaves your PC: no telemetry, no update check, no account.";
+                        font-size: 13px;
+                        wrap: word-wrap;
+                        color: root.text-primary;
+                    }
+                    Text {
+                        text: "Open-source licences: THIRD_PARTY_NOTICES.txt in the install folder.";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        color: root.text-secondary;
+                    }
+                }
+
+                VerticalLayout {
+                    width: 260px;
+                    alignment: center;
+                    AboutSlint { }
                 }
             }
         }

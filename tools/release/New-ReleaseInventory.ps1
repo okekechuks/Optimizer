@@ -107,11 +107,26 @@ $md = New-Object System.Text.StringBuilder
 [void]$md.AppendLine('')
 [void]$md.AppendLine("$($components.Count) crates in the Windows release binaries (normal and build dependencies of optimizer-ui and optimizer-service). Generated $(Get-Date -Format 'yyyy-MM-dd') by tools/release/New-ReleaseInventory.ps1.")
 [void]$md.AppendLine('')
-$flagged = @($components | Where-Object { -not (Test-Permissive $_.license) })
+# Licences the owner chose for crates without a permissive option, each with
+# its decision and, in tools\release\licenses, its text.
+$chosen = [ordered]@{ 'LicenseRef-Slint-Royalty-free-2.0' = 'ADR-014: attribution by the AboutSlint widget on the About page' }
+function Get-Chosen([string]$expr) {
+  foreach ($id in $chosen.Keys) { if (" $expr " -match "[\s(]$([regex]::Escape($id))[\s)]") { return $id } }
+  return $null
+}
+$underChoice = @($components | Where-Object { -not (Test-Permissive $_.license) -and (Get-Chosen $_.license) })
+$flagged = @($components | Where-Object { -not (Test-Permissive $_.license) -and -not (Get-Chosen $_.license) })
 [void]$md.AppendLine('## Needs a decision before distribution')
 [void]$md.AppendLine('')
-if ($flagged.Count -eq 0) { [void]$md.AppendLine('Nothing: every crate has a permissive licence option.') }
+if ($flagged.Count -eq 0) { [void]$md.AppendLine('Nothing: every crate has a permissive licence option or a chosen licence.') }
 foreach ($f in $flagged) { [void]$md.AppendLine("- **$($f.name) $($f.version)**: $(if ($f.license) { $f.license } else { 'no licence field' })") }
+[void]$md.AppendLine('')
+[void]$md.AppendLine('## Used under a chosen licence')
+[void]$md.AppendLine('')
+if ($underChoice.Count -eq 0) { [void]$md.AppendLine('None.') }
+foreach ($g in ($underChoice | Group-Object { Get-Chosen $_.license })) {
+  [void]$md.AppendLine("- **$($g.Name)** ($($chosen[$g.Name])): $(($g.Group | ForEach-Object { "$($_.name) $($_.version)" }) -join ', ')")
+}
 [void]$md.AppendLine('')
 [void]$md.AppendLine('## All licence expressions')
 [void]$md.AppendLine('')
@@ -139,6 +154,7 @@ if ($NoticesPath) {
   [void]$nt.AppendLine('')
   [void]$nt.AppendLine("These $($components.Count) open-source crates are built into game-optimizer.exe and game-optimizer-service.exe. Each entry gives the crate's licence and the licence, copyright and notice files from its published package.")
   $firstSeen = @{}
+  $chosenText = @{}
   $noFile = New-Object System.Collections.Generic.List[string]
   # Which standard licence a text is, so a crate without its own file can
   # point at the same licence's text elsewhere in this file.
@@ -176,6 +192,17 @@ if ($NoticesPath) {
     if (-not $files.Count) {
       $noFile.Add("$($c.name) $($c.version)")
       [void]$nt.AppendLine('The crate package has no licence file of its own.')
+      $pick = if (-not (Test-Permissive $c.license)) { Get-Chosen $c.license }
+      if ($pick) {
+        if (-not $chosenText.ContainsKey($pick)) {
+          $chosenText[$pick] = "$($c.name) $($c.version)"
+          [void]$nt.AppendLine("Used under $pick ($($chosen[$pick])). Its text:")
+          [void]$nt.AppendLine((Get-Content (Join-Path $PSScriptRoot "licenses\$pick.md") -Raw).Trim())
+        } else {
+          [void]$nt.AppendLine("Used under $pick; its text is under $($chosenText[$pick]) above.")
+        }
+        continue
+      }
       $ids = @([regex]::Matches([string]$c.license, '[A-Za-z0-9.\-]+') | ForEach-Object Value | Where-Object { $_ -notin 'OR', 'AND', 'WITH' } | Select-Object -Unique)
       foreach ($id in $ids) {
         if ($standard.ContainsKey($id)) { [void]$nt.AppendLine("$id text: see $($standard[$id]) above.") }
@@ -198,6 +225,6 @@ if ($NoticesPath) {
   $nt.ToString() | Set-Content $NoticesPath -Encoding utf8
   "Notices: $NoticesPath ($($noFile.Count) crates without a licence file$(if ($noFile.Count) { ': ' + ($noFile -join ', ') }))"
 }
-"$($components.Count) shipped crates; $($flagged.Count) need a decision:"
+"$($components.Count) shipped crates; $($underChoice.Count) under a chosen licence; $($flagged.Count) need a decision:"
 $flagged | ForEach-Object { "  $($_.name) $($_.version): $(if ($_.license) { $_.license } else { '(none)' })" }
 "Wrote $(Join-Path $OutDir 'sbom.cdx.json') and $(Join-Path $OutDir 'licenses.md')"

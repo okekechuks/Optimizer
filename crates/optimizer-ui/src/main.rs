@@ -147,6 +147,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+
     // Game list: kept by the service. The UI picks the program and sends
     // only its file name and a display name; the service validates both.
     ui.set_game_exit_grace(GAME_EXIT_GRACE_SECS as i32);
