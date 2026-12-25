@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use game_detection::{ProcessInfo, ProcessKey};
 
 use crate::audio::AudioSessions;
-use crate::category::Classification;
+use crate::category::{Category, Classification};
 use crate::classify::{Context, Foreground, classify};
 use crate::facts::Facts;
 use crate::path::ImagePath;
@@ -223,6 +223,11 @@ impl KeepOnline {
 pub enum Access {
     /// The file keeps network access, and why.
     Keep(String),
+    /// The file is kept online only because something about this process
+    /// could not be read, and why. A process that exits while it is being
+    /// inspected reads like this, so on its own it is no reason to lift a
+    /// block that already exists.
+    Unsure(String),
     /// Nothing keeps it online.
     Block,
 }
@@ -276,7 +281,12 @@ pub fn access_in(
         audio: Some(&no_audio),
     };
     if let Classification::Protected(p) = classify(process, facts, &ctx) {
-        return Access::Keep(format!("{}: {}", p.category.label(), p.detail));
+        let why = format!("{}: {}", p.category.label(), p.detail);
+        return if p.category == Category::Unverified {
+            Access::Unsure(why)
+        } else {
+            Access::Keep(why)
+        };
     }
     match keep.reason(&file) {
         Some(why) => Access::Keep(why),
@@ -293,6 +303,11 @@ pub struct File {
     pub name: String,
     /// Why it keeps network access. `None`: it is to be blocked.
     pub keep: Option<String>,
+    /// Whether at least one process keeps it for a reason that was read.
+    /// `false` with a reason: it is kept only because of `unsure`.
+    pub certain: bool,
+    /// The processes that keep it only because they could not be read.
+    pub unsure: Vec<ProcessKey>,
     /// The processes that run it.
     pub processes: Vec<ProcessKey>,
 }
@@ -330,13 +345,26 @@ impl Plan {
                 image: image.to_owned(),
                 name: ImagePath::parse(image).file,
                 keep: None,
+                certain: false,
+                unsure: Vec::new(),
                 processes: Vec::new(),
             });
         if !file.processes.contains(&process.key) {
             file.processes.push(process.key);
         }
-        if let (None, Access::Keep(why)) = (&file.keep, access) {
-            file.keep = Some(why);
+        match access {
+            // A reason that was read replaces one that was not.
+            Access::Keep(why) if !file.certain => {
+                file.keep = Some(why);
+                file.certain = true;
+            }
+            Access::Unsure(why) => {
+                if !file.unsure.contains(&process.key) {
+                    file.unsure.push(process.key);
+                }
+                file.keep.get_or_insert(why);
+            }
+            Access::Keep(_) | Access::Block => {}
         }
     }
 
@@ -457,13 +485,13 @@ mod tests {
         }
 
         fn kept(&self, process: &ProcessInfo) -> bool {
-            matches!(self.access(process), Access::Keep(_))
+            matches!(self.access(process), Access::Keep(_) | Access::Unsure(_))
         }
     }
 
     fn reason(access: Access) -> String {
         match access {
-            Access::Keep(why) => why,
+            Access::Keep(why) | Access::Unsure(why) => why,
             Access::Block => panic!("blocked"),
         }
     }
@@ -541,7 +569,9 @@ mod tests {
     fn anything_that_could_not_be_verified_stays_online() {
         let firefox = app(10, FIREFOX);
         let mut world = World::new(std::slice::from_ref(&firefox));
-        let why = reason(world.access_with(&firefox, &Facts::default()));
+        let unread = world.access_with(&firefox, &Facts::default());
+        assert!(matches!(unread, Access::Unsure(_)), "{unread:?}");
+        let why = reason(unread);
         assert!(why.starts_with("could not be verified:"), "{why}");
         // Without the session being optimised, nothing can be told apart.
         world.user_session = None;
@@ -652,6 +682,22 @@ mod tests {
         let file = plan.get(FIREFOX).unwrap();
         assert_eq!(file.keep.as_deref(), Some("first"));
         assert_eq!(file.processes, vec![firefox.key]);
+    }
+
+    #[test]
+    fn a_read_reason_replaces_one_that_was_not_read() {
+        let first = app(10, FIREFOX);
+        let second = app(11, FIREFOX);
+        let mut plan = Plan::new();
+        plan.add(&first, Access::Unsure("could not be read".into()));
+        let file = plan.get(FIREFOX).unwrap();
+        assert!(!file.blocked() && !file.certain);
+        assert_eq!(file.unsure, vec![first.key]);
+        plan.add(&second, Access::Keep("launcher".into()));
+        let file = plan.get(FIREFOX).unwrap();
+        assert!(file.certain);
+        assert_eq!(file.keep.as_deref(), Some("launcher"));
+        assert_eq!(file.unsure, vec![first.key]);
     }
 
     #[test]

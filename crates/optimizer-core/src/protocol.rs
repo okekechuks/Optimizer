@@ -1,4 +1,4 @@
-//! UI <-> service IPC protocol, version 10 (docs/ARCHITECTURE.md §4).
+//! UI <-> service IPC protocol, version 11 (docs/ARCHITECTURE.md §4).
 //!
 //! The UI may only send the fixed commands below. There is no way to pass
 //! paths, command lines or other free-form instructions to the service.
@@ -23,13 +23,15 @@
 //! `network` part of the status and the `NetworkRulesLeft` issue. The
 //! keep-online list holds program *file names*, validated like a game's.
 //! Version 10 added `restore` to the status: what the last Stop put back
-//! (GO-065).
+//! (GO-065). Version 11 added the `NetworkRulesLost` issue: the session's
+//! network block ended without being asked to. An older UI cannot read an
+//! issue it does not know, so it must be told the versions differ instead.
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// The most program names a preview or the status lists as blocked. Far
 /// above a real desktop; the rest are counted in `more`. With names of at
@@ -318,6 +320,10 @@ pub enum ServiceIssue {
     /// product, or could not be asked. Restarting the service or the PC
     /// removes them: every rule ends with the service's WFP session.
     NetworkRulesLeft,
+    /// During a session, Windows no longer listed the rules of its network
+    /// block, as after a restart of the Base Filtering Engine: the block has
+    /// ended. It is not applied again; Stop and Start block anew.
+    NetworkRulesLost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,33 +441,33 @@ mod tests {
         let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":10,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true}}}"#
+            r#"{"protocol_version":11,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true}}}"#
         );
         // The option must be stated: an older UI's bare Start does not parse.
-        let bare = r#"{"protocol_version":10,"request_id":7,"command":"start_session"}"#;
+        let bare = r#"{"protocol_version":11,"request_id":7,"command":"start_session"}"#;
         assert!(serde_json::from_str::<Request>(bare).is_err());
-        let empty = r#"{"protocol_version":10,"request_id":7,"command":{"start_session":{}}}"#;
+        let empty = r#"{"protocol_version":11,"request_id":7,"command":{"start_session":{}}}"#;
         assert!(serde_json::from_str::<Request>(empty).is_err());
         // Nor does a version 8 Start, which says nothing about the network.
-        let v8 = r#"{"protocol_version":10,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
+        let v8 = r#"{"protocol_version":11,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
         assert!(serde_json::from_str::<Request>(v8).is_err());
         let preview = Command::PreviewNetwork {
             keep_online: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(11, preview)).unwrap(),
-            r#"{"protocol_version":10,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
+            r#"{"protocol_version":11,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
         );
         let keep = Command::KeepOnline {
             executable: "code.exe".into(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(12, keep)).unwrap(),
-            r#"{"protocol_version":10,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
+            r#"{"protocol_version":11,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::new(13, Command::ReleaseNetwork)).unwrap(),
-            r#"{"protocol_version":10,"request_id":13,"command":"release_network"}"#
+            r#"{"protocol_version":11,"request_id":13,"command":"release_network"}"#
         );
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -469,7 +475,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":10,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":11,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -477,7 +483,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":10,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":11,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
         let audio = Command::ReportAudio {
             sessions: vec![AudioUse {
@@ -487,22 +493,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(10, audio)).unwrap(),
-            r#"{"protocol_version":10,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
+            r#"{"protocol_version":11,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":10,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":11,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":10,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":11,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":10,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":11,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
@@ -575,6 +581,7 @@ mod tests {
                     ServiceIssue::JournalUnavailable,
                     ServiceIssue::UnrestorableChanges,
                     ServiceIssue::NetworkRulesLeft,
+                    ServiceIssue::NetworkRulesLost,
                 ],
                 choosing_game: true,
                 network: Some(NetworkStatus {

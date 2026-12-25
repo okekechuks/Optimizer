@@ -247,8 +247,14 @@ pub mod testing {
     use game_detection::{ProcessTracker, ProfileSet, sys};
     use process_engine::{AudioSessions, Foreground};
     use std::os::windows::io::AsRawHandle;
-    use std::path::PathBuf;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, TerminateProcess,
+    };
 
     /// A real, harmless process outside the Windows folder: a copy of ping
     /// that waits two minutes.
@@ -313,6 +319,138 @@ pub mod testing {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A real parent at Below Normal and the program it started, which
+    /// inherited that class from it: `cmd` running a copy of ping.
+    pub struct Family {
+        parent: Child,
+        child: ProcessInfo,
+        dir: PathBuf,
+    }
+
+    impl Family {
+        pub fn start(tag: &str) -> Self {
+            Self::spawn(
+                tag,
+                |cmd, program| {
+                    cmd.args(["/d", "/c"])
+                        .arg(program)
+                        .args(["-n", "120", "127.0.0.1"]);
+                },
+                |_| {},
+            )
+        }
+
+        /// As [`start`](Self::start), but `cmd` waits about two seconds before
+        /// it starts its program, and `before` runs with `cmd` in that time.
+        pub fn start_after(tag: &str, before: impl FnOnce(&ProcessInfo)) -> Self {
+            Self::spawn(
+                tag,
+                // The line does not start with a quote, so `cmd` keeps the
+                // quotes around the path.
+                |cmd, program| {
+                    cmd.raw_arg(format!(
+                        "/d /c ping -n 3 127.0.0.1 >nul & \"{}\" -n 120 127.0.0.1",
+                        program.display()
+                    ));
+                },
+                before,
+            )
+        }
+
+        fn spawn(
+            tag: &str,
+            arguments: impl FnOnce(&mut Command, &Path),
+            before: impl FnOnce(&ProcessInfo),
+        ) -> Self {
+            let name = format!("gotest-heir-{tag}.exe");
+            let dir = std::env::temp_dir().join(format!("go-proc-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let system = PathBuf::from(std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into()));
+            let program = dir.join(&name);
+            std::fs::copy(system.join(r"System32\PING.EXE"), &program).unwrap();
+            let mut command = Command::new(system.join(r"System32\cmd.exe"));
+            arguments(&mut command, &program);
+            let mut parent = command
+                .creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let listed = sys::snapshot()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.key.pid == parent.id())
+                .expect("cmd is in the process list");
+            before(&listed);
+            // cmd takes a moment to start it.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let child = loop {
+                let found = sys::snapshot().unwrap().into_iter().find(|p| {
+                    p.parent_pid == parent.id() && p.file_name().eq_ignore_ascii_case(&name)
+                });
+                if let Some(child) = found {
+                    break child;
+                }
+                if Instant::now() >= deadline {
+                    let _ = parent.kill();
+                    panic!("cmd did not start its program");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            Self { parent, child, dir }
+        }
+
+        pub fn parent(&self) -> ProcessInfo {
+            sys::snapshot()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.key.pid == self.parent.id())
+                .expect("the parent is in the process list")
+        }
+
+        pub fn child(&self) -> ProcessInfo {
+            self.child.clone()
+        }
+
+        /// Ends `cmd`; its program keeps running.
+        pub fn end_parent(&mut self) {
+            // Listed is not yet started up: a program whose parent ends before
+            // it has joined the console ends too.
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = self.parent.kill();
+            let _ = self.parent.wait();
+        }
+
+        fn child_target(&self) -> Target {
+            Target {
+                pid: self.child.key.pid,
+                create_time: self.child.key.create_time,
+            }
+        }
+
+        /// The child's priority class.
+        pub fn child_class(&self) -> u32 {
+            let process = open(&self.child_target(), PROCESS_QUERY_LIMITED_INFORMATION)
+                .expect("the child is running");
+            // SAFETY: a valid process handle with query access.
+            unsafe { GetPriorityClass(process.0) }
+        }
+    }
+
+    impl Drop for Family {
+        fn drop(&mut self) {
+            let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+            if let Ok(process) = open(&self.child_target(), access) {
+                // SAFETY: a valid handle to the program this test started.
+                let _ = unsafe { TerminateProcess(process.0, 1) };
+            }
+            let _ = self.parent.kill();
+            let _ = self.parent.wait();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }

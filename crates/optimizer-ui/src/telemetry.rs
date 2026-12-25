@@ -3,17 +3,20 @@
 //! Real values only: CPU usage (GetSystemTimes), CPU temperature (`thermal`,
 //! GO-052, ADR-040), RAM (GlobalMemoryStatusEx), and GPU usage and
 //! temperature (`gpu`, GO-053, GO-054). Sampling is driven by a UI timer that
-//! runs only while the window is shown.
+//! runs only while the window is shown and not minimised. A sample asked for
+//! within [`MIN_BETWEEN_SAMPLES`] of the last one reads nothing, so no rate
+//! covers a few milliseconds only.
 //!
 //! A tile is in one of four states (GO-060), and says which:
 //! - loading: "Measuring…", until a rate has two samples;
-//! - unavailable: N/A with the reason, "Not supported" or "No sensor";
+//! - unavailable: N/A with the reason, "No sensor";
 //! - error: "Could not read" or "GPU unavailable", for a read that failed;
 //! - stale: the last real figure, dimmed and "Last read Ns ago", for up to
 //!   [`STALE_FOR`] after a read failed. After that the tile shows the error.
 //!
-//! After a gap in sampling (the window was hidden, or the interface was
-//! blocked) every rate starts over, so a figure never averages the gap.
+//! After a gap in sampling (the window was hidden or minimised, or the
+//! interface was blocked) every rate starts over, so a figure never averages
+//! the gap.
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +24,7 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use crate::thermal::TempRead;
 use crate::{MetricView, SystemStats};
 use crate::{gpu, thermal};
 
@@ -31,6 +35,10 @@ const NO_SENSOR: &str = "No sensor";
 const COULD_NOT_READ: &str = "Could not read";
 /// Tiles not refreshed for this long start their rates over.
 const RESUME_AFTER: Duration = Duration::from_secs(5);
+/// A sample asked for sooner than this after the last one shows the same
+/// tiles again. At startup the window is shown, and so sampled, right after
+/// the first sample. Shorter than the UI timer's interval.
+const MIN_BETWEEN_SAMPLES: Duration = Duration::from_secs(1);
 /// How long the last real figure is shown, as stale, after a read failed.
 const STALE_FOR: Duration = Duration::from_secs(6);
 
@@ -146,9 +154,22 @@ struct Tiles {
     last_cpu: Option<CpuTimes>,
     last_at: Option<Instant>,
     held: [Held; 3],
+    /// What the last sample showed.
+    shown: Option<SystemStats>,
 }
 
 impl Tiles {
+    /// What the last sample showed, when it is too recent for another one
+    /// ([`MIN_BETWEEN_SAMPLES`]).
+    fn recent(&self, now: Instant) -> Option<SystemStats> {
+        let at = self.last_at?;
+        if now.saturating_duration_since(at) < MIN_BETWEEN_SAMPLES {
+            self.shown.clone()
+        } else {
+            None
+        }
+    }
+
     /// Notes a sample at `now`. True when the tiles were not refreshed for
     /// [`RESUME_AFTER`]: the CPU rate and the held figures start over, and the
     /// caller starts the GPU rate over too.
@@ -187,29 +208,24 @@ impl Tiles {
         // temperature read makes it stale like any other failed read.
         let cpu_real = usage.is_some() && matches!(temp, TempRead::Value(_));
 
-        SystemStats {
-            cpu: self.held[0].show(now, cpu_metric(temp, usage, missing), cpu_real),
-            gpu: self.held[1].show(now, gpu_metric(gpu), gpu.usage.is_some()),
-            ram: self.held[2].show(now, ram_metric(memory), memory.is_some_and(|m| m.total > 0)),
-        }
-    }
-}
+        // Either GPU figure makes the tile a real one: a failed usage counter
+        // must not hide the temperature that was read (GO-054).
+        let gpu_real = gpu.usage.is_some() || gpu.temperature.is_some();
 
-/// One reading of the CPU temperature (`thermal`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TempRead {
-    /// The thermal zone's value, in °C.
-    Value(f32),
-    /// This PC has no such counter, so there is no sensor to read.
-    NoSensor,
-    /// The counter is there, but this read failed or gave no temperature.
-    Failed,
+        let stats = SystemStats {
+            cpu: self.held[0].show(now, cpu_metric(temp, usage, missing), cpu_real),
+            gpu: self.held[1].show(now, gpu_metric(gpu), gpu_real),
+            ram: self.held[2].show(now, ram_metric(memory), memory.is_some_and(|m| m.total > 0)),
+        };
+        self.shown = Some(stats.clone());
+        stats
+    }
 }
 
 pub struct Sampler {
     tiles: Tiles,
     gpu: gpu::Sampler,
-    /// `None` when this PC has no thermal zone counter.
+    /// `None` when this PC has no thermal zone counter at all.
     temperature: Option<thermal::CpuTemperature>,
 }
 
@@ -222,16 +238,25 @@ impl Sampler {
         }
     }
 
+    /// The tiles now; the last ones again if they are only just read.
     pub fn sample(&mut self) -> SystemStats {
         let now = Instant::now();
+        match self.tiles.recent(now) {
+            Some(shown) => shown,
+            None => self.measure(now),
+        }
+    }
+
+    /// Reads every source, however recently they were read.
+    fn measure(&mut self, now: Instant) -> SystemStats {
         if self.tiles.begin(now) {
             self.gpu.restart();
         }
         let reading = self.gpu.sample();
-        let temp = match self.temperature.as_mut() {
-            None => TempRead::NoSensor,
-            Some(sensor) => sensor.read().map_or(TempRead::Failed, TempRead::Value),
-        };
+        let temp = self
+            .temperature
+            .as_mut()
+            .map_or(TempRead::NoSensor, thermal::CpuTemperature::read);
         self.tiles
             .stats(now, read_cpu_times(), read_memory(), &reading, temp)
     }
@@ -270,15 +295,18 @@ pub fn gpu_metric(reading: &gpu::Reading) -> MetricView {
     } else {
         "Measuring…"
     };
+    // The temperature was asked for: the GPU is busy, or its usage counters
+    // failed and cannot tell.
+    let asked = reading.usage.is_some() || reading.usage_unavailable;
     let (value, sub) = match (reading.temperature, reading.idle) {
         (Some(t), _) => (format!("{t:.0}°C"), "Temp"),
         // Not asked, so as not to wake a sleeping laptop GPU.
         (None, true) => ("Idle".to_owned(), ""),
-        // Usage is known, the GPU is busy and no temperature came: say why.
-        (None, false) if reading.usage.is_some() && reading.no_temperature_sensor => {
+        // It was asked for and none came: say why.
+        (None, false) if asked && reading.no_temperature_sensor => {
             (UNAVAILABLE.to_owned(), "No sensor")
         }
-        (None, false) if reading.usage.is_some() => (UNAVAILABLE.to_owned(), COULD_NOT_READ),
+        (None, false) if asked => (UNAVAILABLE.to_owned(), COULD_NOT_READ),
         (None, false) => (UNAVAILABLE.to_owned(), "Temp"),
     };
     usage_metric(value, sub, reading.usage, missing)
@@ -327,6 +355,7 @@ mod tests {
         let mut sampler = Sampler::new();
         let opened = started.elapsed();
         sampler.sample();
+        // `measure`, so that every round reads the sources.
         let rounds = 20;
         let mut worst = std::time::Duration::ZERO;
         let cpu_before = process_cpu();
@@ -334,7 +363,7 @@ mod tests {
         for _ in 0..rounds {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let one = std::time::Instant::now();
-            let stats = sampler.sample();
+            let stats = sampler.measure(one);
             worst = worst.max(one.elapsed());
             assert!(stats.cpu.usage >= -1 && stats.cpu.usage <= 100);
         }
@@ -348,7 +377,7 @@ mod tests {
             busy.as_secs_f64() * 1000.0 / f64::from(rounds),
             worst.as_millis(),
             cpu.as_secs_f64() * 1000.0 / f64::from(rounds),
-            sampler.sample().gpu
+            sampler.measure(std::time::Instant::now()).gpu
         );
     }
 
@@ -406,11 +435,57 @@ mod tests {
         };
         assert_eq!(gpu_metric(&failed).usage_text.as_str(), "GPU unavailable");
 
-        let unreadable = gpu::Reading {
+        let mut unreadable = gpu::Reading {
             usage_unavailable: true,
             ..named_gpu()
         };
-        assert_eq!(gpu_metric(&unreadable).usage_text.as_str(), COULD_NOT_READ);
+        let tile = gpu_metric(&unreadable);
+        assert_eq!(tile.usage_text.as_str(), COULD_NOT_READ);
+        assert_eq!(tile.sub.as_str(), COULD_NOT_READ);
+        unreadable.no_temperature_sensor = true;
+        assert_eq!(gpu_metric(&unreadable).sub.as_str(), "No sensor");
+    }
+
+    #[test]
+    fn a_failed_usage_counter_does_not_hide_the_gpu_temperature() {
+        let mut tiles = Tiles::default();
+        let t0 = Instant::now();
+        let good = gpu::Reading {
+            usage: Some(42),
+            temperature: Some(61.0),
+            ..named_gpu()
+        };
+        tiles.stats(t0, None, None, &good, NO_SENSOR_READ);
+
+        let no_usage = gpu::Reading {
+            usage_unavailable: true,
+            temperature: Some(63.0),
+            ..named_gpu()
+        };
+        let later = t0 + Duration::from_secs(2);
+        let tile = tiles
+            .stats(later, None, None, &no_usage, NO_SENSOR_READ)
+            .gpu;
+        assert!(!tile.stale);
+        assert_eq!((tile.value.as_str(), tile.usage), ("63°C", -1));
+        assert_eq!(tile.usage_text.as_str(), COULD_NOT_READ);
+    }
+
+    #[test]
+    fn a_sample_a_few_milliseconds_after_the_last_reads_nothing() {
+        let mut tiles = Tiles::default();
+        let gpu = named_gpu();
+        let t0 = Instant::now();
+        assert!(tiles.recent(t0).is_none());
+
+        tiles.begin(t0);
+        let first = tiles.stats(t0, Some(times(0, 0, 0)), None, &gpu, TEMP);
+        // The window is shown right after the startup sample: the same tiles,
+        // and the baseline of the rates stays where it was.
+        let again = tiles.recent(t0 + Duration::from_millis(50));
+        assert_eq!(again, Some(first));
+        // The timer's next tick reads again.
+        assert!(tiles.recent(t0 + Duration::from_secs(2)).is_none());
     }
 
     #[test]

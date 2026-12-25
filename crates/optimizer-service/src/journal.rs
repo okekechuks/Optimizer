@@ -365,6 +365,20 @@ pub struct RestoreSummary {
     pub remaining: usize,
 }
 
+impl RestoreSummary {
+    /// What two restores of different records did together.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            restored: self.restored + other.restored,
+            not_restorable: self.not_restorable + other.not_restorable,
+            failed: self.failed + other.failed,
+            unknown: self.unknown + other.unknown,
+            unsaved: self.unsaved + other.unsaved,
+            remaining: self.remaining + other.remaining,
+        }
+    }
+}
+
 enum Access {
     Ready(PathBuf),
     Unavailable(String),

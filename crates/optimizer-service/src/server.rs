@@ -20,7 +20,7 @@ use game_detection::sys::{self, ProcessTrace, TraceEvent};
 use game_detection::{
     FollowedGame, ForegroundReport, GameFollower, ProcessKey, ProcessTracker, ProfileSet,
 };
-use network_engine::session::Release;
+use network_engine::session::{Problem, Release};
 use optimizer_core::frame::{self, FrameError};
 use optimizer_core::protocol::{
     AudioUse, Command, GAME_EXIT_GRACE_SECS, GameSummary, MAX_AUDIO_SESSIONS, ModuleId,
@@ -46,7 +46,7 @@ use crate::operation::ApplyOutcome;
 use crate::operation::OperationRestorer;
 use crate::os_check;
 use crate::power::{self, PowerScheme};
-use crate::priority::ProcessPriority;
+use crate::priority::{self, ProcessPriority};
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
 use crate::updates::{self, WindowsUpdatePause};
 
@@ -69,6 +69,13 @@ const AUDIO_REPORT_MAX_AGE: Duration = Duration::from_secs(6);
 /// with the processes running (GO-044). A program started in between may
 /// reach the internet for up to this long.
 const NETWORK_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a session that blocks the network checks that Windows still
+/// lists its rules. They end without a word if the Base Filtering Engine
+/// restarts.
+const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How many times Stop reads the process list for heirs, so that one started
+/// by a heir while that heir was being put back is found too.
+const HEIR_ROUNDS: usize = 3;
 /// How long shutdown waits for a start or stop in progress to finish.
 /// Within the 30 s pre-shutdown timeout set by the installer.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(20);
@@ -112,6 +119,12 @@ struct Shared {
     /// change can be made after the restore has run. Never taken while
     /// holding `core` or `games`.
     applying: Mutex<Option<u64>>,
+    /// The processes the current session lowered, to recognise their heirs
+    /// (ADR-033); here so that Stop can find the heirs no pass has reached.
+    /// A pass adds to it while it holds `applying`, so Stop sees every one
+    /// once it has closed the gate. Taken after `applying` and `journal`,
+    /// when held with them.
+    lowered: Mutex<background::Lowered>,
     /// The network block of the current session, if it blocks the network
     /// (GO-044). Never taken while holding `core`, `games` or `journal`, and
     /// takes none of them itself.
@@ -326,9 +339,15 @@ impl Shared {
         }
         let before = journal.stats();
         let recovery_started = Instant::now();
+        // Noted before the restore closes the records: what the last service
+        // had lowered may have handed that on (ADR-033). Kept, so that Restore
+        // finds it too if a program cannot be put back now.
+        let mut lowered = background::Lowered::from_journal(&journal);
         let summary = {
             let refs: Vec<&dyn Restorer> = restorers.iter().map(|r| r.as_ref()).collect();
-            journal.restore_incomplete(&refs)
+            let session = journal.last_session_id();
+            let recorded = journal.restore_incomplete(&refs);
+            recorded.plus(sweep_heirs(&mut journal, session, &mut lowered, &refs))
         };
         let (spent, took) = (journal.stats().since(before), recovery_started.elapsed());
         if only_unrestorable_left(&summary) {
@@ -373,6 +392,7 @@ impl Shared {
             games: Mutex::new(games),
             journal: Mutex::new(journal),
             applying: Mutex::new(None),
+            lowered: Mutex::new(lowered),
             network: Mutex::new(None),
             open_network: network::open_wfp(),
             journal_usable,
@@ -609,6 +629,7 @@ impl Shared {
         // the follow task, once the foreground is known (ADR-024). Opening
         // the gate here, while Preparing, is safe: Stop answers Busy until
         // the session is active, and no follow task runs yet.
+        *lock(&self.lowered) = background::Lowered::default();
         if throttle_background {
             *lock(&self.applying) = Some(session_id);
         }
@@ -750,6 +771,48 @@ impl Shared {
             blocker,
         });
         shown
+    }
+
+    /// Checks that Windows still lists the session's network rules, from the
+    /// follow task. If one is gone, the block is given up and reported:
+    /// nothing is blocked again, and the rest of the session goes on.
+    fn check_network(&self, session_id: u64) {
+        let (release, report, status) = {
+            let mut network = lock(&self.network);
+            let Some(block) = network.as_mut().filter(|b| b.session_id == session_id) else {
+                return;
+            };
+            match block.blocker.rules_lost() {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(problem) => {
+                    log_warn!(
+                        "session {session_id}: network: could not check the rules: {problem}"
+                    );
+                    return;
+                }
+            }
+            log_error!(
+                "session {session_id}: network: Windows no longer lists the rules of the \
+                 block; it has ended and is not applied again"
+            );
+            // Removes what may be left, so that no program stays offline.
+            let release = block.blocker.release(session_id);
+            (release, block.blocker.report(), block.blocker.status())
+        };
+        // With the engine not running nothing can be listed and nothing is
+        // filtered, so that is not reported as a rule left behind.
+        if let Some(release) = &release
+            && *release != Release::Unverified(Problem::EngineNotRunning)
+        {
+            self.note_release(release);
+        }
+        let mut core = self.lock();
+        if core.follows(session_id) {
+            core.issues.insert(ServiceIssue::NetworkRulesLost);
+            core.network = Some((report, Some(status)));
+            self.publish(&core);
+        }
     }
 
     /// Brings the session's network rules in line with `tracker`, from the
@@ -976,7 +1039,9 @@ impl Shared {
         *lock(&self.applying) = None;
         // Everything the journal still lists is restored, not only this
         // session's records: recovery after a crash may have left older ones.
-        let summary = self.restore_from_journal();
+        let recorded = self.restore_from_journal();
+        // And what inherited Below Normal that no pass had recorded (ADR-033).
+        let summary = recorded.plus(self.restore_heirs(session_id));
 
         let mut core = self.lock();
         core.game = None;
@@ -987,6 +1052,7 @@ impl Shared {
         core.network = None;
         core.restore = after_retry(core.restore, restore_report(&summary));
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
+        core.issues.remove(&ServiceIssue::NetworkRulesLost);
         if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
         } else {
@@ -1034,6 +1100,17 @@ impl Shared {
             );
         }
         summary
+    }
+
+    /// Puts back the processes that inherited Below Normal from one this
+    /// session lowered and that no pass has recorded (ADR-033): the journal's
+    /// restore cannot know them. Called with the gate closed and after that
+    /// restore, so the programs it put back start no more of them.
+    fn restore_heirs(&self, session_id: u64) -> RestoreSummary {
+        let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
+        let mut journal = lock(&self.journal);
+        let mut lowered = lock(&self.lowered);
+        sweep_heirs(&mut journal, session_id, &mut lowered, &refs)
     }
 
     fn set_game(&self, session_id: u64, game: Option<SessionGame>, choosing: bool) {
@@ -1099,6 +1176,13 @@ impl Shared {
         let mut owed = Duration::ZERO;
         for candidate in &pass.candidates {
             let process = &candidate.process;
+            // At the cap nothing more is throttled. A heir is still looked at:
+            // it is put back to Normal, which takes no room, and is then left
+            // alone like any program already looked at (ADR-033).
+            let full = result.throttled.len() >= pass.room;
+            if full && !candidate.heir {
+                continue;
+            }
             // The rest after the previous program comes first, so none
             // follows the last one, and a change of foreground during it is
             // seen at once by the check below.
@@ -1108,10 +1192,11 @@ impl Shared {
             // during a pass. The program the user switched to, or one that
             // just opened an audio session, is never changed with the old
             // answer.
-            if pass.interrupted() || result.throttled.len() >= pass.room {
+            if pass.interrupted() {
                 break;
             }
-            let facts = process_engine::probe(process);
+            // Putting a heir back needs nothing to be known about it.
+            let facts = (!full).then(|| process_engine::probe(process));
             // The gate and the journal are taken for one process at a time,
             // so Stop never waits for a whole pass.
             let gate = lock(&self.applying);
@@ -1123,9 +1208,34 @@ impl Shared {
             // is lowered is never missed as its heir (ADR-033).
             let started = background::filetime_now();
             let before = journal.stats();
-            let done = background::apply(&mut journal, session_id, candidate, &facts, &ctx, &refs);
+            let done = match &facts {
+                Some(facts) => {
+                    background::apply(&mut journal, session_id, candidate, facts, &ctx, &refs)
+                }
+                None => background::Done {
+                    put_back: Some(background::put_back(
+                        &mut journal,
+                        session_id,
+                        process,
+                        &refs,
+                    )),
+                    ..background::Done::default()
+                },
+            };
             let wrote = journal.stats().since(before);
             drop(journal);
+            let throttled =
+                background::Throttled::from_outcomes(candidate, &done.outcomes, started);
+            // Noted before the gate is let go, so Stop sees it.
+            {
+                let mut lowered = lock(&self.lowered);
+                if let Some(found) = done.put_back {
+                    lowered.settle(process.key, found, background::filetime_now());
+                }
+                if let Some(since) = throttled.as_ref().and_then(|t| t.lowered_since) {
+                    lowered.add(process.key, since);
+                }
+            }
             drop(gate);
             spent = spent.plus(wrote);
             if wrote.saves > 0 {
@@ -1135,9 +1245,7 @@ impl Shared {
             if let Some(category) = done.protected {
                 protected.add(category);
             }
-            if let Some(throttled) =
-                background::Throttled::from_outcomes(candidate, &done.outcomes, started)
-            {
+            if let Some(throttled) = throttled {
                 result.throttled.push((process.key, throttled));
             }
             outcomes.extend(done.outcomes);
@@ -1194,9 +1302,10 @@ impl Shared {
     }
 
     /// Puts back the changes of throttled processes during the session: the
-    /// user switched to their program, or they exited. False if the session
-    /// is restoring, which puts back everything anyway.
-    fn release(&self, session_id: u64, records: &[u64]) -> bool {
+    /// user switched to their program, or they exited. `keys` are the
+    /// processes of `records`. False if the session is restoring, which puts
+    /// back everything anyway.
+    fn release(&self, session_id: u64, keys: &[ProcessKey], records: &[u64]) -> bool {
         let gate = lock(&self.applying);
         if *gate != Some(session_id) {
             return false;
@@ -1207,7 +1316,17 @@ impl Shared {
             let before = journal.stats();
             let started = Instant::now();
             let summary = journal.restore(records, &refs);
-            (summary, journal.stats().since(before), started.elapsed())
+            let spent = journal.stats().since(before);
+            // Taken after the changes are put back, so a process started
+            // before then still counts as a heir. One that could not be put
+            // back stays lowered.
+            let still = priority::unrestored(&journal);
+            let now = background::filetime_now();
+            let mut lowered = lock(&self.lowered);
+            for key in keys.iter().filter(|&key| !still.contains(key)) {
+                lowered.end(*key, now);
+            }
+            (summary, spent, started.elapsed())
         };
         drop(gate);
         // A program that ended in the meantime is closed, not put back, so
@@ -1288,8 +1407,6 @@ async fn follow_game(
     let mut seen: HashSet<ProcessKey> = HashSet::new();
     // Processes it changed whose changes are not put back yet.
     let mut throttled: HashMap<ProcessKey, background::Throttled> = HashMap::new();
-    // Processes it lowered, and when, to recognise their heirs (ADR-033).
-    let mut lowered = background::Lowered::default();
     // Whether reaching `background::MAX_THROTTLED` was logged.
     let mut cap_logged = false;
     // Whether "waiting for an audio report" was logged in this session.
@@ -1305,6 +1422,7 @@ async fn follow_game(
     network_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     network_tick.tick().await; // Start just blocked what runs
     let mut next_network = Instant::now() + NETWORK_INTERVAL;
+    let mut next_network_check = Instant::now() + NETWORK_CHECK_INTERVAL;
 
     loop {
         let deadline = follower.restore_deadline();
@@ -1392,11 +1510,19 @@ async fn follow_game(
         // each one.
         if block_network && !update.restore_due && Instant::now() >= next_network {
             next_network = Instant::now() + NETWORK_INTERVAL;
+            let check = Instant::now() >= next_network_check;
+            if check {
+                next_network_check = Instant::now() + NETWORK_CHECK_INTERVAL;
+            }
             let worker = shared.clone();
             let tracker = tracker.clone();
             let profiles = lock(&shared.games).profiles().clone();
             // Probing processes and WFP calls block.
             let _ = tokio::task::spawn_blocking(move || {
+                // First, so that a block that has ended is not added to.
+                if check {
+                    worker.check_network(session_id);
+                }
                 worker.update_network(session_id, &tracker, &profiles);
             })
             .await;
@@ -1434,14 +1560,10 @@ async fn follow_game(
             // the rest of the session.
             if !records.is_empty() {
                 let worker = shared.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || worker.release(session_id, &records)).await;
-            }
-            // Taken after the changes are put back, so a process started
-            // before then still counts as a heir.
-            let now = background::filetime_now();
-            for key in released {
-                lowered.end(key, now);
+                let _ = tokio::task::spawn_blocking(move || {
+                    worker.release(session_id, &released, &records)
+                })
+                .await;
             }
         }
         if throttle_background
@@ -1459,22 +1581,24 @@ async fn follow_game(
                 cap_logged = true;
                 log_info!(
                     "session {session_id}: {} processes are throttled, the most at a time; \
-                     new ones are left alone until some exit",
+                     new ones are left alone until some exit, and one that inherited Below \
+                     Normal is put back to Normal and left at it",
                     background::MAX_THROTTLED
                 );
             }
-            let candidates = if room == 0 {
-                Vec::new()
-            } else {
-                background::candidates(
-                    &tracker,
-                    &seen,
-                    report.session_id,
-                    &used,
-                    &lowered,
-                    background::filetime_now(),
-                )
-            };
+            let mut candidates = background::candidates(
+                &tracker,
+                &seen,
+                report.session_id,
+                &used,
+                &lock(&shared.lowered),
+                background::filetime_now(),
+            );
+            // At the cap only heirs are looked at: they are put back to
+            // Normal, not throttled.
+            if room == 0 {
+                candidates.retain(|c| c.heir);
+            }
             // Without a recent audio report from the user's desktop session
             // nothing is applied either (ADR-021).
             let audio_now = audio
@@ -1515,11 +1639,6 @@ async fn follow_game(
                 match tokio::task::spawn_blocking(move || worker.background_pass(&pass)).await {
                     Ok(Some(result)) => {
                         seen.extend(result.done);
-                        for (key, t) in &result.throttled {
-                            if let Some(since) = t.lowered_since {
-                                lowered.add(*key, since);
-                            }
-                        }
                         throttled.extend(result.throttled);
                     }
                     // Tried again after a pause, not on every event.
@@ -1561,6 +1680,43 @@ fn network_request(
         )
     })?;
     Ok((keep, user_session))
+}
+
+/// Puts back what inherited Below Normal from the processes in `lowered` and
+/// that no record lists (ADR-033), after the journal's own restore: at Stop,
+/// and when a service starts after one that did not stop its session.
+fn sweep_heirs(
+    journal: &mut Journal,
+    session_id: u64,
+    lowered: &mut background::Lowered,
+    restorers: &[&dyn Restorer],
+) -> RestoreSummary {
+    let mut total = RestoreSummary::default();
+    if lowered.is_empty() {
+        return total;
+    }
+    // What a program that is back at Normal starts from now on has nothing
+    // to inherit.
+    lowered.end_all_but(&priority::unrestored(journal), background::filetime_now());
+    for _ in 0..HEIR_ROUNDS {
+        let Some(tracker) = snapshot_tracker(session_id) else {
+            break;
+        };
+        let summary = background::put_back_heirs(journal, session_id, &tracker, lowered, restorers);
+        if summary == RestoreSummary::default() {
+            break;
+        }
+        total = total.plus(summary);
+    }
+    if total != RestoreSummary::default() {
+        log_info!(
+            "session {session_id}: put back {} process(es) that inherited Below Normal and no \
+             pass had recorded; {} could not be put back",
+            total.restored,
+            total.remaining
+        );
+    }
+    total
 }
 
 /// A tracker filled from a fresh process list, when the session has none.
@@ -1889,12 +2045,13 @@ async fn handle_client(
 mod tests {
     use super::*;
     use crate::journal::{ErrorInfo, NewRecord, Record, RestoreResult, Status};
-    use crate::process_target::testing::Sleeper;
+    use crate::process_target::testing::{Family, Sleeper};
+    use game_detection::ProcessInfo;
     use optimizer_core::protocol::ModuleId;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows::Win32::System::Threading::{
-        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, NORMAL_PRIORITY_CLASS,
+        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, NORMAL_PRIORITY_CLASS, SetPriorityClass,
     };
 
     const CLIENT: Client = Client {
@@ -2265,6 +2422,8 @@ mod tests {
         refuse: Option<network_engine::session::Problem>,
         /// Release reports rules left.
         leave: bool,
+        /// Windows no longer lists any rule, as after its engine restarted.
+        gone: bool,
     }
 
     struct FakeRules(Arc<Mutex<NetLog>>);
@@ -2279,6 +2438,14 @@ mod tests {
 
         fn unblock(&mut self, _rules: &[Self::Rule]) -> Result<(), String> {
             Ok(())
+        }
+
+        fn listed(&mut self) -> Result<Vec<Self::Rule>, network_engine::session::Problem> {
+            Ok(if lock(&self.0).gone {
+                Vec::new()
+            } else {
+                vec![windows::core::GUID::zeroed()]
+            })
         }
 
         fn release(&mut self) -> Release {
@@ -2450,6 +2617,70 @@ mod tests {
         s.handle_test(&request(start_blocking(&[])));
         assert_eq!(s.handle_test(&request(keep.clone())), Outcome::Accepted);
         assert_eq!(s.handle_test(&request(keep)), Outcome::NoChange);
+    }
+
+    #[test]
+    fn rules_windows_no_longer_lists_are_reported_and_not_applied_again() {
+        let (s, log) = shared_with_network();
+        s.handle_test(&request(start_blocking(&[])));
+        let id = s.lock().machine.session_id().unwrap();
+        // One rule at least, whatever runs on this PC.
+        let updater = r"\Device\HarddiskVolume3\Tools\updater.exe".to_owned();
+        lock(&s.network)
+            .as_mut()
+            .unwrap()
+            .blocker
+            .block_images(id, std::slice::from_ref(&updater));
+        s.check_network(id);
+        assert!(s.status_tx.borrow().issues.is_empty());
+        assert_eq!(lock(&log).released, 0);
+
+        lock(&log).gone = true;
+        s.check_network(id);
+        let status = s.status_tx.borrow().clone();
+        assert_eq!(status.state, SessionState::Active);
+        assert_eq!(status.issues, [ServiceIssue::NetworkRulesLost]);
+        let network = status.network.expect("a network status");
+        assert!(network.released && network.blocked.is_empty());
+
+        // Nothing is blocked again, and the block is given up once.
+        let blocked = lock(&log).blocked.len();
+        let tracker = snapshot_tracker(id).unwrap();
+        s.update_network(id, &tracker, &ProfileSet::default());
+        s.check_network(id);
+        assert_eq!(lock(&log).blocked.len(), blocked);
+        assert_eq!(lock(&log).released, 1);
+
+        s.handle_test(&request(Command::StopSession));
+        assert!(s.status_tx.borrow().issues.is_empty());
+        assert_eq!(lock(&log).released, 1);
+    }
+
+    #[test]
+    fn stop_puts_back_a_heir_no_pass_has_reached() {
+        // cmd at Below Normal, and the program it started, which inherited it.
+        let family = Family::start("srv-stop");
+        let dir = journal_dir("heir-stop");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
+        // As if a pass had lowered the parent and none had reached the child.
+        let parent = family.parent();
+        lock(&s.lowered).add(parent.key, parent.key.create_time);
+        assert_eq!(family.child_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(family.child_class(), NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        let restore = s.status_tx.borrow().restore.expect("a restore report");
+        assert!(
+            restore.restored >= 1 && restore.remaining == 0,
+            "{restore:?}"
+        );
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2926,7 +3157,7 @@ mod tests {
         let (second_key, second) = &result.throttled[1];
 
         let before = lock(&s.journal).stats();
-        assert!(s.release(6, &first.records));
+        assert!(s.release(6, &[*first_key], &first.records));
         assert_eq!(lock(&s.journal).stats().since(before).saves, 1);
         assert_eq!(lock(&s.journal).incomplete().count(), 2);
         assert_eq!(class(first_key), NORMAL_PRIORITY_CLASS.0);
@@ -2935,12 +3166,86 @@ mod tests {
         // Once the session is restoring, a late release does nothing: Stop
         // puts everything back itself.
         *lock(&s.applying) = None;
-        assert!(!s.release(6, &second.records));
+        assert!(!s.release(6, &[*second_key], &second.records));
         assert_eq!(lock(&s.journal).incomplete().count(), 2);
         assert_eq!(class(second_key), BELOW_NORMAL_PRIORITY_CLASS.0);
         let summary = s.restore_from_journal();
         assert_eq!((summary.restored, summary.remaining), (2, 0));
         assert_eq!(class(second_key), NORMAL_PRIORITY_CLASS.0);
+        drop(kit);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_that_starts_again_puts_back_what_inherited_below_normal() {
+        // cmd at Below Normal, recorded as lowered by a session whose service
+        // then died, and the program cmd started after that record.
+        let dir = journal_dir("crash-heir");
+        let family = Family::start_after("srv-crash", |parent| record_lowered(&dir, parent));
+        assert_eq!(family.child_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+
+        assert_eq!(family.child_class(), NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a session leaves in the journal for a program it lowered, when
+    /// its service dies before putting it back.
+    fn record_lowered(dir: &Path, process: &ProcessInfo) {
+        let record = NewRecord {
+            session_id: 4,
+            module: ModuleId::ProcessPriority,
+            operation: "set_priority_class".into(),
+            target: serde_json::json!({
+                "pid": process.key.pid,
+                "create_time": process.key.create_time,
+            }),
+            original: serde_json::json!("normal"),
+            desired: serde_json::json!("below_normal"),
+        };
+        Journal::open(Some(dir)).begin(record).unwrap();
+    }
+
+    #[test]
+    fn after_a_restart_what_an_ended_program_started_is_left_as_it_is() {
+        let dir = journal_dir("crash-orphan");
+        let mut family = Family::start_after("srv-orphan", |parent| record_lowered(&dir, parent));
+        // Its process ID could be another program's by the time of a restart.
+        family.end_parent();
+
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+
+        assert_eq!(family.child_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn at_the_cap_a_heir_is_put_back_rather_than_left_lowered() {
+        let sleepers = [
+            Sleeper::start("srv-cap-other"),
+            Sleeper::start("srv-cap-heir"),
+        ];
+        // SAFETY: std's child handle has full access.
+        unsafe { SetPriorityClass(sleepers[1].handle(), BELOW_NORMAL_PRIORITY_CLASS) }.unwrap();
+        let dir = journal_dir("cap-heir");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        *lock(&s.applying) = Some(3);
+        let mut kit = pass_over(3, &sleepers, background::Pacing::OFF);
+        kit.pass.room = 0;
+        kit.pass.candidates[1].heir = true;
+
+        let result = s.background_pass(&kit.pass).expect("the pass ran");
+        assert_eq!(result.done, [sleepers[1].info().key]);
+        assert!(result.throttled.is_empty());
+        for sleeper in &sleepers {
+            assert_eq!(class_of(sleeper), NORMAL_PRIORITY_CLASS.0);
+        }
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        // What it started while lowered is recognised as a heir too.
+        assert!(!lock(&s.lowered).is_empty());
         drop(kit);
         std::fs::remove_dir_all(&dir).unwrap();
     }

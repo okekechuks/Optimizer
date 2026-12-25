@@ -5,7 +5,8 @@
 //!
 //! - **Which GPU.** DXGI lists the adapters. On a laptop with two GPUs the
 //!   one with the most dedicated memory is shown, which is the discrete one.
-//!   Software adapters are skipped.
+//!   Software adapters are skipped. A driver reset or reinstall can give an
+//!   adapter a new id, so they are listed again when DXGI says they changed.
 //! - **Usage.** The "GPU Engine" performance counters give each process's
 //!   use of each engine of each adapter. As in Task Manager, an adapter's
 //!   usage is that of its busiest engine, summed over processes.
@@ -15,7 +16,9 @@
 //!
 //! A discrete GPU of a laptop sleeps when nothing uses it. Asking it for its
 //! temperature might wake it, so the temperature is asked only while the
-//! GPU shows activity. While idle the tile says so, without a number.
+//! GPU shows activity. While idle the tile says so, without a number. When
+//! the usage counters fail, activity is not known and the temperature is
+//! asked all the same: they must not hide a working sensor (GO-054).
 
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_CLOSEADAPTER,
@@ -71,9 +74,10 @@ impl From<Luid> for LUID {
     }
 }
 
-/// The hardware GPUs of this PC. `None` when DXGI could not be opened, which
-/// is a failure and not the same as a PC with no GPU (an empty list).
-pub fn try_adapters() -> Option<Vec<Adapter>> {
+/// The hardware GPUs of this PC, and the DXGI factory that listed them. `None`
+/// when DXGI could not be opened, which is a failure and not the same as a PC
+/// with no GPU (an empty list).
+pub fn try_adapters() -> Option<(IDXGIFactory1, Vec<Adapter>)> {
     // SAFETY: creates a COM object; no apartment is needed for DXGI.
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
     let mut found = Vec::new();
@@ -103,13 +107,20 @@ pub fn try_adapters() -> Option<Vec<Adapter>> {
             dedicated: desc.DedicatedVideoMemory as u64,
         });
     }
-    Some(found)
+    Some((factory, found))
 }
 
 /// The GPU to show: the one with the most memory of its own, which is the
 /// discrete one on a PC with two. The first listed wins a tie.
 pub fn main_adapter(adapters: &[Adapter]) -> Option<&Adapter> {
     adapters.iter().rev().max_by_key(|a| a.dedicated)
+}
+
+/// Whether the sources have to be opened again: the GPU to show (`listed`) is
+/// not the one that is open (`shown`). It is another one, or the same one under
+/// a new id, or it has come or gone.
+fn is_replaced(shown: Option<&Adapter>, listed: Option<&Adapter>) -> bool {
+    shown.map(|a| a.luid) != listed.map(|a| a.luid)
 }
 
 /// One instance of the "GPU Engine" counters, such as
@@ -344,7 +355,8 @@ pub struct Reading {
     pub name: Option<String>,
     /// Percent, once two samples were taken.
     pub usage: Option<u8>,
-    /// Degrees Celsius, if the driver reports it and the GPU is active.
+    /// Degrees Celsius, if the driver reports it and it was asked for: the
+    /// GPU is active, or its usage counters failed.
     pub temperature: Option<f32>,
     /// The GPU showed no activity, so its temperature was not asked.
     pub idle: bool,
@@ -357,8 +369,43 @@ pub struct Reading {
     pub no_temperature_sensor: bool,
 }
 
+/// What the usage counters gave for one sample.
+#[derive(Clone, Copy)]
+enum Usage {
+    /// The first collection since opening or a restart, which is only the
+    /// baseline of the rate.
+    Baseline,
+    /// The counters could not be read.
+    Unavailable,
+    /// The busiest engine's use since the last collection.
+    Percent(f64),
+}
+
+/// Puts the usage and the temperature into `reading`. The temperature is asked
+/// while the GPU shows activity, so as not to wake a sleeping one, and also
+/// when the counters failed and so cannot tell.
+fn fill(reading: &mut Reading, usage: Usage, temperature: impl FnOnce() -> Option<f32>) {
+    match usage {
+        Usage::Baseline => {}
+        Usage::Unavailable => {
+            reading.usage_unavailable = true;
+            reading.temperature = temperature();
+        }
+        Usage::Percent(percent) => {
+            reading.usage = Some(percent.round() as u8);
+            reading.idle = percent < 0.5;
+            if !reading.idle {
+                reading.temperature = temperature();
+            }
+        }
+    }
+}
+
 /// Samples the main GPU. Sampled only while the window is shown.
 pub struct Sampler {
+    /// The DXGI factory that listed the adapters. It knows when they have
+    /// changed since.
+    factory: Option<IDXGIFactory1>,
     adapter: Option<Adapter>,
     /// DXGI could not be opened when the sampler was made.
     adapters_failed: bool,
@@ -371,15 +418,52 @@ pub struct Sampler {
 impl Sampler {
     pub fn new() -> Self {
         let listed = try_adapters();
-        let adapters_failed = listed.is_none();
-        let adapter = listed.as_deref().and_then(main_adapter).cloned();
-        let temperature = adapter.as_ref().and_then(|a| Temperature::open(a.luid));
-        Self {
-            usage: adapter.as_ref().and_then(|_| UsageCounter::open()),
-            adapter,
-            adapters_failed,
-            temperature,
+        let mut this = Self {
+            factory: None,
+            adapter: None,
+            adapters_failed: listed.is_none(),
+            usage: None,
+            temperature: None,
             primed: false,
+        };
+        if let Some((factory, adapters)) = listed {
+            this.factory = Some(factory);
+            this.open(main_adapter(&adapters).cloned());
+        }
+        this
+    }
+
+    /// Opens the sources of `adapter`. The usage rate starts over.
+    fn open(&mut self, adapter: Option<Adapter>) {
+        self.temperature = adapter.as_ref().and_then(|a| Temperature::open(a.luid));
+        self.usage = adapter.as_ref().and_then(|_| UsageCounter::open());
+        self.adapter = adapter;
+        self.primed = false;
+    }
+
+    /// A driver reset or reinstall can give an adapter a new LUID. No counter
+    /// names the old one again, which would read as an idle GPU for good.
+    /// `IsCurrent` says, without listing anything, whether DXGI's adapters
+    /// changed. Only then are they listed again, and the sources reopened if
+    /// the GPU to show has another LUID.
+    fn follow_adapter_changes(&mut self) {
+        let current = self
+            .factory
+            .as_ref()
+            // SAFETY: a plain COM call.
+            .is_none_or(|f| unsafe { f.IsCurrent() }.as_bool());
+        if current {
+            return;
+        }
+        // A factory keeps its list, so a new one is made. If that fails, the
+        // next sample tries again.
+        let Some((factory, adapters)) = try_adapters() else {
+            return;
+        };
+        self.factory = Some(factory);
+        let listed = main_adapter(&adapters);
+        if is_replaced(self.adapter.as_ref(), listed) {
+            self.open(listed.cloned());
         }
     }
 
@@ -390,6 +474,7 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> Reading {
+        self.follow_adapter_changes();
         let Some(adapter) = &self.adapter else {
             return Reading {
                 adapter_failed: self.adapters_failed,
@@ -401,27 +486,17 @@ impl Sampler {
             no_temperature_sensor: self.temperature.is_none(),
             ..Reading::default()
         };
-        let Some(counter) = self.usage.as_mut() else {
-            reading.usage_unavailable = true;
-            return reading;
-        };
-        let items = counter.read();
+        let items = self.usage.as_mut().and_then(UsageCounter::read);
         let first = !self.primed;
         self.primed = true;
-        let Some(items) = items else {
-            reading.usage_unavailable = true;
-            return reading;
+        let usage = match items {
+            None => Usage::Unavailable,
+            Some(_) if first => Usage::Baseline,
+            // No instance of the adapter: no process uses it, so it is idle.
+            Some(items) => Usage::Percent(adapter_usage(&items, adapter.luid).unwrap_or(0.0)),
         };
-        if first {
-            return reading;
-        }
-        // No instance of the adapter: no process uses it, so it is idle.
-        let usage = adapter_usage(&items, adapter.luid).unwrap_or(0.0);
-        reading.usage = Some(usage.round() as u8);
-        reading.idle = usage < 0.5;
-        if !reading.idle {
-            reading.temperature = self.temperature.as_ref().and_then(Temperature::read);
-        }
+        let sensor = self.temperature.as_ref();
+        fill(&mut reading, usage, || sensor.and_then(Temperature::read));
         reading
     }
 }
@@ -522,6 +597,47 @@ mod tests {
         let tie = [gpu("first", 1, 0), gpu("second", 2, 0)];
         assert_eq!(main_adapter(&tie).unwrap().name, "first");
         assert_eq!(main_adapter(&[]), None);
+    }
+
+    #[test]
+    fn a_gpu_with_a_new_luid_is_opened_again() {
+        let gpu = |low| Adapter {
+            name: "NVIDIA RTX".into(),
+            luid: Luid { high: 0, low },
+            dedicated: 6 << 30,
+        };
+        assert!(!is_replaced(Some(&gpu(1)), Some(&gpu(1))));
+        // After a driver reset: the same card under another id.
+        assert!(is_replaced(Some(&gpu(1)), Some(&gpu(2))));
+        assert!(is_replaced(Some(&gpu(1)), None));
+        assert!(is_replaced(None, Some(&gpu(1))));
+        assert!(!is_replaced(None, None));
+    }
+
+    #[test]
+    fn a_failed_usage_counter_still_reads_the_temperature() {
+        let filled = |usage: Usage| {
+            let mut reading = Reading::default();
+            let mut asked = false;
+            fill(&mut reading, usage, || {
+                asked = true;
+                Some(61.0)
+            });
+            (reading, asked)
+        };
+
+        let (reading, _) = filled(Usage::Unavailable);
+        assert!(reading.usage_unavailable);
+        assert_eq!((reading.usage, reading.temperature), (None, Some(61.0)));
+        // An idle GPU reads 0 and is not asked, so as not to wake it.
+        let (reading, asked) = filled(Usage::Percent(0.0));
+        assert_eq!((reading.usage, reading.idle), (Some(0), true));
+        assert!(!asked);
+        let (reading, _) = filled(Usage::Percent(42.4));
+        assert_eq!((reading.usage, reading.temperature), (Some(42), Some(61.0)));
+        let (reading, asked) = filled(Usage::Baseline);
+        assert_eq!(reading, Reading::default());
+        assert!(!asked);
     }
 
     #[test]

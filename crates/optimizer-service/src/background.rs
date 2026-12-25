@@ -24,7 +24,9 @@
 //! is Below Normal. A process started by one this session lowered is
 //! therefore at Below Normal because of the session (ADR-033). It is
 //! recorded as such, so Stop puts it back to Normal; and if it is protected
-//! or in use it is put back to Normal at once.
+//! or in use it is put back to Normal at once, as it is when no more
+//! processes may be throttled. One that no pass has reached when the session
+//! ends is found then and put back the same way ([`put_back_heirs`]).
 //!
 //! A throttled program the user switches to, or that opens an audio
 //! session, gets its changes put back at once and is left alone for the rest
@@ -39,7 +41,7 @@ use optimizer_core::protocol::{ModuleId, ModuleReport};
 use process_engine::{AudioSessions, Context, Facts};
 
 use crate::ecoqos;
-use crate::journal::{Journal, Restorer};
+use crate::journal::{Journal, RestoreSummary, Restorer};
 use crate::log::{log_info, log_warn};
 use crate::operation::ApplyOutcome;
 use crate::priority;
@@ -249,6 +251,9 @@ pub fn in_use(
 #[derive(Clone, Debug, Default)]
 pub struct Lowered {
     by_pid: HashMap<u32, Vec<Span>>,
+    /// Heirs found at another priority than Below Normal. Whatever they are
+    /// set to later is not from the session.
+    cleared: HashSet<ProcessKey>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,6 +266,17 @@ struct Span {
 }
 
 impl Lowered {
+    /// What `journal` still lists as lowered and still runs, for a service
+    /// that starts again (ADR-033).
+    pub fn from_journal(journal: &Journal) -> Self {
+        let mut lowered = Self::default();
+        for (key, recorded) in priority::lowered_since(journal) {
+            let since = recorded.saturating_mul(FILETIME_PER_SEC);
+            lowered.add(key, FILETIME_UNIX_EPOCH.saturating_add(since));
+        }
+        lowered
+    }
+
     /// `key` is at Below Normal because of the session from `from` on.
     pub fn add(&mut self, key: ProcessKey, from: u64) {
         self.by_pid.entry(key.pid).or_default().push(Span {
@@ -281,6 +297,47 @@ impl Lowered {
         {
             span.until = Some(at);
         }
+    }
+
+    /// Every process but those in `still` was no longer lowered at `at`.
+    pub fn end_all_but(&mut self, still: &HashSet<ProcessKey>, at: u64) {
+        for span in self.by_pid.values_mut().flatten() {
+            if span.until.is_none() && !still.contains(&span.key) {
+                span.until = Some(at);
+            }
+        }
+    }
+
+    /// Whether no process was lowered.
+    pub fn is_empty(&self) -> bool {
+        self.by_pid.is_empty()
+    }
+
+    /// Notes at `at` what putting back the heir `key` found, so that what it
+    /// started is recognised too and it is not looked at again.
+    pub fn settle(&mut self, key: ProcessKey, found: PutBack, at: u64) {
+        match found {
+            // It was at Below Normal from its start until now.
+            PutBack::Restored => {
+                self.add(key, key.create_time);
+                self.end(key, at);
+            }
+            PutBack::Failed => self.add(key, key.create_time),
+            PutBack::NothingToDo => {
+                self.cleared.insert(key);
+            }
+            PutBack::CannotSet => {}
+        }
+    }
+
+    /// Whether the session has dealt with this process's priority: lowered or
+    /// recorded it, or found nothing of its own to put back.
+    fn handled(&self, key: ProcessKey) -> bool {
+        self.cleared.contains(&key)
+            || self
+                .by_pid
+                .get(&key.pid)
+                .is_some_and(|spans| spans.iter().any(|s| s.key == key))
     }
 
     /// Whether `child` was started by a process while the session had that
@@ -361,8 +418,21 @@ pub struct Done {
     /// Why it was left alone, if it is protected: the category, for the
     /// pass summary.
     pub protected: Option<&'static str>,
-    /// It inherited Below Normal and was put back to Normal.
-    pub put_back: bool,
+    /// For a heir that was not to be lowered: what putting it back found.
+    pub put_back: Option<PutBack>,
+}
+
+/// What putting back a heir found (ADR-033).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutBack {
+    /// It was at Below Normal, was recorded, and is at Normal again.
+    Restored,
+    /// It was recorded, and putting it back failed. Stop tries again.
+    Failed,
+    /// It is not at a priority it inherited from the session, or it has ended.
+    NothingToDo,
+    /// It could not be recorded, or its priority cannot be set.
+    CannotSet,
 }
 
 /// Applies both actions to one candidate, if the classifier leaves it
@@ -389,7 +459,9 @@ pub fn apply(
         _ => None,
     };
     if checked.is_err() || candidate.in_use {
-        let put_back = candidate.heir && put_back(journal, session_id, process, restorers);
+        let put_back = candidate
+            .heir
+            .then(|| put_back(journal, session_id, process, restorers));
         return Done {
             outcomes: Vec::new(),
             protected,
@@ -401,7 +473,7 @@ pub fn apply(
     } else {
         log_info!("background policy: throttling {name} ({pid})");
     }
-    let outcomes = Action::ALL
+    let outcomes: Vec<(Action, ApplyOutcome)> = Action::ALL
         .iter()
         .map(|&action| {
             let outcome = match action {
@@ -416,10 +488,16 @@ pub fn apply(
             (action, outcome)
         })
         .collect();
+    // A heir whose priority was left as it was, because it was set on
+    // purpose, has nothing to put back later.
+    let left_as_set = candidate.heir
+        && outcomes.iter().any(|(action, outcome)| {
+            *action == LowerPriority && matches!(outcome, ApplyOutcome::Skipped(_))
+        });
     Done {
         outcomes,
         protected: None,
-        put_back: false,
+        put_back: left_as_set.then_some(PutBack::NothingToDo),
     }
 }
 
@@ -444,45 +522,116 @@ fn adopt(
     }
 }
 
-/// Puts a protected or in-use heir back to Normal, if it inherited Below
-/// Normal: recorded first, then restored. True if it was put back.
-fn put_back(
+/// Puts a heir that is not to be throttled back to Normal, if it inherited
+/// Below Normal: recorded first, then restored. For one that is protected or
+/// in use, or when no more processes may be throttled.
+pub fn put_back(
     journal: &mut Journal,
     session_id: u64,
     process: &ProcessInfo,
     restorers: &[&dyn Restorer],
-) -> bool {
+) -> PutBack {
+    let record = match record_inherited(journal, session_id, process) {
+        Ok(record) => record,
+        Err(found) => return found,
+    };
     let name = process.file_name();
     let pid = process.key.pid;
-    if !process.key.create_time_known() {
-        return false;
-    }
-    let target = process_target::Target {
-        pid,
-        create_time: process.key.create_time,
-    };
-    // Nothing is recorded that could not be put back.
-    if !priority::can_set(&target) {
-        return false;
-    }
-    let ApplyOutcome::Applied { record } = priority::adopt_inherited(journal, session_id, &target)
-    else {
-        return false;
-    };
     let summary = journal.restore(&[record], restorers);
     if summary.restored == 1 {
         log_info!(
             "background policy: {name} ({pid}) inherited Below Normal from a throttled \
              program; put back to Normal"
         );
-        true
+        PutBack::Restored
     } else {
         log_warn!(
             "background policy: {name} ({pid}) inherited Below Normal from a throttled \
              program; putting it back failed, Stop tries again"
         );
-        false
+        PutBack::Failed
     }
+}
+
+/// Records `process` as at Below Normal by inheritance, if it is and its
+/// priority can be set. `Err` says why there is no record.
+fn record_inherited(
+    journal: &mut Journal,
+    session_id: u64,
+    process: &ProcessInfo,
+) -> Result<u64, PutBack> {
+    if !process.key.create_time_known() {
+        return Err(PutBack::CannotSet);
+    }
+    let target = process_target::Target {
+        pid: process.key.pid,
+        create_time: process.key.create_time,
+    };
+    // Nothing is recorded that could not be put back.
+    if !priority::can_set(&target) {
+        return Err(PutBack::CannotSet);
+    }
+    match priority::adopt_inherited(journal, session_id, &target) {
+        ApplyOutcome::Applied { record } => Ok(record),
+        ApplyOutcome::Skipped(_) => Err(PutBack::NothingToDo),
+        ApplyOutcome::Failed { error, .. } | ApplyOutcome::NeedsRestore { error, .. } => {
+            log_warn!(
+                "background policy: {} ({}) could not be recorded: {}",
+                process.file_name(),
+                process.key.pid,
+                error.detail
+            );
+            Err(PutBack::CannotSet)
+        }
+    }
+}
+
+/// Puts back to Normal every process in `tracker` that inherited Below
+/// Normal from one the session lowered and that no pass has recorded
+/// (ADR-033), whatever its age: Stop restores only what the journal lists.
+/// Protected programs are included, as this only undoes the session's own
+/// change. Each is recorded first, and all are restored together. What could
+/// not be put back stays in the journal for Restore.
+pub fn put_back_heirs(
+    journal: &mut Journal,
+    session_id: u64,
+    tracker: &ProcessTracker,
+    lowered: &mut Lowered,
+    restorers: &[&dyn Restorer],
+) -> RestoreSummary {
+    // Oldest first, so what a heir started is found after the heir.
+    let mut processes: Vec<&ProcessInfo> = tracker.iter().collect();
+    processes.sort_unstable_by_key(|p| p.key.create_time);
+    let mut records = Vec::new();
+    let mut found = Vec::new();
+    for process in processes {
+        let key = process.key;
+        if lowered.handled(key) || !lowered.is_heir(process, tracker) {
+            continue;
+        }
+        match record_inherited(journal, session_id, process) {
+            Ok(record) => {
+                log_info!(
+                    "background policy: {} ({}) inherited Below Normal from a throttled \
+                     program; putting it back",
+                    process.file_name(),
+                    key.pid
+                );
+                lowered.add(key, key.create_time);
+                records.push(record);
+                found.push(key);
+            }
+            Err(why) => lowered.settle(key, why, filetime_now()),
+        }
+    }
+    let summary = journal.restore(&records, restorers);
+    // One that could not be put back stays lowered.
+    let still = priority::unrestored(journal);
+    let at = filetime_now();
+    for key in found.into_iter().filter(|key| !still.contains(key)) {
+        lowered.end(key, at);
+    }
+    summary
 }
 
 /// Protected processes a pass left alone, by category, for one log line
@@ -625,12 +774,13 @@ impl Results {
 mod tests {
     use super::*;
     use crate::journal::NewRecord;
-    use crate::process_target::testing::{Sleeper, temp_dir, with_context};
+    use crate::process_target::testing::{Family, Sleeper, temp_dir, with_context};
     use game_detection::sys;
     use optimizer_core::protocol::ModuleOutcome;
     use process_engine::AudioState;
     use windows::Win32::System::Threading::{
-        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, NORMAL_PRIORITY_CLASS, SetPriorityClass,
+        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+        SetPriorityClass,
     };
 
     fn restorers() -> Vec<Box<dyn Restorer>> {
@@ -816,7 +966,7 @@ mod tests {
             apply(&mut journal, 1, &c, &facts, &ctx, &refs(&restorers))
         });
         assert!(done.outcomes.is_empty(), "{done:?}");
-        assert!(done.protected.is_some() && !done.put_back);
+        assert!(done.protected.is_some() && done.put_back.is_none());
         assert_eq!(journal.incomplete().count(), 0);
         let mut count = ProtectedCount::default();
         count.add("Windows component");
@@ -1015,9 +1165,75 @@ mod tests {
         };
         let facts = process_engine::probe(&c.process);
         let done = with_context(|ctx| apply(&mut journal, 1, &c, &facts, ctx, &refs(&restorers)));
-        assert!(done.outcomes.is_empty() && done.put_back, "{done:?}");
+        assert!(done.outcomes.is_empty(), "{done:?}");
+        assert_eq!(done.put_back, Some(PutBack::Restored));
         assert_eq!(priority_of(&sleeper), NORMAL_PRIORITY_CLASS.0);
         assert_eq!(journal.incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stop_finds_the_heirs_no_pass_reached_and_nothing_else() {
+        // At Below Normal before the parent was lowered: not from the session.
+        let before = Sleeper::start("bg-stop-before");
+        inherit(&before);
+        std::thread::sleep(Duration::from_millis(100));
+        // The test process stands for the program the session lowered.
+        let own = own_process();
+        let mut lowered = Lowered::default();
+        lowered.add(own.key, filetime_now());
+        std::thread::sleep(Duration::from_millis(100));
+        // Too young for a pass, one that did not inherit, and one at a
+        // priority this product never sets.
+        let young = Sleeper::start("bg-stop-young");
+        inherit(&young);
+        let normal = Sleeper::start("bg-stop-normal");
+        let idle = Sleeper::start("bg-stop-idle");
+        // SAFETY: std's child handle has full access.
+        unsafe { SetPriorityClass(idle.handle(), IDLE_PRIORITY_CLASS) }.unwrap();
+        let mut tracker = ProcessTracker::new();
+        for sleeper in [&before, &young, &normal, &idle] {
+            tracker.apply_start(sleeper.info());
+        }
+        let dir = temp_dir("bg-stop-heirs");
+        let mut journal = Journal::open(Some(&dir));
+        let restorers = restorers();
+
+        let summary = put_back_heirs(&mut journal, 1, &tracker, &mut lowered, &refs(&restorers));
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
+        assert_eq!(priority_of(&young), NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(priority_of(&before), BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(priority_of(&normal), NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(priority_of(&idle), IDLE_PRIORITY_CLASS.0);
+        assert_eq!(journal.records().len(), 1);
+
+        // Each is looked at once: Below Normal set afterwards is not ours.
+        inherit(&young);
+        inherit(&normal);
+        let again = put_back_heirs(&mut journal, 1, &tracker, &mut lowered, &refs(&restorers));
+        assert_eq!(again, RestoreSummary::default());
+        assert_eq!(priority_of(&young), BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(priority_of(&normal), BELOW_NORMAL_PRIORITY_CLASS.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_heir_started_is_put_back_too() {
+        // cmd at Below Normal, and the program it started, which inherited it.
+        let family = Family::start("bg-chain");
+        let own = own_process();
+        let mut lowered = Lowered::default();
+        lowered.add(own.key, own.key.create_time);
+        let mut tracker = ProcessTracker::new();
+        tracker.apply_start(family.parent());
+        tracker.apply_start(family.child());
+        let dir = temp_dir("bg-chain");
+        let mut journal = Journal::open(Some(&dir));
+        let restorers = restorers();
+        assert_eq!(family.child_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+        let summary = put_back_heirs(&mut journal, 1, &tracker, &mut lowered, &refs(&restorers));
+        assert_eq!((summary.restored, summary.remaining), (2, 0));
+        assert_eq!(family.child_class(), NORMAL_PRIORITY_CLASS.0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

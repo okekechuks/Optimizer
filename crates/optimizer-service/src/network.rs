@@ -18,10 +18,11 @@
 //! after it exits too, so a restart does not get it through.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io;
 
-use game_detection::{ProcessInfo, ProcessKey, ProcessTracker, ProfileSet};
+use game_detection::{ProcessInfo, ProcessKey, ProcessTracker, ProfileSet, sys};
 use network_engine::session::{NetworkSession, Problem, Release};
-use network_engine::wfp::{Action, Condition, FilterSpec, Layer};
+use network_engine::wfp::{self, Action, Condition, FilterSpec, Layer};
 use optimizer_core::protocol::{
     MAX_NETWORK_NAMES, ModuleId, ModuleReport, NetworkPreview, NetworkStatus,
 };
@@ -34,12 +35,14 @@ use crate::log::{log_info, log_warn};
 /// What blocks one program file. [`Wfp`] in the service, a fake in tests.
 pub trait Rules {
     /// One rule, as needed to remove it again.
-    type Rule;
+    type Rule: PartialEq;
     /// Blocks connections out of the PC by the program file at `image`, a
     /// native path. All or nothing.
     fn block(&mut self, image: &str) -> Result<Vec<Self::Rule>, String>;
     /// Removes rules that [`block`](Self::block) added.
     fn unblock(&mut self, rules: &[Self::Rule]) -> Result<(), String>;
+    /// The rules of this product that Windows lists now.
+    fn listed(&mut self) -> Result<Vec<Self::Rule>, Problem>;
     /// Removes every rule and closes, then says what Windows still lists.
     fn release(&mut self) -> Release;
 }
@@ -53,6 +56,10 @@ impl<T: Rules + ?Sized> Rules for Box<T> {
 
     fn unblock(&mut self, rules: &[Self::Rule]) -> Result<(), String> {
         (**self).unblock(rules)
+    }
+
+    fn listed(&mut self) -> Result<Vec<Self::Rule>, Problem> {
+        (**self).listed()
     }
 
     fn release(&mut self) -> Release {
@@ -119,6 +126,13 @@ impl Rules for Wfp {
         engine.delete_filters(rules).map_err(|e| e.to_string())
     }
 
+    /// Asked through a new look at Windows, not through this session: after
+    /// the Base Filtering Engine restarts, the session's handle is dead.
+    fn listed(&mut self) -> Result<Vec<GUID>, Problem> {
+        let inventory = wfp::inventory().map_err(|e| Problem::from(&e))?;
+        Ok(inventory.filters.into_iter().map(|f| f.key).collect())
+    }
+
     fn release(&mut self) -> Release {
         self.session.stop()
     }
@@ -130,6 +144,9 @@ struct Blocked<T> {
     name: String,
     rules: Vec<T>,
 }
+
+/// Lists the processes running now: [`sys::snapshot`] in the service.
+type Look = Box<dyn Fn() -> io::Result<Vec<ProcessInfo>> + Send>;
 
 /// The network block of one session.
 pub struct Blocker<R: Rules> {
@@ -145,8 +162,14 @@ pub struct Blocker<R: Rules> {
     failed: BTreeMap<String, String>,
     /// Program files the last plan kept online.
     kept: u32,
-    /// What the system said about each process, read once.
+    /// What the system said about each process, read once, or a second time
+    /// if it could not be read.
     facts: HashMap<ProcessKey, Facts>,
+    /// The processes that kept a blocked file online on the last pass only
+    /// because they could not be read.
+    unsure: HashSet<ProcessKey>,
+    /// Asked before such a process lifts a block: the tracker can be behind.
+    look: Look,
     /// The user released the network (GO-046), or the rules were given up.
     released: bool,
     /// What the plan blocks (ADR-041).
@@ -164,6 +187,8 @@ impl<R: Rules> Blocker<R> {
             failed: BTreeMap::new(),
             kept: 0,
             facts: HashMap::new(),
+            unsure: HashSet::new(),
+            look: Box::new(sys::snapshot),
             released: false,
             scope,
         }
@@ -177,8 +202,9 @@ impl<R: Rules> Blocker<R> {
     /// Brings the rules in line with the processes running now: blocks the
     /// files the plan blocks that are not blocked yet, and lifts the block
     /// of files it now keeps online. `probe` reads a process's facts
-    /// (`process_engine::probe`); each process is probed once. Returns
-    /// whether anything the status shows changed.
+    /// (`process_engine::probe`); each process is probed once, and once more
+    /// if it could not be read while its file is blocked. Returns whether
+    /// anything the status shows changed.
     pub fn update(
         &mut self,
         session_id: u64,
@@ -190,7 +216,10 @@ impl<R: Rules> Blocker<R> {
             return false;
         }
         let running: HashSet<ProcessKey> = tracker.iter().map(|p| p.key).collect();
-        self.facts.retain(|key, _| running.contains(key));
+        let unsure_before = std::mem::take(&mut self.unsure);
+        // A process that could not be read is read again: it may be now.
+        self.facts
+            .retain(|key, _| running.contains(key) && !unsure_before.contains(key));
         let plan = {
             let ctx = context(profiles, tracker, self.own_pid, self.user_session);
             let facts = &mut self.facts;
@@ -209,8 +238,9 @@ impl<R: Rules> Blocker<R> {
             )
         };
         let before = (self.blocked.len(), self.failed.len(), self.kept);
-        self.kept = count(plan.kept());
         let mut newly = Vec::new();
+        // The processes running now, listed only if a lift asks for them.
+        let mut now = None;
         for file in plan.files() {
             let key = file.image.to_lowercase();
             match &file.keep {
@@ -237,8 +267,31 @@ impl<R: Rules> Blocker<R> {
                     }
                 }
                 Some(why) if self.blocked.contains_key(&key) => {
-                    log_info!("session {session_id}: network: {why}; lifting its block");
-                    self.lift(session_id, &key);
+                    // A process that exited while it was inspected cannot be
+                    // read either, and its exit can reach the tracker later
+                    // than the next pass. So an unread process lifts a block
+                    // only if it was unread on the pass before too and a
+                    // fresh list of the processes still has it.
+                    let lift = file.certain
+                        || file.unsure.iter().any(|k| {
+                            unsure_before.contains(k)
+                                && tracker.get_by_pid(k.pid).is_some_and(|known| {
+                                    known.key == *k
+                                        && now
+                                            .get_or_insert_with(|| self.look_now(session_id))
+                                            .iter()
+                                            .any(|p| p.same_instance(known))
+                                })
+                        });
+                    if lift {
+                        log_info!(
+                            "session {session_id}: network: {}: {why}; lifting its block",
+                            file.name
+                        );
+                        self.lift(session_id, &key);
+                    } else {
+                        self.unsure.extend(file.unsure.iter().copied());
+                    }
                 }
                 Some(_) => {
                     self.failed.remove(&key);
@@ -246,6 +299,11 @@ impl<R: Rules> Blocker<R> {
                 None => {}
             }
         }
+        // A file whose lift is put off counts as blocked only.
+        self.kept = count(
+            plan.kept()
+                .filter(|f| !self.blocked.contains_key(&f.image.to_lowercase())),
+        );
         if !newly.is_empty() {
             newly.sort();
             newly.dedup();
@@ -256,6 +314,15 @@ impl<R: Rules> Blocker<R> {
             );
         }
         before != (self.blocked.len(), self.failed.len(), self.kept)
+    }
+
+    /// The processes running now; none if the list cannot be read, so that
+    /// nothing is lifted on its word.
+    fn look_now(&self, session_id: u64) -> Vec<ProcessInfo> {
+        (self.look)().unwrap_or_else(|err| {
+            log_warn!("session {session_id}: network: reading the process list failed: {err}");
+            Vec::new()
+        })
     }
 
     /// Blocks program files that are not running yet, such as an updater a
@@ -348,6 +415,26 @@ impl<R: Rules> Blocker<R> {
             );
         }
         Ok(added || lifted > 0)
+    }
+
+    /// Whether Windows no longer lists every rule of the block. Rules can end
+    /// without a word: a restart of the Base Filtering Engine removes them
+    /// all. False when they are all listed, or there is none to look for.
+    /// `Err` when Windows could not be asked, which says nothing either way.
+    pub fn rules_lost(&mut self) -> Result<bool, Problem> {
+        if self.released || self.blocked.is_empty() {
+            return Ok(false);
+        }
+        match self.rules.listed() {
+            Ok(listed) => Ok(self
+                .blocked
+                .values()
+                .flat_map(|b| &b.rules)
+                .any(|rule| !listed.contains(rule))),
+            // Without the engine nothing is filtered.
+            Err(Problem::EngineNotRunning) => Ok(true),
+            Err(problem) => Err(problem),
+        }
     }
 
     /// Removes every rule now and blocks nothing more in this session
@@ -542,6 +629,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     const BRAVE: &str = r"\Device\HarddiskVolume3\Program Files\Brave\brave.exe";
     const CODE: &str = r"\Device\HarddiskVolume3\Users\me\AppData\Local\Programs\Code\Code.exe";
@@ -561,6 +649,10 @@ mod tests {
         /// Lifting fails.
         stuck: bool,
         next: u32,
+        /// Rules Windows no longer lists.
+        gone: Vec<u32>,
+        /// Listing fails with this.
+        unlisted: Option<Problem>,
     }
 
     #[derive(Clone, Default)]
@@ -586,6 +678,16 @@ mod tests {
             }
             log.lifted.extend_from_slice(rules);
             Ok(())
+        }
+
+        fn listed(&mut self) -> Result<Vec<u32>, Problem> {
+            let log = self.0.borrow();
+            if let Some(problem) = &log.unlisted {
+                return Err(problem.clone());
+            }
+            Ok((1..=log.next)
+                .filter(|r| !log.lifted.contains(r) && !log.gone.contains(r))
+                .collect())
         }
 
         fn release(&mut self) -> Release {
@@ -713,6 +815,72 @@ mod tests {
         assert_eq!(fake.0.borrow().lifted, [1, 2]);
     }
 
+    /// What a fresh list of the processes gives in a test.
+    fn looks(b: &mut Blocker<Fake>) -> Arc<Mutex<Vec<ProcessInfo>>> {
+        let present = Arc::new(Mutex::new(Vec::new()));
+        let list = present.clone();
+        b.look = Box::new(move || Ok(list.lock().unwrap().clone()));
+        present
+    }
+
+    fn unread_11(p: &ProcessInfo) -> Facts {
+        if p.key.pid == 11 {
+            Facts::default()
+        } else {
+            Facts::ordinary()
+        }
+    }
+
+    #[test]
+    fn a_copy_that_exits_while_it_is_read_lifts_no_block() {
+        let (mut b, fake) = blocker(&[]);
+        let present = looks(&mut b);
+        let one = tracker(&[app(10, BRAVE)]);
+        let both = tracker(&[app(10, BRAVE), app(11, BRAVE)]);
+        b.update(1, &one, &profiles(), unread_11);
+        // A short-lived copy that cannot be read, gone by the next pass.
+        b.update(1, &both, &profiles(), unread_11);
+        b.update(1, &one, &profiles(), unread_11);
+        // One whose exit has not reached the tracker: a fresh list of the
+        // processes no longer has it.
+        *present.lock().unwrap() = vec![app(10, BRAVE)];
+        b.update(1, &both, &profiles(), unread_11);
+        b.update(1, &both, &profiles(), unread_11);
+        b.update(1, &both, &profiles(), unread_11);
+        assert!(fake.0.borrow().lifted.is_empty());
+        assert_eq!(b.status().blocked, ["brave.exe"]);
+        // While the lift is put off the file is not counted as kept too.
+        let report = b.report();
+        assert_eq!((report.changed, report.skipped), (1, 0));
+    }
+
+    #[test]
+    fn a_process_that_stays_unread_keeps_its_file_online() {
+        let (mut b, fake) = blocker(&[]);
+        let present = looks(&mut b);
+        let both = [app(10, BRAVE), app(11, BRAVE)];
+        *present.lock().unwrap() = both.to_vec();
+        b.update(1, &tracker(&both[..1]), &profiles(), unread_11);
+        b.update(1, &tracker(&both), &profiles(), unread_11);
+        assert!(fake.0.borrow().lifted.is_empty());
+        b.update(1, &tracker(&both), &profiles(), unread_11);
+        assert_eq!(fake.0.borrow().lifted, [1, 2]);
+        assert!(b.status().blocked.is_empty());
+    }
+
+    #[test]
+    fn a_process_that_is_read_the_second_time_leaves_the_block() {
+        let (mut b, fake) = blocker(&[]);
+        let present = looks(&mut b);
+        let both = [app(10, BRAVE), app(11, BRAVE)];
+        *present.lock().unwrap() = both.to_vec();
+        b.update(1, &tracker(&both[..1]), &profiles(), unread_11);
+        b.update(1, &tracker(&both), &profiles(), unread_11);
+        b.update(1, &tracker(&both), &profiles(), ordinary);
+        assert!(fake.0.borrow().lifted.is_empty());
+        assert_eq!(b.status().blocked, ["brave.exe"]);
+    }
+
     #[test]
     fn the_keep_online_list_is_honoured_at_start_and_during_the_session() {
         let (mut b, fake) = blocker(&["code.exe"]);
@@ -760,6 +928,39 @@ mod tests {
         assert_eq!(fake.0.borrow().blocked, [CODE]);
         let report = b.report();
         assert_eq!((report.changed, report.failed), (1, 1));
+    }
+
+    #[test]
+    fn rules_windows_no_longer_lists_are_found() {
+        let (mut b, fake) = blocker(&[]);
+        // Nothing to look for yet, so Windows is not asked.
+        fake.0.borrow_mut().unlisted = Some(Problem::AccessDenied);
+        assert_eq!(b.rules_lost(), Ok(false));
+        fake.0.borrow_mut().unlisted = None;
+        b.update(
+            1,
+            &tracker(&[app(10, BRAVE), app(11, CODE)]),
+            &profiles(),
+            ordinary,
+        );
+        assert_eq!(b.rules_lost(), Ok(false));
+        // A lifted rule is not looked for.
+        b.keep_online(1, "code.exe").unwrap();
+        assert_eq!(b.rules_lost(), Ok(false));
+        // One of a program's two rules is enough.
+        let one = b.blocked.values().next().unwrap().rules[1];
+        fake.0.borrow_mut().gone.push(one);
+        assert_eq!(b.rules_lost(), Ok(true));
+        fake.0.borrow_mut().gone.clear();
+        // Not being able to ask says nothing, unless the engine is not
+        // running: then nothing is filtered.
+        fake.0.borrow_mut().unlisted = Some(Problem::AccessDenied);
+        assert_eq!(b.rules_lost(), Err(Problem::AccessDenied));
+        fake.0.borrow_mut().unlisted = Some(Problem::EngineNotRunning);
+        assert_eq!(b.rules_lost(), Ok(true));
+        // A released block has no rules to lose.
+        b.release(1);
+        assert_eq!(b.rules_lost(), Ok(false));
     }
 
     #[test]

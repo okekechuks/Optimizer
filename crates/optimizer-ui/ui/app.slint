@@ -183,26 +183,30 @@ component OptionToggle inherits Rectangle {
     // While a session runs the options it started with stay as they are:
     // the switch cannot be changed until the session has stopped.
     in property <bool> locked;
-    // A switch the service does not apply yet (ADR-042): shown off, locked,
+    // A switch this version does not apply (ADR-042): shown off, locked,
     // and marked so it does not pretend to work (ADR-011).
     in property <bool> unavailable;
     // A short second line under the title, for a condition that does not
     // fit on the title's line.
     in property <string> note;
     property <bool> fixed: root.locked || root.unavailable;
-    property <string> second-line: root.unavailable ? "Under review, not available" : root.note;
+    property <string> second-line: root.unavailable ? "Not available in this version" : root.note;
     callback toggled(bool);
 
-    height: root.second-line != "" ? 32px : 30px;
+    // A title too long for one line wraps and makes the row taller.
+    min-height: root.second-line != "" ? 32px : 30px;
     opacity: root.fixed ? 0.5 : 1.0;
 
     HorizontalLayout {
-        alignment: space-between;
+        // So a wrapped title does not run into the switch.
+        spacing: 8px;
         VerticalLayout {
             alignment: center;
+            horizontal-stretch: 1;
             Text {
                 text: root.title;
                 font-size: 12px;
+                wrap: word-wrap;
                 color: root.text-main;
             }
             if root.second-line != "" : Text {
@@ -335,7 +339,8 @@ export component MainWindow inherits Window {
     in property <bool> os-dark-mode: true;
     in-out property <bool> launch-on-startup: false;
     in property <string> settings-error: "";
-    // True while the window is shown; telemetry sampling only runs then.
+    // True while the window is shown; telemetry sampling only runs then, and
+    // not while the window is minimised.
     in property <bool> window-shown: false;
 
     // Game list (owned by the service; changed only through its commands)
@@ -367,10 +372,11 @@ export component MainWindow inherits Window {
     // Individual optimisation toggles. bg-ecoqos-apps (ADR-024),
     // hw-high-perf-power (ADR-025), net-isolate-game (ADR-031) and
     // bg-pause-updates (ADR-041, on at the owner's request) are sent
-    // with Start. The other switches on the screen are not applied by the
-    // service, so they have no property: they are shown off, locked and
-    // marked "Under review, not available" until their reviews are decided
-    // (ADR-042).
+    // with Start. The other switches on the screen (Wi-Fi maximum
+    // performance, High-Performance GPU and hard disk spin) are not applied
+    // by the service, so they have no property: they are shown off, locked
+    // and marked "Not available in this version". A switch whose review
+    // ended in no-go is not on the screen (ADR-026, ADR-042).
     in-out property <bool> net-isolate-game: false;
 
     in-out property <bool> bg-pause-updates: true;
@@ -442,10 +448,18 @@ export component MainWindow inherits Window {
     init => { Palette.color-scheme = root.is-dark ? ColorScheme.dark : ColorScheme.light; }
     changed is-dark => { Palette.color-scheme = root.is-dark ? ColorScheme.dark : ColorScheme.light; }
 
-    // Telemetry sampling: stops entirely while the window is hidden.
+    // Telemetry sampling: stops entirely while the window is hidden or
+    // minimised.
+    property <bool> sampling: root.window-shown && !root.minimized;
+    // Back from minimised: refresh now rather than at the next tick.
+    changed sampling => {
+        if (root.sampling) {
+            root.sample-telemetry();
+        }
+    }
     Timer {
         interval: 2s;
-        running: root.window-shown;
+        running: root.sampling;
         triggered => { root.sample-telemetry(); }
     }
 
@@ -744,7 +758,7 @@ export component MainWindow inherits Window {
                             locked: root.options-locked;
                         }
                         if root.net-isolate-game && !root.options-locked : Text {
-                            text: "Cuts the internet of every program except your games, launchers, voice chat and Windows. Your browser and other apps go offline too. You see the list before Start.";
+                            text: "Cuts the internet of your other programs and of app updaters. Your browser goes offline too. Games, launchers, anti-cheat, security software, Discord, TeamSpeak, Mumble and Windows otherwise keep it. You see the list before Start.";
                             font-size: 11px;
                             wrap: word-wrap;
                             color: root.attention-amber;
@@ -780,16 +794,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         OptionToggle {
-                            title: "Disable Nagle packet delay";
-                            checked: false;
-                            unavailable: true;
-                            text-main: root.text-primary;
-                            text-muted: root.text-secondary;
-                            accent: root.accent-primary;
-                            track-off: root.border-subtle;
-                        }
-                        OptionToggle {
-                            title: "Adapter peak power mode";
+                            title: "Wi-Fi max performance while plugged in";
                             checked: false;
                             unavailable: true;
                             text-main: root.text-primary;
@@ -824,7 +829,7 @@ export component MainWindow inherits Window {
                             locked: root.options-locked;
                         }
                         if root.bg-pause-updates && !root.options-locked : Text {
-                            text: "Pauses Windows Update and cuts app updaters off the internet until Stop. Security updates wait too.";
+                            text: "Pauses Windows Update and cuts app updaters off the internet until Stop. Security updates wait too. Microsoft Store app updates are not held.";
                             font-size: 11px;
                             wrap: word-wrap;
                             color: root.text-secondary;
@@ -836,15 +841,6 @@ export component MainWindow inherits Window {
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
                             locked: root.options-locked;
-                        }
-                        OptionToggle {
-                            title: "Purge standby RAM on start";
-                            checked: false;
-                            unavailable: true;
-                            text-main: root.text-primary;
-                            text-muted: root.text-secondary;
-                            accent: root.accent-primary;
-                            track-off: root.border-subtle;
                         }
                     }
                 }
@@ -875,15 +871,6 @@ export component MainWindow inherits Window {
                             locked: root.options-locked;
                         }
                         OptionToggle {
-                            title: "Ultimate Performance CPU plan";
-                            checked: false;
-                            unavailable: true;
-                            text-main: root.text-primary;
-                            text-muted: root.text-secondary;
-                            accent: root.accent-primary;
-                            track-off: root.border-subtle;
-                        }
-                        OptionToggle {
                             title: "Force High-Performance GPU";
                             checked: false;
                             unavailable: true;
@@ -893,7 +880,7 @@ export component MainWindow inherits Window {
                             track-off: root.border-subtle;
                         }
                         OptionToggle {
-                            title: "Disable SSD/HDD sleep states";
+                            title: "Keep hard disks spinning during play";
                             checked: false;
                             unavailable: true;
                             text-main: root.text-primary;
@@ -1264,7 +1251,7 @@ export component MainWindow inherits Window {
                 }
                 Text {
                     text: root.panel-before-start
-                        ? "Your games, launchers, voice chat, Windows and security software keep their access (" + root.net-preview-kept + " program files). Select Keep online for any program you need: it is saved for next time."
+                        ? "Your games, launchers, Discord, TeamSpeak, Mumble, Windows and security software keep their access (" + root.net-preview-kept + " program files). Select Keep online for any program you need: it is saved for next time."
                         : "Select Keep online to give a program its internet back for the rest of the session. It is saved for next time.";
                     font-size: 12px;
                     wrap: word-wrap;

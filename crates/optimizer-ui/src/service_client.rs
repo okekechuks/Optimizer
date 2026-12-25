@@ -571,9 +571,48 @@ fn ui_state(state: CoreState) -> SessionState {
     }
 }
 
+/// Said when the session's network block ended without being asked to. It
+/// may have been the whole block or only the updaters' (ADR-041).
+const BLOCK_ENDED: &str = "The network block ended: Windows no longer holds its rules.";
+/// The same when a rule may be left, so it cannot be said that none is held.
+const BLOCK_ENDED_LEFT: &str = "The network block ended.";
+
+/// What the other modules did, for a session whose network block has ended:
+/// the network module's counts no longer say what is so. Empty when they
+/// changed nothing and nothing failed, as "nothing needed changing" would not
+/// be true of such a session.
+fn without_network(modules: &[ModuleReport], watching: bool) -> String {
+    let others: Vec<ModuleReport> = modules
+        .iter()
+        .filter(|m| m.module != ModuleId::NetworkBlocklist)
+        .cloned()
+        .collect();
+    if others.iter().any(|m| m.changed > 0 || m.failed > 0) {
+        modules_text(&others, watching)
+    } else {
+        String::new()
+    }
+}
+
+/// The verdict shown for a session, for the title and colour. A session whose
+/// network block has ended is never a full success.
+fn shown_verdict(status: &ServiceStatus) -> ReportVerdict {
+    let verdict = session_verdict(&status.modules);
+    if verdict == ReportVerdict::Full && status.issues.contains(&ServiceIssue::NetworkRulesLost) {
+        ReportVerdict::Partial
+    } else {
+        verdict
+    }
+}
+
 pub fn status_text(status: &ServiceStatus) -> String {
     let watching = !status.issues.contains(&ServiceIssue::DetectionUnavailable);
-    let applied = modules_text(&status.modules, watching);
+    let block_ended = status.issues.contains(&ServiceIssue::NetworkRulesLost);
+    let applied = if block_ended {
+        without_network(&status.modules, watching)
+    } else {
+        modules_text(&status.modules, watching)
+    };
     // After a Stop the modules are gone, so what was put back comes from the
     // restore report (GO-065).
     let restore = status.restore.as_ref().map(restore_text);
@@ -611,11 +650,17 @@ pub fn status_text(status: &ServiceStatus) -> String {
         }
         CoreState::AttentionRequired => needs_restore.as_str(),
     };
-    let rules_left = if status.issues.contains(&ServiceIssue::NetworkRulesLeft) {
-        " Windows may still hold a network rule of Game Optimizer, so a program may stay offline. Restarting the PC removes it."
+    let (rules_left, ended) = if status.issues.contains(&ServiceIssue::NetworkRulesLeft) {
+        (
+            " Windows may still hold a network rule of Game Optimizer, so a program may stay offline. Restarting the PC removes it.",
+            BLOCK_ENDED_LEFT,
+        )
     } else {
-        ""
+        ("", BLOCK_ENDED)
     };
+    if status.state == CoreState::AttentionRequired && block_ended {
+        return format!("{ended} {base}{rules_left}");
+    }
     if status.state != CoreState::Active {
         return format!("{base}{rules_left}");
     }
@@ -629,11 +674,26 @@ pub fn status_text(status: &ServiceStatus) -> String {
         None => format!("Session active. {base}"),
     };
     if status.issues.contains(&ServiceIssue::DetectionUnavailable) {
+        // Nothing follows new processes then, so what is blocked stays blocked
+        // and nothing is added to it.
+        let cut = status
+            .modules
+            .iter()
+            .any(|m| m.module == ModuleId::NetworkBlocklist && m.changed > 0);
+        if cut && !block_ended {
+            text.push_str(" No further programs will be cut off.");
+        }
         text.push_str(
             " Game detection is unavailable, so settings will not be restored automatically when the game closes.",
         );
     }
     text.push_str(rules_left);
+    if block_ended {
+        // First, as a text too long for the home card loses its end. With no
+        // other module to report, the text above can hold a double space.
+        text = format!("{ended} Stop and Start again to block. {}", text.trim_end())
+            .replace("  ", " ");
+    }
     text
 }
 
@@ -689,7 +749,7 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     let following = follows_game(status.state);
     crate::foreground::watch_for(status.session_id.filter(|_| following));
     ui.set_status_detail(status_text(status).into());
-    ui.set_report_verdict(session_verdict(&status.modules));
+    ui.set_report_verdict(shown_verdict(status));
     apply_network_status(ui, status.network.as_ref());
     match games_problem(&status.issues) {
         Some(problem) => {
@@ -827,6 +887,20 @@ mod tests {
         let text = status_text(&s);
         assert!(text.contains("No background apps were throttled."));
         assert!(!text.contains("throttled then"), "{text}");
+        assert!(!text.contains("No further programs"), "{text}");
+        let throttle_only = s.modules.clone();
+        s.modules = vec![ModuleReport::from_counts(
+            ModuleId::NetworkBlocklist,
+            3,
+            0,
+            0,
+        )];
+        let text = status_text(&s);
+        assert!(
+            text.contains("No further programs will be cut off."),
+            "{text}"
+        );
+        s.modules = throttle_only;
         s.issues.clear();
         s.modules = vec![
             report(ModuleId::ProcessEcoqos, 2, 0, 0),
@@ -884,6 +958,39 @@ mod tests {
         let mut idle = status(CoreState::Idle, true);
         idle.issues = vec![ServiceIssue::NetworkRulesLeft];
         assert!(status_text(&idle).contains("Restarting the PC removes it."));
+    }
+
+    #[test]
+    fn a_block_that_ended_on_its_own_is_said_plainly() {
+        let mut s = status(CoreState::Active, true);
+        let report = ModuleReport::from_counts;
+        // As the service reports it: nothing is blocked any more.
+        s.modules = vec![report(ModuleId::NetworkBlocklist, 0, 140, 0)];
+        s.issues = vec![ServiceIssue::NetworkRulesLost];
+        assert_eq!(
+            status_text(&s),
+            "The network block ended: Windows no longer holds its rules. Stop and Start again to block. Session active."
+        );
+        assert_eq!(shown_verdict(&s), ReportVerdict::Partial);
+        // What else the session did is still said, and nothing of the block.
+        s.modules.push(report(ModuleId::WindowsUpdate, 1, 0, 0));
+        let text = status_text(&s);
+        assert!(
+            text.ends_with("Session active. Windows Update paused."),
+            "{text}"
+        );
+        // With a rule left behind, it is not said that Windows holds none.
+        s.modules.pop();
+        s.issues.push(ServiceIssue::NetworkRulesLeft);
+        let text = status_text(&s);
+        assert!(
+            text.starts_with(
+                "The network block ended. Stop and Start again to block. Session active. Windows may still hold"
+            ),
+            "{text}"
+        );
+        s.issues.clear();
+        assert_eq!(shown_verdict(&s), ReportVerdict::Full);
     }
 
     #[test]

@@ -38,7 +38,7 @@ param(
   [switch]$RunSession,
   [string]$AppPath = "$env:LOCALAPPDATA\cargo-target\booster\release\game-optimizer.exe",
   [string]$OutDir = (Join-Path $env:TEMP 'game-optimizer-overhead'),
-  [int]$ProtocolVersion = 10
+  [int]$ProtocolVersion = 11
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'GameOptimizerPipe.psm1') -Force

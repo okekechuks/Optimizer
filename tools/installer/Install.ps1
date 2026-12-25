@@ -65,7 +65,7 @@ function Get-SessionState {
     [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
   try {
     try { $pipe.Connect(2000) } catch { return $null }
-    $body = [Text.Encoding]::UTF8.GetBytes((@{ protocol_version = 10; request_id = 1; command = 'get_status' } | ConvertTo-Json -Compress))
+    $body = [Text.Encoding]::UTF8.GetBytes((@{ protocol_version = 11; request_id = 1; command = 'get_status' } | ConvertTo-Json -Compress))
     $pipe.Write([BitConverter]::GetBytes([uint32]$body.Length), 0, 4)
     $pipe.Write($body, 0, $body.Length)
     $deadline = (Get-Date).AddSeconds(5)

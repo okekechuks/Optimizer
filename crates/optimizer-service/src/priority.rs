@@ -15,9 +15,10 @@
 //! is in the journal before the new one is set, and it is restored by
 //! [`OperationRestorer`] like every other module's change.
 
+use std::collections::HashSet;
 use std::fmt;
 
-use game_detection::ProcessInfo;
+use game_detection::{ProcessInfo, ProcessKey};
 use optimizer_core::protocol::ModuleId;
 use process_engine::{Context, Facts};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
 };
 
-use crate::journal::Journal;
+use crate::journal::{Journal, Status};
 use crate::operation::{self, ApplyOutcome, OpError, Operation, Recorded};
 use crate::process_target::{self, Approved, Change, Target, last_error, open, win_error};
 
@@ -136,6 +137,40 @@ pub fn adopt_inherited(journal: &mut Journal, session_id: u64, target: &Target) 
     )
 }
 
+/// What `journal` still lists as lowered and still runs, and when each was
+/// recorded, in seconds since the Unix epoch: what a service that starts
+/// again knows of what the last one had lowered (ADR-033). The mark that a
+/// change was made is saved late (ADR-034), so a record that says only
+/// `Recorded` counts if its process is lowered now.
+///
+/// A process that has ended is left out, with whatever it started: when it
+/// ended is not known, and its process ID may since have been another's.
+pub fn lowered_since(journal: &Journal) -> Vec<(ProcessKey, u64)> {
+    journal
+        .incomplete()
+        .filter(|r| r.module.known() == Some(ModuleId::ProcessPriority))
+        .filter_map(|r| {
+            let target = serde_json::from_value::<Target>(r.target.clone()).ok()?;
+            // Fails for a process that has ended.
+            let now = ProcessPriority.read(&target).ok()?;
+            let lowered = r.status != Status::Recorded || now == LOWERED;
+            let key = ProcessKey::new(target.pid, target.create_time);
+            lowered.then_some((key, r.recorded_at))
+        })
+        .collect()
+}
+
+/// The processes whose priority change in `journal` is still to be restored,
+/// so is still in force as far as the service knows.
+pub fn unrestored(journal: &Journal) -> HashSet<ProcessKey> {
+    journal
+        .incomplete()
+        .filter(|r| r.module.known() == Some(ModuleId::ProcessPriority))
+        .filter_map(|r| serde_json::from_value::<Target>(r.target.clone()).ok())
+        .map(|t| ProcessKey::new(t.pid, t.create_time))
+        .collect()
+}
+
 /// Whether this service may set the priority of `target`, which is still
 /// the process it names. Asked before adopting a change that is put back at
 /// once, so nothing is recorded that cannot be restored.
@@ -207,7 +242,7 @@ mod tests {
     use crate::operation::{self, OperationRestorer};
     use crate::process_target::Refusal;
     use crate::process_target::testing::{Sleeper, temp_dir, with_context};
-    use game_detection::{ProcessKey, sys};
+    use game_detection::sys;
 
     fn class_of(sleeper: &Sleeper) -> u32 {
         // SAFETY: std's child handle has full access.

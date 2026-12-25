@@ -1158,20 +1158,41 @@ mod tests {
     /// Set in the child process of the identity test: the addresses to try.
     const CONNECT_TO: &str = "NETWORK_ENGINE_CONNECT_TO";
     const CONNECT_MARK: &str = "network-engine connect";
+    /// Set as well for the child to use UDP: connect, then send one byte.
+    const OVER_UDP: &str = "NETWORK_ENGINE_OVER_UDP";
 
-    /// Runs only as a child of the identity test: tries each address and
-    /// prints the result.
+    /// Connects a UDP socket to an IPv4 address and sends one byte to it. A
+    /// rule may refuse either step.
+    fn send_byte(address: std::net::SocketAddr) -> std::io::Result<()> {
+        let any = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = std::net::UdpSocket::bind(any)?;
+        socket.connect(address)?;
+        socket.send(&[0])?;
+        Ok(())
+    }
+
+    /// Runs only as a child of the tests that need another program: tries
+    /// each address and prints the result.
     #[test]
     fn connect_child() {
         let Some(targets) = std::env::var_os(CONNECT_TO) else {
             return;
         };
+        let udp = std::env::var_os(OVER_UDP).is_some();
         for target in targets.to_string_lossy().split(',') {
             let address: std::net::SocketAddr = target.parse().unwrap();
-            let result =
-                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3));
+            let result = if udp {
+                send_byte(address)
+            } else {
+                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3))
+                    .map(drop)
+            };
             let outcome = match result {
-                Ok(_) => "ok".to_owned(),
+                Ok(()) => "ok".to_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timed out".to_owned(),
                 Err(e) => format!("refused {}", e.raw_os_error().unwrap_or(-1)),
             };
@@ -1425,10 +1446,24 @@ mod tests {
     }
 
     /// Runs `program` as a connect child and returns each target's outcome
-    /// as the child printed it: `ok` or `refused <code>`.
+    /// as the child printed it: `ok`, `timed out` or `refused <code>`.
     fn outcomes(program: &Path, targets: &[std::net::SocketAddr]) -> Vec<String> {
+        outcomes_of(std::process::Command::new(program), targets)
+    }
+
+    /// As [`outcomes`], over UDP.
+    fn udp_outcomes(program: &Path, targets: &[std::net::SocketAddr]) -> Vec<String> {
+        let mut command = std::process::Command::new(program);
+        command.env(OVER_UDP, "1");
+        outcomes_of(command, targets)
+    }
+
+    fn outcomes_of(
+        mut command: std::process::Command,
+        targets: &[std::net::SocketAddr],
+    ) -> Vec<String> {
         let list: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
-        let output = std::process::Command::new(program)
+        let output = command
             .args([
                 "--exact",
                 "wfp::tests::connect_child",
@@ -1721,6 +1756,130 @@ mod tests {
 
         engine.delete_filters(&keys).unwrap();
         assert_ne!(outcomes(&named, &targets)[1], BLOCKED);
+    }
+
+    #[test]
+    fn a_rule_refuses_udp_that_leaves_the_pc() {
+        use std::io::{ErrorKind, Write};
+        let Some(_one) = start() else { return };
+        // With no route a connect fails before any rule is asked, so this
+        // test could show nothing.
+        match std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9")) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable
+                ) =>
+            {
+                let _ = writeln!(std::io::stderr(), "skipped: no IPv4 route: {e}");
+                return;
+            }
+            Err(e) => panic!("looking up the IPv4 route: {e}"),
+        }
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-udp-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let named = scratch.0.join("udp-helper.exe");
+        let other = scratch.0.join("udp-other-helper.exe");
+        std::fs::copy(&exe, &named).unwrap();
+        std::fs::copy(&exe, &other).unwrap();
+        let native = native_path_of(&named);
+
+        // TEST-NET-1 (RFC 5737): never routed, so nothing real is reached.
+        let offsite: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let targets = [offsite];
+        assert_eq!(
+            udp_outcomes(&named, &targets)[0],
+            "ok",
+            "nothing blocks it yet"
+        );
+
+        let mut engine = open();
+        let conditions = [Condition::NativeApp(&native), Condition::NotLoopback];
+        let keys = engine
+            .add_filters(&[FilterSpec {
+                name: "Game Optimizer test: block UDP leaving the PC",
+                layer: Layer::ConnectV4,
+                action: Action::Block,
+                conditions: &conditions,
+            }])
+            .unwrap();
+        assert_eq!(udp_outcomes(&named, &targets)[0], BLOCKED);
+        // A copy of the same file elsewhere still sends.
+        assert_eq!(udp_outcomes(&other, &targets)[0], "ok");
+
+        engine.delete_filters(&keys).unwrap();
+        assert!(engine.owned_filters().unwrap().is_empty());
+        assert_eq!(udp_outcomes(&named, &targets)[0], "ok");
+    }
+
+    #[test]
+    fn a_rule_refuses_ipv6_that_leaves_the_pc() {
+        use std::io::{ErrorKind, Write};
+        let Some(_one) = start() else { return };
+        // 2001:db8::/32 (RFC 3849) is reserved for documentation, so nothing
+        // real is reached.
+        let offsite: std::net::SocketAddr = "[2001:db8::1]:9".parse().unwrap();
+        // With no IPv6 route a connect fails before any rule is asked, so
+        // this test could show nothing. A UDP connect only looks the route
+        // up and sends nothing.
+        match std::net::UdpSocket::bind("[::]:0").and_then(|s| s.connect(offsite)) {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::NetworkUnreachable
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                // Not `eprintln!`, which the test harness hides: a plain
+                // run must show that this was not tested.
+                let _ = writeln!(std::io::stderr(), "skipped: no IPv6 route: {e}");
+                return;
+            }
+            Err(e) => panic!("looking up the IPv6 route: {e}"),
+        }
+
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("network-engine-ipv6-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let named = scratch.0.join("ipv6-helper.exe");
+        let other = scratch.0.join("ipv6-other-helper.exe");
+        std::fs::copy(&exe, &named).unwrap();
+        std::fs::copy(&exe, &other).unwrap();
+        let native = native_path_of(&named);
+        let targets = [offsite];
+        assert_ne!(
+            outcomes(&named, &targets)[0],
+            BLOCKED,
+            "nothing blocks it yet"
+        );
+
+        let mut engine = open();
+        let conditions = [Condition::NativeApp(&native), Condition::NotLoopback];
+        let keys = engine
+            .add_filters(&[FilterSpec {
+                name: "Game Optimizer test: block leaving the PC over IPv6",
+                layer: Layer::ConnectV6,
+                action: Action::Block,
+                conditions: &conditions,
+            }])
+            .unwrap();
+        assert_eq!(outcomes(&named, &targets)[0], BLOCKED);
+        // UDP meets the same rule.
+        assert_eq!(udp_outcomes(&named, &targets)[0], BLOCKED);
+        // A copy of the same file elsewhere is not refused.
+        assert_ne!(outcomes(&other, &targets)[0], BLOCKED);
+
+        engine.delete_filters(&keys).unwrap();
+        assert!(engine.owned_filters().unwrap().is_empty());
+        assert_ne!(outcomes(&named, &targets)[0], BLOCKED);
     }
 
     #[test]

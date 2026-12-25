@@ -7,8 +7,8 @@
 //! - The only plan it switches to is Windows' built-in High performance
 //!   plan, and only if it already exists. It never creates a plan. Windows
 //!   hides High performance on modern-standby PCs, where this module does
-//!   nothing and says why. Ultimate Performance is never selected: it is
-//!   under review (GO-038).
+//!   nothing and says why. Ultimate Performance is never selected or
+//!   created (ADR-026).
 //! - Only on AC power. On battery, or when the power source is unknown on a
 //!   PC with a battery, it does nothing.
 //! - It does not switch away from a plan that already favours performance:
@@ -166,7 +166,7 @@ fn check(source: PowerSource, available: &[Scheme], target: Scheme) -> Result<()
         }
     }
     if target == ULTIMATE_PERFORMANCE {
-        return Err("the Ultimate Performance plan is under review and never selected".into());
+        return Err("the Ultimate Performance plan is never selected".into());
     }
     if !available.contains(&target) {
         return Err(
@@ -427,7 +427,7 @@ mod tests {
         assert!(
             check(PowerSource::Ac, &both, ULTIMATE_PERFORMANCE)
                 .unwrap_err()
-                .contains("under review")
+                .contains("never selected")
         );
         // Power source from Windows' fields.
         assert_eq!(source_from(1, 0), PowerSource::Ac);

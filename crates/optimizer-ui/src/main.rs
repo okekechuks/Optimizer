@@ -50,7 +50,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     ui.set_os_dark_mode(theme::os_prefers_dark());
     ui.set_launch_on_startup(startup::is_enabled());
 
-    // Telemetry: one sample now so the strip is populated on first show.
+    // Telemetry: one sample now so the strip is populated on first show. It is
+    // the baseline of the first rates, which come with the timer's first tick.
     let sampler = Rc::new(RefCell::new(telemetry::Sampler::new()));
     ui.set_stats(sampler.borrow_mut().sample());
     ui.on_sample_telemetry({
