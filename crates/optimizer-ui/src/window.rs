@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use slint::ComponentHandle;
+use slint::{CloseRequestResponse, ComponentHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
@@ -21,6 +21,20 @@ pub fn show(ui: &MainWindow) -> Result<(), slint::PlatformError> {
     ui.invoke_sample_telemetry();
     bring_to_front(ui);
     Ok(())
+}
+
+/// Clicking X hides the window; the tray host keeps running because the
+/// event loop only ends on slint::quit_event_loop() (tray Exit).
+pub fn hide_on_close(ui: &MainWindow) {
+    ui.window().on_close_requested({
+        let ui = ui.as_weak();
+        move || {
+            if let Some(ui) = ui.upgrade() {
+                mark_hidden(&ui);
+            }
+            CloseRequestResponse::HideWindow
+        }
+    });
 }
 
 /// How long after hiding the app gives memory back, so the hide has

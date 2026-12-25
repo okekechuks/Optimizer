@@ -47,5 +47,12 @@ windows = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Headless tests of the window (src/ui_tests.rs). Test builds only: the
+# release inventory takes normal and build dependencies. Both are the version
+# Slint itself resolves to; i-slint-core is already part of Slint.
+i-slint-backend-testing = "1.19"
+i-slint-core = { version = "1.19", default-features = false }
+
 [build-dependencies]
 slint-build = "1.19"

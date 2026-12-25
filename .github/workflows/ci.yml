@@ -27,8 +27,10 @@ jobs:
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
 
+      # The runner is an administrator, so the WFP tests run here. A failure
+      # there must not keep the other crates from being tested.
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Release build
         run: cargo build --release --locked

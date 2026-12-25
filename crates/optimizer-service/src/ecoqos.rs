@@ -185,10 +185,13 @@ fn masks(process: &Handle) -> Result<(u32, u32), OpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::background::filetime_now;
     use crate::journal::Status;
     use crate::operation::{self, OperationRestorer};
-    use crate::process_target::testing::{Sleeper, temp_dir, with_context};
-    use windows::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    use crate::process_target::testing::{Family, Sleeper, temp_dir, with_context};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    };
 
     const TIMER: u32 = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
 
@@ -354,6 +357,53 @@ mod tests {
             assert_eq!(masks_of(&sleeper), (control, state));
         }
         assert!(journal.records().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// GO-035: Windows gives a program the Below Normal class of the one that
+    /// started it (ADR-033), but not its EcoQoS. Stop relies on that: it looks
+    /// for what a throttled program started by priority only. If this fails,
+    /// those programs keep EcoQoS after Stop.
+    #[test]
+    fn a_program_started_by_a_throttled_one_does_not_inherit_ecoqos() {
+        let dir = temp_dir("q7");
+        let mut journal = Journal::open(Some(&dir));
+        let mut throttled_at = 0;
+        // `cmd` is at Below Normal, and is marked before it starts its program.
+        let family = Family::start_after("ecoqos", |parent| {
+            let target = Target {
+                pid: parent.key.pid,
+                create_time: parent.key.create_time,
+            };
+            let outcome = operation::apply(
+                &mut journal,
+                1,
+                &ProcessEcoQos,
+                &target,
+                &ExecutionSpeed::Eco,
+            );
+            assert!(
+                matches!(outcome, ApplyOutcome::Applied { .. }),
+                "{outcome:?}"
+            );
+            throttled_at = filetime_now();
+        });
+        let child = family.child();
+        assert!(
+            child.key.create_time > throttled_at,
+            "the program started before its parent was marked, so this shows nothing"
+        );
+        let masks_at = |pid, create_time| {
+            let target = Target { pid, create_time };
+            masks(&open(&target, PROCESS_QUERY_LIMITED_INFORMATION).unwrap()).unwrap()
+        };
+        let parent = family.parent().key;
+        assert_eq!(masks_at(parent.pid, parent.create_time), (1, 1));
+        assert_eq!(family.child_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
+        assert_eq!(masks_at(child.key.pid, child.key.create_time), (0, 0));
+
+        let summary = journal.restore_incomplete(&[&OperationRestorer(ProcessEcoQos)]);
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

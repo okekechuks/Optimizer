@@ -20,6 +20,8 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
@@ -40,6 +42,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderGetByKey0, FwpmSubLayerAdd0,
     FwpmSubLayerGetByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
+use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_DEFAULT;
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -425,27 +428,8 @@ impl Engine {
         }
         transaction.commit()?;
 
-        // Verify the policy after applying it (OPTIMIZATION_SAFETY §2.3).
-        // A failed read-back is a failed set: the caller gets no keys, so
-        // the set must not stay active. If even the removal fails, closing
-        // the session still removes it.
-        let listed: HashSet<u128> = match self.owned_filters() {
-            Ok(listed) => listed.iter().map(|f| f.key.to_u128()).collect(),
-            Err(e) => {
-                let _ = self.delete_filters(&keys);
-                return Err(e);
-            }
-        };
-        let present: Vec<GUID> = keys
-            .iter()
-            .copied()
-            .filter(|key| listed.contains(&key.to_u128()))
-            .collect();
-        if present.len() != keys.len() {
-            let _ = self.delete_filters(&present);
-            return Err(WfpError::NotVerified);
-        }
-        Ok(keys)
+        let listed = self.owned_filters();
+        verify_set(keys, listed, |keys| self.delete_filters(keys))
     }
 
     /// The filters of this product, and no others.
@@ -642,6 +626,35 @@ fn owned_filters_in(
     }
 }
 
+/// Verifies a committed set against what Windows lists
+/// (OPTIMIZATION_SAFETY §2.3). A failed read-back is a failed set: the caller
+/// gets no keys, so the set must not stay active and `remove` takes it out.
+/// If even that fails, closing the session still removes it.
+fn verify_set(
+    keys: Vec<GUID>,
+    listed: Result<Vec<OwnedFilter>, WfpError>,
+    remove: impl FnOnce(&[GUID]) -> Result<(), WfpError>,
+) -> Result<Vec<GUID>, WfpError> {
+    let listed: HashSet<u128> = match listed {
+        Ok(listed) => listed.iter().map(|f| f.key.to_u128()).collect(),
+        Err(e) => {
+            let _ = remove(&keys);
+            return Err(e);
+        }
+    };
+    let present: Vec<GUID> = keys
+        .iter()
+        .copied()
+        .filter(|key| listed.contains(&key.to_u128()))
+        .collect();
+    if present.len() != keys.len() {
+        // Only the listed ones: a removal naming a missing key removes none.
+        let _ = remove(&present);
+        return Err(WfpError::NotVerified);
+    }
+    Ok(keys)
+}
+
 /// Whether a filter carries this product's provider key.
 ///
 /// # Safety
@@ -675,9 +688,36 @@ impl Drop for AppId {
     }
 }
 
-/// An app ID built from a native image path: the path in lowercase, as
-/// UTF-16 with its terminating null, which is what
-/// `FwpmGetAppIdFromFileName0` returns for the same file.
+/// `image` with any short 8.3 names given in full. The process list keeps the
+/// short names a program was started with, but Windows names the program by
+/// the long ones when it matches rules. The path is left as it is when the
+/// file cannot be opened.
+fn long_names(image: &str) -> String {
+    // Every short name Windows makes has a tilde.
+    if !image.contains('~') {
+        return image.to_owned();
+    }
+    // No access to the file's content is asked for.
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .open(format!(r"\\?\GLOBALROOT{image}"));
+    let Ok(file) = opened else {
+        return image.to_owned();
+    };
+    let mut full = vec![0u16; 32_768];
+    // SAFETY: an open file handle, and a buffer passed with its length.
+    // By default the names are the normalized, long ones.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut full, VOLUME_NAME_NT)
+    } as usize;
+    if len == 0 || len >= full.len() {
+        return image.to_owned();
+    }
+    String::from_utf16_lossy(&full[..len])
+}
+
+/// An app ID built from a native image path: the path, with long names, in
+/// lowercase as UTF-16 with its terminating null.
 struct NativeAppId {
     /// The bytes the blob points to. A heap buffer, so it does not move.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -693,7 +733,8 @@ impl NativeAppId {
         if !lower.starts_with(r"\device\") || lower.ends_with('\\') || lower.contains('\0') {
             return Err(WfpError::NotANativePath);
         }
-        let mut data: Vec<u16> = lower.encode_utf16().chain(Some(0)).collect();
+        let full = long_names(image).to_lowercase();
+        let mut data: Vec<u16> = full.encode_utf16().chain(Some(0)).collect();
         let blob = Box::new(FWP_BYTE_BLOB {
             size: (data.len() * 2) as u32,
             data: data.as_mut_ptr().cast(),
@@ -930,6 +971,159 @@ mod tests {
     }
 
     #[test]
+    fn only_a_filter_with_the_products_provider_key_is_ours() {
+        // In the product's sublayer, which alone must not make it ours.
+        let mut filter = FWPM_FILTER0 {
+            subLayerKey: SUBLAYER_KEY,
+            ..Default::default()
+        };
+        // SAFETY (all three calls): the provider key pointer is null or
+        // points at a GUID that is alive.
+        assert!(!unsafe { is_ours(&filter) }, "no provider");
+        let mut other = GUID::from_u128(PROVIDER_KEY.to_u128() ^ 1);
+        filter.providerKey = &mut other;
+        assert!(!unsafe { is_ours(&filter) }, "another provider");
+        let mut ours = PROVIDER_KEY;
+        filter.providerKey = &mut ours;
+        assert!(unsafe { is_ours(&filter) });
+    }
+
+    /// `keys` as a listing gives them.
+    fn listing(keys: &[GUID]) -> Vec<OwnedFilter> {
+        keys.iter()
+            .map(|&key| OwnedFilter {
+                key,
+                id: 0,
+                name: String::new(),
+                layer: None,
+                action: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_set_with_a_filter_missing_is_removed_and_refused() {
+        let keys: Vec<GUID> = (1..=3).map(GUID::from_u128).collect();
+        let there = [keys[0], keys[2]];
+        let mut removed = Vec::new();
+        let result = verify_set(keys.clone(), Ok(listing(&there)), |asked| {
+            removed.push(asked.to_vec());
+            Ok(())
+        });
+        assert_eq!(result, Err(WfpError::NotVerified));
+        assert_eq!(removed, [there.to_vec()]);
+        // A removal that fails does not change the answer.
+        assert_eq!(
+            verify_set(keys, Ok(listing(&there)), |_| Err(WfpError::NotFound)),
+            Err(WfpError::NotVerified)
+        );
+    }
+
+    #[test]
+    fn a_set_is_kept_only_when_it_can_be_read_back() {
+        let keys: Vec<GUID> = (1..=2).map(GUID::from_u128).collect();
+        // The filters of earlier sets are listed too, in any order.
+        let all = listing(&[GUID::from_u128(9), keys[1], keys[0]]);
+        assert_eq!(
+            verify_set(keys.clone(), Ok(all), |_| panic!("nothing to remove")),
+            Ok(keys.clone())
+        );
+        // Nothing can be listed: the whole set goes, and the error is told.
+        let unread = WfpError::Call {
+            call: "FwpmFilterEnum0",
+            code: RPC_S_SERVER_UNAVAILABLE,
+        };
+        let mut removed = Vec::new();
+        let result = verify_set(keys.clone(), Err(unread.clone()), |asked| {
+            removed.push(asked.to_vec());
+            Ok(())
+        });
+        assert_eq!(result, Err(unread));
+        assert_eq!(removed, [keys]);
+    }
+
+    #[test]
+    fn a_rule_is_built_for_its_program_and_spares_loopback() {
+        let conditions = [
+            Condition::NativeApp(r"\Device\HarddiskVolume3\Tools\Helper.exe"),
+            Condition::NotLoopback,
+        ];
+        let app_id: Vec<u8> = r"\device\harddiskvolume3\tools\helper.exe"
+            .encode_utf16()
+            .chain(Some(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (layer, layer_key) in [
+            (Layer::ConnectV4, FWPM_LAYER_ALE_AUTH_CONNECT_V4),
+            (Layer::ConnectV6, FWPM_LAYER_ALE_AUTH_CONNECT_V6),
+        ] {
+            let built = prepare(&FilterSpec {
+                layer,
+                action: Action::Block,
+                ..spec("Game Optimizer test", &conditions)
+            })
+            .unwrap();
+            assert_eq!(built.layer, layer_key);
+            assert_eq!(built.action, FWP_ACTION_BLOCK);
+            let [app, loopback] = built.conditions.as_slice() else {
+                panic!("{} conditions", built.conditions.len());
+            };
+
+            assert_eq!(app.fieldKey, FWPM_CONDITION_ALE_APP_ID);
+            assert_eq!(app.matchType, FWP_MATCH_EQUAL);
+            assert_eq!(app.conditionValue.r#type, FWP_BYTE_BLOB_TYPE);
+            // SAFETY: the type says the union holds a blob, and `built` keeps
+            // it and its bytes alive.
+            let named = unsafe {
+                let blob = &*app.conditionValue.Anonymous.byteBlob;
+                std::slice::from_raw_parts(blob.data, blob.size as usize)
+            };
+            assert_eq!(named, app_id);
+
+            // None of the flags set, so a loopback connection does not match.
+            assert_eq!(loopback.fieldKey, FWPM_CONDITION_FLAGS);
+            assert_eq!(loopback.matchType, FWP_MATCH_FLAGS_NONE_SET);
+            assert_eq!(loopback.conditionValue.r#type, FWP_UINT32);
+            // SAFETY: the type says the union holds a u32.
+            let flags = unsafe { loopback.conditionValue.Anonymous.uint32 };
+            assert_eq!(flags, FWP_CONDITION_FLAG_IS_LOOPBACK);
+        }
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_built_is_refused_before_windows_is_asked() {
+        // An engine that was never opened, so a set that got as far as a
+        // transaction would fail with Windows' own error instead. Never
+        // dropped: there is nothing to close.
+        let mut engine = std::mem::ManuallyDrop::new(Engine {
+            handle: HANDLE::default(),
+        });
+        let good = [Condition::RemotePort(9)];
+        let not_native = [Condition::NativeApp(r"C:\foo.exe")];
+        for layer in Layer::ALL {
+            // A block with no condition would cut every program off.
+            let everything = FilterSpec {
+                layer,
+                action: Action::Block,
+                ..spec("matches everything", &[])
+            };
+            assert_eq!(engine.add_filter(&everything), Err(WfpError::NoConditions));
+            // One such filter refuses the whole set.
+            assert_eq!(
+                engine.add_filters(&[spec("Game Optimizer test", &good), everything]),
+                Err(WfpError::NoConditions)
+            );
+        }
+        assert_eq!(
+            engine.add_filters(&[
+                spec("Game Optimizer test", &good),
+                spec("Game Optimizer test, no native path", &not_native),
+            ]),
+            Err(WfpError::NotANativePath)
+        );
+    }
+
+    #[test]
     fn a_filter_with_no_conditions_is_refused() {
         let Some(_one) = start() else { return };
         let mut engine = open();
@@ -1158,22 +1352,6 @@ mod tests {
     /// Set in the child process of the identity test: the addresses to try.
     const CONNECT_TO: &str = "NETWORK_ENGINE_CONNECT_TO";
     const CONNECT_MARK: &str = "network-engine connect";
-    /// Set as well for the child to use UDP: connect, then send one byte.
-    const OVER_UDP: &str = "NETWORK_ENGINE_OVER_UDP";
-
-    /// Connects a UDP socket to an IPv4 address and sends one byte to it. A
-    /// rule may refuse either step.
-    fn send_byte(address: std::net::SocketAddr) -> std::io::Result<()> {
-        let any = if address.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let socket = std::net::UdpSocket::bind(any)?;
-        socket.connect(address)?;
-        socket.send(&[0])?;
-        Ok(())
-    }
 
     /// Runs only as a child of the tests that need another program: tries
     /// each address and prints the result.
@@ -1182,17 +1360,12 @@ mod tests {
         let Some(targets) = std::env::var_os(CONNECT_TO) else {
             return;
         };
-        let udp = std::env::var_os(OVER_UDP).is_some();
         for target in targets.to_string_lossy().split(',') {
             let address: std::net::SocketAddr = target.parse().unwrap();
-            let result = if udp {
-                send_byte(address)
-            } else {
-                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3))
-                    .map(drop)
-            };
+            let result =
+                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3));
             let outcome = match result {
-                Ok(()) => "ok".to_owned(),
+                Ok(_) => "ok".to_owned(),
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => "timed out".to_owned(),
                 Err(e) => format!("refused {}", e.raw_os_error().unwrap_or(-1)),
             };
@@ -1239,6 +1412,21 @@ mod tests {
     /// A folder for the test's program copies, removed afterwards.
     struct Scratch(std::path::PathBuf);
 
+    impl Scratch {
+        /// An empty folder beside the test binary, so on its volume, as
+        /// [`native_path_of`] needs. A CI runner's temporary folder is on
+        /// another one. Its path is also likely an 8.3 one, which Windows
+        /// keeps in a file's app id: a likely reason a rule there did not
+        /// match its program.
+        fn new(name: &str) -> Self {
+            let exe = std::env::current_exe().unwrap();
+            let folder = format!("network-engine-{name}-{}", std::process::id());
+            let dir = exe.with_file_name(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -1250,10 +1438,7 @@ mod tests {
         let Some(_one) = start() else { return };
         // Two copies of this test binary: one the rule names, one it does
         // not. Same content, different files.
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-identity-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = Scratch::new("identity");
         let exe = std::env::current_exe().unwrap();
         let named = scratch.0.join("named-helper.exe");
         let other = scratch.0.join("other-helper.exe");
@@ -1308,25 +1493,168 @@ mod tests {
         assert_eq!(reach(&named, &targets), [true, true]);
     }
 
-    /// The native path of the running test binary, as the process list
-    /// gives it.
-    fn own_native_path() -> String {
-        use windows::Win32::System::Threading::{
-            GetCurrentProcess, PROCESS_NAME_NATIVE, QueryFullProcessImageNameW,
-        };
+    /// The native path of a process, as the process list gives it.
+    fn native_image(process: HANDLE) -> String {
+        use windows::Win32::System::Threading::{PROCESS_NAME_NATIVE, QueryFullProcessImageNameW};
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
         // SAFETY: the buffer and its length are passed together.
         unsafe {
             QueryFullProcessImageNameW(
-                GetCurrentProcess(),
+                process,
                 PROCESS_NAME_NATIVE,
                 PWSTR(buffer.as_mut_ptr()),
                 &mut len,
             )
         }
-        .expect("own native path");
+        .expect("native path");
         String::from_utf16_lossy(&buffer[..len as usize])
+    }
+
+    fn own_native_path() -> String {
+        // SAFETY: the pseudo handle of this process needs no closing.
+        native_image(unsafe { windows::Win32::System::Threading::GetCurrentProcess() })
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    /// The native path of a Win32 path such as `C:\folder\file.exe`, with the
+    /// same names, long or short.
+    fn native_form(path: &Path) -> String {
+        use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+        let text = path.to_str().expect("a printable path");
+        let drive: Vec<u16> = text[..2].encode_utf16().chain(Some(0)).collect();
+        let mut device = [0u16; 1024];
+        // SAFETY: a null-terminated drive name and a buffer of known length.
+        let len = unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut device)) };
+        assert_ne!(len, 0, "the device of {text}");
+        let device: Vec<u16> = device.iter().copied().take_while(|&c| c != 0).collect();
+        format!("{}{}", String::from_utf16_lossy(&device), &text[2..])
+    }
+
+    /// A copy of this test binary under a folder and a name too long for 8.3,
+    /// in the temporary folder, as its long and its short path. `None` where
+    /// the volume keeps no short names.
+    fn long_and_short(name: &str) -> Option<(Scratch, std::path::PathBuf, std::path::PathBuf)> {
+        use windows::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+        let folder = format!("network-engine short names {name} {}", std::process::id());
+        let scratch = Scratch(std::env::temp_dir().join(folder));
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let program = scratch.0.join("a-program-with-a-long-name.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let path = |units: &[u16], len: u32| {
+            assert!(len != 0 && (len as usize) < units.len(), "a path");
+            std::path::PathBuf::from(String::from_utf16_lossy(&units[..len as usize]))
+        };
+        let mut units = [0u16; 1024];
+        // SAFETY: a null-terminated path and a buffer of known length.
+        let len = unsafe { GetLongPathNameW(PCWSTR(wide(&program).as_ptr()), Some(&mut units)) };
+        let long = path(&units, len);
+        // SAFETY: as above.
+        let len = unsafe { GetShortPathNameW(PCWSTR(wide(&long).as_ptr()), Some(&mut units)) };
+        let short = path(&units, len);
+        if !short.to_string_lossy().contains('~') {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "skipped: no 8.3 names on this volume");
+            return None;
+        }
+        Some((scratch, long, short))
+    }
+
+    /// What the process list gives for `program` when it is started by that
+    /// path.
+    fn listed_image_of(program: &Path) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut child = std::process::Command::new(program)
+            .args(["--exact", "wfp::tests::hold_child", "--test-threads=1"])
+            .env(HOLD_AT, listener.local_addr().unwrap().to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("starting the hold child");
+        // It is running once it has connected.
+        let _connection = listener.accept().unwrap();
+        let image = native_image(HANDLE(child.as_raw_handle()));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        image
+    }
+
+    /// GO-043: short names in a program's path are given in full, as Windows
+    /// names the program when it matches rules.
+    #[test]
+    fn short_names_in_a_native_path_are_given_in_full() {
+        let Some((_scratch, long, short)) = long_and_short("expanded") else {
+            return;
+        };
+        let (long, short) = (native_form(&long), native_form(&short));
+        assert_ne!(long.to_lowercase(), short.to_lowercase());
+        assert_eq!(long_names(&short).to_lowercase(), long.to_lowercase());
+        assert_eq!(
+            NativeAppId::of(&short).unwrap().data,
+            NativeAppId::of(&long).unwrap().data
+        );
+        // A path that cannot be opened is left as it is.
+        let gone = r"\Device\HarddiskVolume999\NOSUCH~1\gone.exe";
+        assert_eq!(long_names(gone), gone);
+    }
+
+    /// GO-043: a program started by its short path is blocked too.
+    #[test]
+    fn a_program_started_by_its_short_path_is_blocked() {
+        use std::io::Write;
+        let Some(_one) = start() else { return };
+        let Some((_scratch, long, short)) = long_and_short("blocked") else {
+            return;
+        };
+        let listed = listed_image_of(&short);
+        let note = |text: String| {
+            let _ = writeln!(std::io::stderr(), "{text}");
+        };
+        note(format!(
+            "the process list keeps the short names: {}",
+            listed.contains('~')
+        ));
+        // TEST-NET-1 (RFC 5737): never routed, so nothing real is reached.
+        let targets: [std::net::SocketAddr; 1] = ["192.0.2.1:9".parse().unwrap()];
+        assert_ne!(
+            outcomes(&short, &targets)[0],
+            BLOCKED,
+            "nothing blocks it yet"
+        );
+
+        let mut engine = open();
+        let block = |engine: &mut Engine, conditions: &[Condition<'_>]| {
+            engine
+                .add_filters(&[FilterSpec {
+                    name: "Game Optimizer test: block a short path",
+                    layer: Layer::ConnectV4,
+                    action: Action::Block,
+                    conditions,
+                }])
+                .unwrap()
+        };
+        // For the record: the app id Windows builds from the short path.
+        let keys = block(
+            &mut engine,
+            &[Condition::App(&short), Condition::NotLoopback],
+        );
+        note(format!(
+            "a rule with the short names blocks it: {}",
+            outcomes(&short, &targets)[0] == BLOCKED
+        ));
+        engine.delete_filters(&keys).unwrap();
+
+        let keys = block(
+            &mut engine,
+            &[Condition::NativeApp(&listed), Condition::NotLoopback],
+        );
+        assert_eq!(outcomes(&short, &targets)[0], BLOCKED);
+        assert_eq!(outcomes(&long, &targets)[0], BLOCKED);
+        engine.delete_filters(&keys).unwrap();
+        assert_ne!(outcomes(&short, &targets)[0], BLOCKED);
     }
 
     /// The native path of `path`, a file on the same volume as this test
@@ -1396,10 +1724,7 @@ mod tests {
     #[test]
     fn a_rule_can_name_a_program_by_its_native_path() {
         let Some(_one) = start() else { return };
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-native-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = Scratch::new("native");
         let exe = std::env::current_exe().unwrap();
         let named = scratch.0.join("Native-Named-Helper.exe");
         let other = scratch.0.join("native-other-helper.exe");
@@ -1448,22 +1773,8 @@ mod tests {
     /// Runs `program` as a connect child and returns each target's outcome
     /// as the child printed it: `ok`, `timed out` or `refused <code>`.
     fn outcomes(program: &Path, targets: &[std::net::SocketAddr]) -> Vec<String> {
-        outcomes_of(std::process::Command::new(program), targets)
-    }
-
-    /// As [`outcomes`], over UDP.
-    fn udp_outcomes(program: &Path, targets: &[std::net::SocketAddr]) -> Vec<String> {
-        let mut command = std::process::Command::new(program);
-        command.env(OVER_UDP, "1");
-        outcomes_of(command, targets)
-    }
-
-    fn outcomes_of(
-        mut command: std::process::Command,
-        targets: &[std::net::SocketAddr],
-    ) -> Vec<String> {
         let list: Vec<String> = targets.iter().map(|t| t.to_string()).collect();
-        let output = command
+        let output = std::process::Command::new(program)
             .args([
                 "--exact",
                 "wfp::tests::connect_child",
@@ -1566,10 +1877,7 @@ mod tests {
     #[test]
     fn windows_firewall_rules_and_ours_leave_each_other_alone() {
         let Some(_one) = start() else { return };
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-firewall-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = Scratch::new("firewall");
         let named = scratch.0.join("firewall-helper.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
         let native = native_path_of(&named);
@@ -1640,10 +1948,7 @@ mod tests {
     fn a_rule_added_later_cuts_a_connection_already_open() {
         use std::io::{BufRead, BufReader, Read, Write};
         let Some(_one) = start() else { return };
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-hold-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = Scratch::new("hold");
         let named = scratch.0.join("held-helper.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
         let native = native_path_of(&named);
@@ -1713,10 +2018,7 @@ mod tests {
     #[test]
     fn a_rule_that_spares_loopback_still_blocks_connections_that_leave_the_pc() {
         let Some(_one) = start() else { return };
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-offsite-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = Scratch::new("offsite");
         let named = scratch.0.join("offsite-helper.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
         let native = native_path_of(&named);
@@ -1758,63 +2060,11 @@ mod tests {
         assert_ne!(outcomes(&named, &targets)[1], BLOCKED);
     }
 
-    #[test]
-    fn a_rule_refuses_udp_that_leaves_the_pc() {
-        use std::io::{ErrorKind, Write};
-        let Some(_one) = start() else { return };
-        // With no route a connect fails before any rule is asked, so this
-        // test could show nothing.
-        match std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect("192.0.2.1:9")) {
-            Ok(()) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable
-                ) =>
-            {
-                let _ = writeln!(std::io::stderr(), "skipped: no IPv4 route: {e}");
-                return;
-            }
-            Err(e) => panic!("looking up the IPv4 route: {e}"),
-        }
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-udp-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let named = scratch.0.join("udp-helper.exe");
-        let other = scratch.0.join("udp-other-helper.exe");
-        std::fs::copy(&exe, &named).unwrap();
-        std::fs::copy(&exe, &other).unwrap();
-        let native = native_path_of(&named);
-
-        // TEST-NET-1 (RFC 5737): never routed, so nothing real is reached.
-        let offsite: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
-        let targets = [offsite];
-        assert_eq!(
-            udp_outcomes(&named, &targets)[0],
-            "ok",
-            "nothing blocks it yet"
-        );
-
-        let mut engine = open();
-        let conditions = [Condition::NativeApp(&native), Condition::NotLoopback];
-        let keys = engine
-            .add_filters(&[FilterSpec {
-                name: "Game Optimizer test: block UDP leaving the PC",
-                layer: Layer::ConnectV4,
-                action: Action::Block,
-                conditions: &conditions,
-            }])
-            .unwrap();
-        assert_eq!(udp_outcomes(&named, &targets)[0], BLOCKED);
-        // A copy of the same file elsewhere still sends.
-        assert_eq!(udp_outcomes(&other, &targets)[0], "ok");
-
-        engine.delete_filters(&keys).unwrap();
-        assert!(engine.owned_filters().unwrap().is_empty());
-        assert_eq!(udp_outcomes(&named, &targets)[0], "ok");
-    }
+    // No test sends UDP under a block. On Windows 11 build 26200 such a send
+    // still reports success, so its result shows nothing. The block does drop
+    // it: live, a DNS server on the LAN answered before and after the block,
+    // never during it. For a rule that spares loopback only another machine
+    // can show that, and the tests reach none.
 
     #[test]
     fn a_rule_refuses_ipv6_that_leaves_the_pc() {
@@ -1844,10 +2094,7 @@ mod tests {
             Err(e) => panic!("looking up the IPv6 route: {e}"),
         }
 
-        let scratch = Scratch(
-            std::env::temp_dir().join(format!("network-engine-ipv6-{}", std::process::id())),
-        );
-        std::fs::create_dir_all(&scratch.0).unwrap();
+        let scratch = Scratch::new("ipv6");
         let exe = std::env::current_exe().unwrap();
         let named = scratch.0.join("ipv6-helper.exe");
         let other = scratch.0.join("ipv6-other-helper.exe");
@@ -1872,8 +2119,6 @@ mod tests {
             }])
             .unwrap();
         assert_eq!(outcomes(&named, &targets)[0], BLOCKED);
-        // UDP meets the same rule.
-        assert_eq!(udp_outcomes(&named, &targets)[0], BLOCKED);
         // A copy of the same file elsewhere is not refused.
         assert_ne!(outcomes(&other, &targets)[0], BLOCKED);
 

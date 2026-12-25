@@ -49,8 +49,8 @@ Note of 25 December 2026: the results below come from one machine, the developme
 | Capability | State | Evidence and limits |
 |---|---|---|
 | Block a program file's outbound TCP to another host over IPv4 | Supported | Engine test against 192.0.2.1. Live in the lobby, with a copy of `curl.exe` as the test program |
-| Block outbound IPv6 to another host | Untested | Every blocked file gets an IPv6 rule; so far IPv6 was shown on loopback only, by port. A test against 2001:db8::1 is written and skips where there is no IPv6 route TEST-PENDING |
-| Block outbound UDP | Untested | A test over IPv4 against 192.0.2.1 is written. UDP over IPv6 is asserted inside the IPv6 test, which skips where there is no IPv6 route. Neither has been run TEST-PENDING |
+| Block outbound IPv6 to another host | Untested | Every blocked file gets an IPv6 rule; so far IPv6 was shown on loopback only, by port. A test against 2001:db8::1 is written and skips where there is no IPv6 route. It has not been run with administrator rights |
+| Block outbound UDP | Untested | A test over IPv4 against 192.0.2.1 is written. UDP over IPv6 is asserted inside the IPv6 test, which skips where there is no IPv6 route. Neither has been run with administrator rights |
 | Block ICMP | Untested | No test |
 | Cut a TCP connection to another host that is already open | Untested | Shown on loopback only, by an engine test whose rule, unlike the product's, does not spare loopback. How fast is not recorded |
 | Leave a program's loopback connections alone | Supported | Engine test |
@@ -69,7 +69,7 @@ Note of 25 December 2026: the results below come from one machine, the developme
 | Restore after a Windows shutdown or restart during a session | Untested | Not run |
 | Leave Windows Defender Firewall's blocks in force | Supported | Engine test: a firewall block stayed, with our rules added and removed |
 | Work beside third-party firewalls and VPNs | Untested | NetLimiter and Windscribe services were running live and the block still refused the test program. That is not a conflict test |
-| Notice that Windows dropped the rules during a session | Untested | Checked every 30 s, only in a session that can follow programs; no real engine restart has been tried TEST-PENDING |
+| Notice that Windows dropped the rules during a session | Untested | Checked every 30 s, only in a session that can follow programs. Unit tested with fake rules, except the timer and the real query of Windows; no real engine restart has been tried |
 | Packaged (Store) apps | Untested | Matched by program file only |
 | WSL and virtual machines | Untested | |
 | Other signed-in users | Untested | A rule applies to every user who runs that file |
@@ -78,8 +78,8 @@ Note of 25 December 2026: the results below come from one machine, the developme
 | Hold Store app updates | Unsupported | They download through shared Windows services |
 | Cap Windows Update and Delivery Optimization bandwidth | Unsupported | Accepted on 9 December (D5), not built |
 | Strict default-deny (allowlist step 2) | Unsupported | Not built |
-| Turn off the Nagle delay | Unsupported | No-go on the reviewer's recommendation, not yet confirmed by the owner. The switch is removed TEST-PENDING |
-| Change Wi-Fi adapter power saving | Unsupported | Conditional go, not yet confirmed by the owner, and not wired. The switch is locked as "Not available in this version" TEST-PENDING |
+| Turn off the Nagle delay | Unsupported | No-go on the reviewer's recommendation, not yet confirmed by the owner. The switch is removed in the source, not yet seen on screen |
+| Change Wi-Fi adapter power saving | Unsupported | Conditional go, not yet confirmed by the owner, and not wired. The switch is locked as "Not available in this version" in the source, not yet seen on screen |
 
 ### Sensors
 
@@ -89,12 +89,12 @@ The app reads these as the signed-in user and installs no driver.
 |---|---|---|---|---|
 | CPU usage | `GetSystemTimes` | Supported | "Measuring…" until the second sample, or "Could not read" | Live: roughly consistent at two readings during play, not read at the same instant |
 | CPU tile temperature, labelled "CPU temp" | Thermal zone counter `_TZ.THRM` | Supported on this PC as a thermal zone reading. Not proven to be the CPU | "No sensor" or "Could not read" | Live: 89 and 87 °C, matching the counter. `_TZ.TZ01` stayed at 20.1 °C and is not the CPU. The load step test and the OMEN comparison are open |
-| The same on a PC that has thermal zones but no `THRM` | Same | Untested | "No sensor" | TEST-PENDING |
+| The same on a PC that has thermal zones but no `THRM` | Same | Untested | "No sensor" | Unit tested, and a live read of a zone name that does not exist passed when run by hand. Not tried on such a PC |
 | GPU usage | "GPU Engine" counters, for the adapter with the most dedicated memory | Supported | "Measuring…", "Could not read", "No GPU found" or "GPU unavailable" | Live: 48% and 28%, close to the dedicated GPU's busiest 3D engine (49.8% and 26.4%) while the integrated GPU read 40.4% at the second |
 | GPU temperature | The graphics kernel's adapter data | Supported | "Idle" while the GPU is idle, "No sensor" or "Could not read" | Live: 68 and 66 °C against `nvidia-smi` 69 and 66. Whether the laptop GPU still sleeps is not checked |
-| GPU temperature when the usage counter fails, and an adapter that gets a new id | Same | Untested | | With the counter failed, the temperature is asked at each sample, so a sleeping GPU may be woken while the window is open TEST-PENDING |
+| GPU temperature when the usage counter fails, and an adapter that gets a new id | Same | Untested | | With the counter failed, the temperature is asked at each sample, so a sleeping GPU may be woken while the window is open. The failed counter and the check for a new id are unit tested; neither was tried live |
 | RAM used and total | `GlobalMemoryStatusEx` | Supported | "Could not read" | Live: 14.8 GB (97%), being 14.77 of 15.21 GB, and 13.6 GB (89%) |
-| No sampling while the window is minimised | App timer | Untested | | TEST-PENDING |
+| No sampling while the window is minimised | App timer | Untested | | Built. No test, and not tried on screen |
 | RAM module temperature | None | Unsupported | | Needs a kernel driver (ADR-040) |
 | CPU's own sensor, CPU power, vendor GPU libraries | None | Unsupported | | ADR-040 |
 

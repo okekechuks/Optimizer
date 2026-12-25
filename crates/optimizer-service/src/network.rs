@@ -100,22 +100,7 @@ impl Rules for Wfp {
             .session
             .engine()
             .ok_or("the network session is closed")?;
-        let conditions = [Condition::NativeApp(image), Condition::NotLoopback];
-        let specs = [
-            FilterSpec {
-                name: "Game Optimizer: no internet for this program (IPv4)",
-                layer: Layer::ConnectV4,
-                action: Action::Block,
-                conditions: &conditions,
-            },
-            FilterSpec {
-                name: "Game Optimizer: no internet for this program (IPv6)",
-                layer: Layer::ConnectV6,
-                action: Action::Block,
-                conditions: &conditions,
-            },
-        ];
-        engine.add_filters(&specs).map_err(|e| e.to_string())
+        with_block_specs(image, |specs| engine.add_filters(specs)).map_err(|e| e.to_string())
     }
 
     fn unblock(&mut self, rules: &[GUID]) -> Result<(), String> {
@@ -136,6 +121,27 @@ impl Rules for Wfp {
     fn release(&mut self) -> Release {
         self.session.stop()
     }
+}
+
+/// Hands `add` the rules that block the program file at `image`, a native
+/// path: its connections out of the PC, over IPv4 and over IPv6. Each names
+/// the program: a rule that did not would cut every program off (GO-048).
+fn with_block_specs<T>(image: &str, add: impl FnOnce(&[FilterSpec<'_>]) -> T) -> T {
+    let conditions = [Condition::NativeApp(image), Condition::NotLoopback];
+    add(&[
+        FilterSpec {
+            name: "Game Optimizer: no internet for this program (IPv4)",
+            layer: Layer::ConnectV4,
+            action: Action::Block,
+            conditions: &conditions,
+        },
+        FilterSpec {
+            name: "Game Optimizer: no internet for this program (IPv6)",
+            layer: Layer::ConnectV6,
+            action: Action::Block,
+            conditions: &conditions,
+        },
+    ])
 }
 
 /// One blocked program file.
@@ -727,6 +733,54 @@ mod tests {
 
     fn ordinary(_: &ProcessInfo) -> Facts {
         Facts::ordinary()
+    }
+
+    #[test]
+    fn a_programs_rules_block_it_over_both_ip_versions_and_nothing_else() {
+        with_block_specs(BRAVE, |specs| {
+            let layers: Vec<Layer> = specs.iter().map(|s| s.layer).collect();
+            assert_eq!(layers, [Layer::ConnectV4, Layer::ConnectV6]);
+            for spec in specs {
+                assert_eq!(spec.action, Action::Block, "{}", spec.name);
+                // All conditions must match: only this program, and only its
+                // connections that leave the PC. Without the program this
+                // would be the strict mode that is not approved.
+                assert_eq!(
+                    spec.conditions,
+                    [Condition::NativeApp(BRAVE), Condition::NotLoopback],
+                    "{}",
+                    spec.name
+                );
+            }
+        });
+    }
+
+    /// The service's rules, added to Windows, listed and removed again. Needs
+    /// administrator rights. The path names no file, so nothing is cut off.
+    #[test]
+    fn windows_lists_the_real_rules_until_they_are_removed() {
+        let mut real = match Wfp::open() {
+            Ok(real) => real,
+            Err(Problem::AccessDenied) => {
+                assert!(
+                    std::env::var_os("NETWORK_ENGINE_REQUIRE_ELEVATED").is_none(),
+                    "this test needs administrator rights"
+                );
+                eprintln!("skipped: not running as administrator");
+                return;
+            }
+            Err(problem) => panic!("{problem}"),
+        };
+        let image = r"\Device\HarddiskVolume3\go-test\no-such-program.exe";
+        let rules = real.block(image).unwrap();
+        assert_eq!(rules.len(), 2);
+        let listed = real.listed().unwrap();
+        assert!(rules.iter().all(|r| listed.contains(r)), "{listed:?}");
+        real.unblock(&rules).unwrap();
+        let listed = real.listed().unwrap();
+        assert!(!rules.iter().any(|r| listed.contains(r)), "{listed:?}");
+        real.block(image).unwrap();
+        assert_eq!(real.release(), Release::Released);
     }
 
     #[test]

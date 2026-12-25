@@ -173,9 +173,10 @@ Protocol requirements:
 
 **Protocol version (25 December 2026).** The examples above are illustrative only. The source (`crates/optimizer-core/src/protocol.rs`) is at version 11, and the service installed on the development PC is still at version 10.
 
-- Version 11 adds one status issue, `NetworkRulesLost`: the session's network block ended without being asked to (§6). TEST-PENDING
-- An older UI cannot read an issue it does not know, so the version was raised, and a UI and a service of different versions say so instead. TEST-PENDING
-- The UI then says first that the block ended, and does not show the session as a full success. TEST-PENDING
+- Version 11 adds one status issue, `NetworkRulesLost`: the session's network block ended without being asked to (§6).
+- An older UI cannot read an issue it does not know, so the version was raised, and a UI and a service of different versions say so instead.
+- The UI then says first that the block ended, and does not show the session as a full success.
+- Version 11 is unit tested, and has not been run live or seen on screen.
 
 ## 5. Game detection
 
@@ -208,11 +209,11 @@ As built (note of 25 December 2026): the network block is a computed list, one B
 
 **Rule check during a session (25 December 2026).** A restart of the Base Filtering Engine removes every dynamic filter without telling the service.
 
-- While a session has network rules (the block or the update hold) and follows processes, the service asks Windows every 30 s which of the product's filters it lists, through a new engine handle, as the session's own is expected to be dead after an engine restart. TEST-PENDING
-- If one of those filters is missing, or the engine is not running, the service releases what is left, reports `NetworkRulesLost` and does not block again in that session. TEST-PENDING
-- The session stays Active, the other modules go on, and Stop and Start block anew. TEST-PENDING
-- If Windows cannot be asked for any other reason, the service logs a warning and changes nothing. TEST-PENDING
-- The tests for this use fake rules as a stand-in for the engine, and no real engine restart has been tried. TEST-PENDING
+- While a session has network rules (the block or the update hold) and follows processes, the service asks Windows every 30 s which of the product's filters it lists, through a new engine handle, as the session's own is expected to be dead after an engine restart.
+- If one of those filters is missing, or the engine is not running, the service releases what is left, reports `NetworkRulesLost` and does not block again in that session.
+- The session stays Active, the other modules go on, and Stop and Start block anew.
+- If Windows cannot be asked for any other reason, the service logs a warning and changes nothing.
+- The tests for this use fake rules as a stand-in for the engine. The 30 s timer and the real query of Windows have no test and have not run, and no real engine restart has been tried.
 
 ## 7. QoS and process management
 
@@ -224,14 +225,15 @@ Use process priority changes conservatively. If a game's priority is adjusted, H
 
 The heir sweep and the cap rule (added 25 December 2026):
 
-- At the cap of 384 throttled processes, a pass still looks at heirs and puts them back to Normal instead of throttling them. TEST-PENDING
-- When a session is restored (Stop, the restore after the game exits, or service shutdown), the service restores the journal first, then reads the process list up to three times and puts back the heirs that no pass had recorded, whatever their age, protected programs included. TEST-PENDING
-- Each of them gets a journal record before it is changed, so one whose put-back fails stays listed for Restore. TEST-PENDING
-- A heir that is put back is remembered, so what it started is recognised too. TEST-PENDING
-- What a heir started is not recognised if that heir ended before any pass or sweep reached it, at Stop as after a crash. TEST-PENDING
-- When a service starts after one that did not stop its session, it notes from the journal what had been lowered, restores the journal, and then makes the same sweep. TEST-PENDING
-- That start can find less than a Stop, because the full list of lowered processes is held in memory. A child of a program whose journal record had already been closed is not found. TEST-PENDING
-- A child of a program that had exited before the service started again is not found either, nor is a process a heir had started before that heir was recorded, if it has no record of its own. TEST-PENDING
+- At the cap of 384 throttled processes, a pass still looks at heirs and puts them back to Normal instead of throttling them.
+- When a session is restored (Stop, the restore after the game exits, or service shutdown), the service restores the journal first, then reads the process list up to three times and puts back the heirs that no pass had recorded, whatever their age, protected programs included.
+- Each of them gets a journal record before it is changed, so one whose put-back fails stays listed for Restore.
+- A heir that is put back is remembered, so what it started is recognised too.
+- What a heir started is not recognised if that heir ended before any pass or sweep reached it, at Stop as after a crash.
+- When a service starts after one that did not stop its session, it notes from the journal what had been lowered, restores the journal, and then makes the same sweep.
+- That start can find less than a Stop, because the full list of lowered processes is held in memory. A child of a program whose journal record had already been closed is not found.
+- A child of a program that had exited before the service started again is not found either, nor is a process a heir had started before that heir was recorded, if it has no record of its own.
+- The sweep is unit tested on real processes and has not run live. No test uses a protected heir or makes a heir's put-back fail. Of the limits above, a test shows the exited program; the others come from reading the code.
 
 ## 8. Power management
 
@@ -280,11 +282,11 @@ Do not run high-frequency telemetry loops continuously when the app is idle. Use
 |---|---|
 | UI closes/hides | Service continues; tray host remains after X-hide |
 | UI killed by Task Manager | Service owns session and recovery independently |
-| Service crashes | WFP dynamic objects are released with engine session; journal supports later recovery of other changes. The next start also puts back programs that inherited the lower priority, within the limits in §7 (25 December 2026) TEST-PENDING |
+| Service crashes | WFP dynamic objects are released with engine session; journal supports later recovery of other changes. The next start also puts back programs that inherited the lower priority, within the limits in §7 (25 December 2026; unit tested, not run live) |
 | Windows restarts | Service startup recovery checks incomplete journal before new optimisation |
 | ETW events lost | Re-enumerate processes and rebuild state |
 | WFP/BFE unavailable | Fail closed for the optimiser feature: do not claim network rules are active; preserve normal network operation |
-| Network rules disappear during a session (BFE restart) | Report `NetworkRulesLost`, release what is left and do not block again; the session stays Active (25 December 2026) TEST-PENDING |
+| Network rules disappear during a session (BFE restart) | Report `NetworkRulesLost`, release what is left and do not block again; the session stays Active (25 December 2026; unit tested with fake rules, no real engine restart) |
 | One module fails | Roll back that module or report partial optimisation explicitly |
 | Sensor unavailable | Show unsupported/unavailable without blocking other features |
 | IPC disconnect | UI reports disconnected; service continues safe lifecycle management |

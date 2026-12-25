@@ -346,54 +346,234 @@ mod tests {
         assert_eq!(cpu_usage_percent(times(10, 20, 30), times(5, 20, 30)), None);
     }
 
-    /// GO-056: what one sample of the strip costs on this PC. Run by hand:
+    /// GO-056: what one sample of the strip costs on this PC, held to the
+    /// budget of ADR-044: under 1% of one core with the window open, which at
+    /// one sample every 2 s is 20 ms a sample. The time a sample takes is the
+    /// figure held to it, as more than the CPU time it used. Run by hand:
     /// `cargo test -p optimizer-ui sampling_cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "measures the live system"]
     fn sampling_cost() {
-        let started = std::time::Instant::now();
+        const BUDGET: Duration = Duration::from_millis(20);
+        let started = Instant::now();
         let mut sampler = Sampler::new();
         let opened = started.elapsed();
         sampler.sample();
         // `measure`, so that every round reads the sources.
-        let rounds = 20;
-        let mut worst = std::time::Duration::ZERO;
-        let cpu_before = process_cpu();
-        let wall = std::time::Instant::now();
+        let rounds = 20u32;
+        let mut total = Duration::ZERO;
+        let mut worst = Duration::ZERO;
+        let cycles_before = process_cycles();
         for _ in 0..rounds {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            let one = std::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(250));
+            let one = Instant::now();
             let stats = sampler.measure(one);
-            worst = worst.max(one.elapsed());
-            assert!(stats.cpu.usage >= -1 && stats.cpu.usage <= 100);
+            let took = one.elapsed();
+            total += took;
+            worst = worst.max(took);
+            // -1 would be a CPU load that was not read.
+            assert!((0..=100).contains(&stats.cpu.usage));
         }
-        let cpu = process_cpu().saturating_sub(cpu_before);
-        let slept = std::time::Duration::from_millis(250) * rounds;
-        let busy = wall.elapsed().saturating_sub(slept);
+        let cycles = process_cycles() - cycles_before;
+        let mean = total / rounds;
         println!(
-            "opening {} ms; per sample {:.1} ms on average, {} ms at worst; \
-             CPU time per sample {:.1} ms; last GPU tile: {:?}",
+            "opening {} ms; per sample {:.1} ms on average, {} ms at worst, \
+             {:.1} million CPU cycles; last GPU tile: {:?}",
             opened.as_millis(),
-            busy.as_secs_f64() * 1000.0 / f64::from(rounds),
+            mean.as_secs_f64() * 1000.0,
             worst.as_millis(),
-            cpu.as_secs_f64() * 1000.0 / f64::from(rounds),
-            sampler.measure(std::time::Instant::now()).gpu
+            cycles as f64 / f64::from(rounds) / 1e6,
+            sampler.measure(Instant::now()).gpu
+        );
+        assert!(mean < BUDGET, "{mean:?} a sample on average");
+    }
+
+    /// CPU cycles this process has used. Finer than its process times, which
+    /// move only at the clock's tick.
+    fn process_cycles() -> u64 {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> windows::core::BOOL;
+        }
+        let mut cycles = 0;
+        // SAFETY: the pseudo-handle of this process; writes one u64.
+        let read = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut cycles) };
+        assert!(read.as_bool());
+        cycles
+    }
+
+    /// `PERFORMANCE_INFORMATION`: a second source of the RAM figures. The
+    /// memory sizes are in pages.
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)] // Windows fills it all; only some fields are read.
+    struct PerformanceInformation {
+        cb: u32,
+        commit_total: usize,
+        commit_limit: usize,
+        commit_peak: usize,
+        physical_total: usize,
+        physical_available: usize,
+        system_cache: usize,
+        kernel_total: usize,
+        kernel_paged: usize,
+        kernel_nonpaged: usize,
+        page_size: usize,
+        handles: u32,
+        processes: u32,
+        threads: u32,
+    }
+
+    /// Physical memory, total and available, in bytes.
+    fn physical_memory() -> (u64, u64) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32GetPerformanceInfo(
+                info: *mut PerformanceInformation,
+                cb: u32,
+            ) -> windows::core::BOOL;
+        }
+        let mut info = PerformanceInformation::default();
+        let size = size_of::<PerformanceInformation>() as u32;
+        // SAFETY: writes at most `size` bytes of `info`.
+        let read = unsafe { K32GetPerformanceInfo(&mut info, size) };
+        assert!(read.as_bool());
+        let page = info.page_size as u64;
+        (
+            info.physical_total as u64 * page,
+            info.physical_available as u64 * page,
+        )
+    }
+
+    /// GO-050: the physical figures, not those of the commit limit (RAM and
+    /// page file) or of the address space.
+    #[test]
+    fn the_ram_figures_are_those_of_the_physical_memory() {
+        // What other programs may take or free between two reads.
+        const SLACK: u64 = 256 << 20;
+        let (total, before) = physical_memory();
+        let memory = read_memory().expect("RAM is read");
+        let (_, after) = physical_memory();
+
+        assert!(
+            memory.total.abs_diff(total) <= 16 << 20,
+            "total {} against {total}",
+            memory.total
+        );
+        let low = before.min(after).saturating_sub(SLACK);
+        let high = before.max(after) + SLACK;
+        assert!(
+            (low..=high).contains(&memory.available),
+            "available {} against {before} and {after}",
+            memory.available
         );
     }
 
-    /// CPU time this process has used, kernel and user.
-    fn process_cpu() -> std::time::Duration {
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-        let (mut a, mut b, mut kernel, mut user) = (
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
+    /// One processor's `SystemProcessorPerformanceInformation`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    #[allow(dead_code)] // Windows fills it all; only the times are read.
+    struct ProcessorTimes {
+        idle: i64,
+        kernel: i64,
+        user: i64,
+        reserved: [i64; 2],
+        interrupts: u32,
+    }
+
+    /// The CPU times summed over the processors: a second source for
+    /// [`read_cpu_times`].
+    fn summed_cpu_times() -> CpuTimes {
+        #[link(name = "ntdll", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn NtQuerySystemInformation(
+                class: i32,
+                info: *mut ProcessorTimes,
+                len: u32,
+                returned: *mut u32,
+            ) -> i32;
+        }
+        // The information class `SystemProcessorPerformanceInformation`.
+        const PROCESSOR_PERFORMANCE: i32 = 8;
+        let mut all = [ProcessorTimes::default(); 256];
+        let size = size_of_val(&all) as u32;
+        let mut returned = 0;
+        // SAFETY: writes at most `size` bytes of `all` and says how many.
+        let status = unsafe {
+            NtQuerySystemInformation(PROCESSOR_PERFORMANCE, all.as_mut_ptr(), size, &mut returned)
+        };
+        assert_eq!(status, 0);
+        let all = &all[..returned as usize / size_of::<ProcessorTimes>()];
+        CpuTimes {
+            idle: all.iter().map(|p| p.idle).sum::<i64>() as u64,
+            kernel: all.iter().map(|p| p.kernel).sum::<i64>() as u64,
+            user: all.iter().map(|p| p.user).sum::<i64>() as u64,
+        }
+    }
+
+    /// GO-051: each figure is the one its name says. The counters only go up,
+    /// so what is read between two other reads lies between them.
+    #[test]
+    fn the_cpu_times_are_those_windows_counts_per_processor() {
+        // One second in 100 ns units: far less than the three differ by.
+        const SLACK: u64 = 10_000_000;
+        let before = summed_cpu_times();
+        let ours = read_cpu_times().expect("the CPU times are read");
+        let after = summed_cpu_times();
+
+        for (name, low, value, high) in [
+            ("idle", before.idle, ours.idle, after.idle),
+            ("kernel", before.kernel, ours.kernel, after.kernel),
+            ("user", before.user, ours.user, after.user),
+        ] {
+            assert!(
+                value + SLACK >= low && value <= high + SLACK,
+                "{name}: {value} is not between {low} and {high}"
+            );
+        }
+    }
+
+    /// A strip that asks no GPU and has no thermal zone counter.
+    fn without_sensors() -> Sampler {
+        Sampler {
+            tiles: Tiles::default(),
+            gpu: gpu::Sampler::without_a_gpu(),
+            temperature: None,
+        }
+    }
+
+    #[test]
+    fn a_pc_without_the_temperature_counter_has_no_sensor() {
+        let tile = without_sensors().measure(Instant::now()).cpu;
+        assert_eq!(
+            (tile.value.as_str(), tile.sub.as_str()),
+            ("N/A", "No sensor")
         );
-        // SAFETY: the pseudo-handle of this process; writes four FILETIMEs.
-        let _ =
-            unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut kernel, &mut user) };
-        std::time::Duration::from_nanos((filetime_u64(kernel) + filetime_u64(user)) * 100)
+    }
+
+    /// GO-056: the strip asked again at once reads nothing.
+    #[test]
+    fn a_sample_reads_again_only_after_a_while() {
+        let mut sampler = without_sensors();
+        sampler.sample();
+        assert!(sampler.tiles.last_at.is_some());
+
+        // Tiles that no read could give, as if they had just been shown.
+        let mut marker = SystemStats::default();
+        marker.ram.value = "marker".into();
+        let at = Instant::now();
+        sampler.tiles.shown = Some(marker.clone());
+        sampler.tiles.last_at = Some(at);
+        assert_eq!(sampler.sample(), marker);
+        assert_eq!(sampler.tiles.last_at, Some(at));
+
+        // At the timer's next tick it reads.
+        let earlier = at - Duration::from_secs(2);
+        sampler.tiles.last_at = Some(earlier);
+        assert_ne!(sampler.sample(), marker);
+        assert!(sampler.tiles.last_at > Some(earlier));
     }
 
     #[test]
@@ -528,6 +708,108 @@ mod tests {
             assert_eq!((tile.value.as_str(), tile.usage), ("N/A", -1));
             assert_eq!(tile.usage_text.as_str(), COULD_NOT_READ);
         }
+    }
+
+    #[test]
+    fn the_whole_ram_tile_has_no_temperature() {
+        let gb = 1024 * 1024 * 1024;
+        let tile = ram_metric(Some(Memory {
+            total: 16 * gb,
+            available: 4 * gb,
+        }));
+        // Every field, so that no temperature can hide in one (GO-055).
+        assert_eq!(
+            tile,
+            MetricView {
+                value: "12.0 GB".into(),
+                sub: "Used".into(),
+                usage: 75,
+                usage_text: "75% usage".into(),
+                stale: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_ram_read_shows_the_last_figure_as_stale_then_the_error() {
+        let gb = 1024 * 1024 * 1024;
+        let mut tiles = Tiles::default();
+        let gpu = named_gpu();
+        let t0 = Instant::now();
+        let second = Duration::from_secs(1);
+        let good = Some(Memory {
+            total: 16 * gb,
+            available: 4 * gb,
+        });
+        assert!(!tiles.stats(t0, None, good, &gpu, TEMP).ram.stale);
+
+        // A read of no memory at all is a failed one too.
+        let nothing = Some(Memory {
+            total: 0,
+            available: 0,
+        });
+        for (after, failed) in [(2u32, None), (4, nothing)] {
+            let tile = tiles
+                .stats(t0 + after * second, None, failed, &gpu, TEMP)
+                .ram;
+            assert!(tile.stale);
+            assert_eq!((tile.value.as_str(), tile.usage), ("12.0 GB", 75));
+            assert_eq!(tile.usage_text.as_str(), format!("Last read {after}s ago"));
+        }
+
+        let tile = tiles.stats(t0 + 9 * second, None, None, &gpu, TEMP).ram;
+        assert!(!tile.stale);
+        assert_eq!((tile.value.as_str(), tile.usage), ("N/A", -1));
+        assert_eq!(tile.usage_text.as_str(), COULD_NOT_READ);
+    }
+
+    /// GO-054: what the GPU fails to give takes nothing from the other tiles.
+    #[test]
+    fn a_gpu_failure_leaves_the_cpu_and_ram_tiles_live() {
+        let gb = 1024 * 1024 * 1024;
+        let memory = |free: u64| {
+            Some(Memory {
+                total: 16 * gb,
+                available: free * gb,
+            })
+        };
+        let mut tiles = Tiles::default();
+        let t0 = Instant::now();
+        let second = Duration::from_secs(1);
+        let good = gpu::Reading {
+            usage: Some(42),
+            temperature: Some(61.0),
+            ..named_gpu()
+        };
+        let unreadable = gpu::Reading {
+            usage_unavailable: true,
+            ..named_gpu()
+        };
+        let no_adapter = gpu::Reading {
+            adapter_failed: true,
+            ..gpu::Reading::default()
+        };
+        tiles.stats(t0, Some(times(0, 0, 0)), memory(4), &good, TEMP);
+        let now = Some(times(75, 80, 20));
+        tiles.stats(t0 + 2 * second, now, memory(4), &good, TEMP);
+
+        let now = Some(times(125, 160, 40));
+        let stats = tiles.stats(t0 + 4 * second, now, memory(8), &unreadable, TEMP);
+        assert!(stats.gpu.stale);
+        assert_eq!((stats.cpu.usage, stats.cpu.stale), (50, false));
+        assert_eq!(
+            (stats.ram.value.as_str(), stats.ram.stale),
+            ("8.0 GB", false)
+        );
+
+        let now = Some(times(135, 240, 60));
+        let stats = tiles.stats(t0 + 12 * second, now, memory(2), &no_adapter, TEMP);
+        assert_eq!(stats.gpu.usage_text.as_str(), "GPU unavailable");
+        assert_eq!((stats.cpu.usage, stats.cpu.stale), (90, false));
+        assert_eq!(
+            (stats.ram.value.as_str(), stats.ram.stale),
+            ("14.0 GB", false)
+        );
     }
 
     /// A thermal read that worked, at 40 °C.

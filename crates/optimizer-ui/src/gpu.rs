@@ -443,27 +443,45 @@ impl Sampler {
 
     /// A driver reset or reinstall can give an adapter a new LUID. No counter
     /// names the old one again, which would read as an idle GPU for good.
-    /// `IsCurrent` says, without listing anything, whether DXGI's adapters
+    /// `is_current` says, without listing anything, whether DXGI's adapters
     /// changed. Only then are they listed again, and the sources reopened if
     /// the GPU to show has another LUID.
-    fn follow_adapter_changes(&mut self) {
-        let current = self
-            .factory
-            .as_ref()
-            // SAFETY: a plain COM call.
-            .is_none_or(|f| unsafe { f.IsCurrent() }.as_bool());
-        if current {
+    fn follow_adapter_changes(
+        &mut self,
+        is_current: impl FnOnce(&IDXGIFactory1) -> bool,
+        list: impl FnOnce() -> Option<(IDXGIFactory1, Vec<Adapter>)>,
+    ) {
+        if self.factory.as_ref().is_none_or(is_current) {
             return;
         }
         // A factory keeps its list, so a new one is made. If that fails, the
         // next sample tries again.
-        let Some((factory, adapters)) = try_adapters() else {
+        let Some((factory, adapters)) = list() else {
             return;
         };
         self.factory = Some(factory);
-        let listed = main_adapter(&adapters);
+        self.take_listing(&adapters);
+    }
+
+    /// Reopens the sources if the GPU to show, of `adapters` as listed anew,
+    /// has another LUID than the open one.
+    fn take_listing(&mut self, adapters: &[Adapter]) {
+        let listed = main_adapter(adapters);
         if is_replaced(self.adapter.as_ref(), listed) {
             self.open(listed.cloned());
+        }
+    }
+
+    /// A sampler that asks no GPU for anything.
+    #[cfg(test)]
+    pub(crate) fn without_a_gpu() -> Self {
+        Self {
+            factory: None,
+            adapter: None,
+            adapters_failed: false,
+            usage: None,
+            temperature: None,
+            primed: false,
         }
     }
 
@@ -474,7 +492,18 @@ impl Sampler {
     }
 
     pub fn sample(&mut self) -> Reading {
-        self.follow_adapter_changes();
+        // SAFETY: a plain COM call.
+        self.sample_following(|f| unsafe { f.IsCurrent() }.as_bool(), try_adapters)
+    }
+
+    /// [`Sampler::sample`], with the way to ask DXGI whether its list is still
+    /// current and the way to list anew, so that a change can be tested.
+    fn sample_following(
+        &mut self,
+        is_current: impl FnOnce(&IDXGIFactory1) -> bool,
+        list: impl FnOnce() -> Option<(IDXGIFactory1, Vec<Adapter>)>,
+    ) -> Reading {
+        self.follow_adapter_changes(is_current, list);
         let Some(adapter) = &self.adapter else {
             return Reading {
                 adapter_failed: self.adapters_failed,
@@ -612,6 +641,91 @@ mod tests {
         assert!(is_replaced(Some(&gpu(1)), None));
         assert!(is_replaced(None, Some(&gpu(1))));
         assert!(!is_replaced(None, None));
+    }
+
+    #[test]
+    fn a_new_listing_opens_the_gpu_under_its_new_luid() {
+        // Ids that no adapter of this PC has, so no temperature is opened.
+        let card = |low| Adapter {
+            name: "made-up card".into(),
+            luid: Luid {
+                high: u32::MAX,
+                low,
+            },
+            dedicated: 6 << 30,
+        };
+        // A real factory, for the listing to hand on.
+        let listed = |adapters: Vec<Adapter>| {
+            let (factory, _) = try_adapters().expect("DXGI opens");
+            Some((factory, adapters))
+        };
+        let mut sampler = Sampler {
+            factory: listed(Vec::new()).map(|(factory, _)| factory),
+            adapter: Some(card(1)),
+            primed: true,
+            ..Sampler::without_a_gpu()
+        };
+        // Nothing changed, as DXGI says of a factory just made: not listed.
+        assert_eq!(sampler.sample().name.as_deref(), Some("made-up card"));
+        assert_eq!(sampler.adapter, Some(card(1)));
+
+        // Changed, but it cannot be listed: the next sample tries again.
+        sampler.sample_following(|_| false, || None);
+        assert_eq!(sampler.adapter, Some(card(1)));
+        // Listed anew, with the same card under the same id: nothing starts
+        // over.
+        sampler.sample_following(|_| false, || listed(vec![card(1)]));
+        assert!(sampler.usage.is_none());
+
+        // After a driver reset: the counters are opened again, and this
+        // sample is only their baseline.
+        let reading = sampler.sample_following(|_| false, || listed(vec![card(2)]));
+        assert_eq!(sampler.adapter, Some(card(2)));
+        assert_eq!(reading.usage, None);
+        // A PC without the GPU counters has none to open.
+        assert_eq!(sampler.usage.is_some(), UsageCounter::open().is_some());
+
+        // The card is gone.
+        let reading = sampler.sample_following(|_| false, || listed(Vec::new()));
+        assert_eq!(reading.name, None);
+        assert_eq!(sampler.adapter, None);
+        assert!(sampler.usage.is_none());
+    }
+
+    /// Windows' software renderer is listed by DXGI and is not a GPU to show.
+    #[test]
+    fn the_software_renderer_is_not_listed() {
+        let (factory, listed) = try_adapters().expect("DXGI opens");
+        let software = (0..)
+            // SAFETY: plain COM calls; the error ends the list.
+            .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
+            .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .find(|desc| desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0)
+            .expect("DXGI lists its software renderer");
+        assert!(
+            listed
+                .iter()
+                .all(|a| a.luid != Luid::from(software.AdapterLuid)),
+            "{listed:?}"
+        );
+    }
+
+    /// The LUID that DXGI gives is the one the counters name. Run by hand:
+    /// `cargo test -p optimizer-ui the_counters_name_the_gpu -- --ignored`.
+    #[test]
+    #[ignore = "reads the live GPU counters; the main GPU must be in use"]
+    fn the_counters_name_the_gpu_that_dxgi_lists() {
+        let (_, adapters) = try_adapters().expect("DXGI opens");
+        let main = main_adapter(&adapters).expect("this PC has a GPU");
+        let mut counter = UsageCounter::open().expect("the GPU Engine counters open");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let items = counter.read().expect("the counters read");
+        assert!(
+            items
+                .iter()
+                .any(|(name, _)| parse_instance(name).is_some_and(|e| e.luid == main.luid)),
+            "no counter instance names {main:?}; is it awake?"
+        );
     }
 
     #[test]

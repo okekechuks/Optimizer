@@ -253,7 +253,7 @@ pub mod testing {
     use std::time::{Duration, Instant};
     use windows::Win32::System::Threading::{
         BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_TERMINATE, TerminateProcess,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
 
     /// A real, harmless process outside the Windows folder: a copy of ping
@@ -444,10 +444,14 @@ pub mod testing {
 
     impl Drop for Family {
         fn drop(&mut self) {
-            let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+            let access =
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
             if let Ok(process) = open(&self.child_target(), access) {
                 // SAFETY: a valid handle to the program this test started.
                 let _ = unsafe { TerminateProcess(process.0, 1) };
+                // Its file cannot be removed until it has ended.
+                // SAFETY: as above.
+                let _ = unsafe { WaitForSingleObject(process.0, 5000) };
             }
             let _ = self.parent.kill();
             let _ = self.parent.wait();

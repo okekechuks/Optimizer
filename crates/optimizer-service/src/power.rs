@@ -148,12 +148,33 @@ fn source_from(ac_line: u8, battery_flag: u8) -> PowerSource {
 /// the plan exists, and the user is not already on a performance plan.
 /// Skips, with the reason, anything else.
 pub fn use_high_performance(journal: &mut Journal, session_id: u64) -> ApplyOutcome {
-    let outcome = match check(power_source(), &schemes(), HIGH_PERFORMANCE) {
-        Ok(()) => switch_to(journal, session_id, HIGH_PERFORMANCE),
-        Err(why) => ApplyOutcome::Skipped(why),
-    };
+    use_high_performance_on(journal, session_id, power_source())
+}
+
+/// [`use_high_performance`] on a PC whose power comes from `source`.
+fn use_high_performance_on(
+    journal: &mut Journal,
+    session_id: u64,
+    source: PowerSource,
+) -> ApplyOutcome {
+    let outcome = switch_if_allowed(journal, session_id, source, &schemes(), HIGH_PERFORMANCE);
     log_info!("power scheme: {outcome:?}");
     outcome
+}
+
+/// Switches to `target` for `session_id`, if policy allows it on `source`
+/// with the `available` plans.
+fn switch_if_allowed(
+    journal: &mut Journal,
+    session_id: u64,
+    source: PowerSource,
+    available: &[Scheme],
+    target: Scheme,
+) -> ApplyOutcome {
+    match check(source, available, target) {
+        Ok(()) => switch_to(journal, session_id, target),
+        Err(why) => ApplyOutcome::Skipped(why),
+    }
 }
 
 /// Policy, before anything is read from the active scheme.
@@ -321,29 +342,51 @@ fn win32(what: &str, code: WIN32_ERROR) -> ErrorInfo {
     )
 }
 
+/// Temporary power plans for tests, here and in other modules.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
-    use crate::journal::Status;
-    use crate::operation::OperationRestorer;
-    use crate::process_target::testing::temp_dir;
-    use std::sync::Mutex;
-    use windows::Win32::System::Power::{
-        PowerDeleteScheme, PowerDuplicateScheme, PowerWriteACValueIndex,
-    };
+    use std::cell::RefCell;
+    use std::rc::{Rc, Weak};
+    use std::sync::{Mutex, MutexGuard};
+    use windows::Win32::System::Power::{PowerDeleteScheme, PowerDuplicateScheme};
 
     /// Tests that switch the machine's plan run one at a time.
     static MACHINE: Mutex<()> = Mutex::new(());
 
+    /// One test's turn with the machine's plan.
+    pub type Turn = Rc<MutexGuard<'static, ()>>;
+
+    /// This thread's turn, waiting for it while another test has it. Asked
+    /// for again on the same thread it is the same turn, so a test can hold
+    /// it and make several plans.
+    pub fn machine() -> Turn {
+        thread_local! {
+            static HELD: RefCell<Weak<MutexGuard<'static, ()>>> =
+                const { RefCell::new(Weak::new()) };
+        }
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            held.upgrade().unwrap_or_else(|| {
+                let turn = Rc::new(MACHINE.lock().unwrap_or_else(|p| p.into_inner()));
+                *held = Rc::downgrade(&turn);
+                turn
+            })
+        })
+    }
+
     /// A copy of the active plan, deleted on drop after the original plan
     /// is active again.
-    struct TempScheme {
-        scheme: Scheme,
-        original: Scheme,
+    pub struct TempScheme {
+        pub scheme: Scheme,
+        pub original: Scheme,
+        /// Held until the plan is deleted, so no other test sees it active.
+        _turn: Turn,
     }
 
     impl TempScheme {
-        fn new() -> Self {
+        pub fn new() -> Self {
+            let turn = machine();
             let original = PowerScheme.read(&ActiveScheme {}).unwrap();
             let mut copy: *mut GUID = std::ptr::null_mut();
             let source = original.guid();
@@ -354,10 +397,14 @@ mod tests {
             unsafe {
                 let _ = LocalFree(Some(HLOCAL(copy.cast())));
             }
-            Self { scheme, original }
+            Self {
+                scheme,
+                original,
+                _turn: turn,
+            }
         }
 
-        fn activate(&self, scheme: Scheme) {
+        pub fn activate(&self, scheme: Scheme) {
             let guid = scheme.guid();
             // SAFETY: as in `write`.
             assert_eq!(
@@ -377,6 +424,16 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{TempScheme, machine};
+    use super::*;
+    use crate::journal::Status;
+    use crate::operation::OperationRestorer;
+    use crate::process_target::testing::temp_dir;
+    use windows::Win32::System::Power::{PowerDeleteScheme, PowerWriteACValueIndex};
 
     fn active() -> Scheme {
         PowerScheme.read(&ActiveScheme {}).unwrap()
@@ -404,7 +461,7 @@ mod tests {
         }
         // This machine has plans, and the active one is among them, with a
         // personality Windows can read.
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         assert!(schemes().contains(&active()));
         assert!(favours_performance(active()).is_some());
     }
@@ -437,8 +494,49 @@ mod tests {
     }
 
     #[test]
+    fn on_battery_or_an_unknown_source_nothing_is_recorded_or_switched() {
+        let _machine = machine();
+        let temp = TempScheme::new();
+        let dir = temp_dir("power-g");
+        let mut journal = Journal::open(Some(&dir));
+        let available = [temp.scheme];
+        let on = |journal: &mut Journal, source: PowerSource| {
+            switch_if_allowed(journal, 1, source, &available, temp.scheme)
+        };
+        for (source, expected) in [
+            (PowerSource::Battery, "battery"),
+            (PowerSource::Unknown, "plugged in"),
+        ] {
+            // What Start calls, then the same with a plan this PC has for
+            // certain. A switch that got through is undone when `temp` drops.
+            for outcome in [
+                use_high_performance_on(&mut journal, 1, source),
+                on(&mut journal, source),
+            ] {
+                assert!(
+                    matches!(&outcome, ApplyOutcome::Skipped(why) if why.contains(expected)),
+                    "{source:?}: {outcome:?}"
+                );
+            }
+            assert_eq!(active(), temp.original, "{source:?}");
+        }
+        assert!(journal.records().is_empty());
+        // The same call on AC switches, so it was the source that stopped it.
+        let outcome = on(&mut journal, PowerSource::Ac);
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(active(), temp.scheme);
+        let summary = journal.restore_incomplete(&[&OperationRestorer(PowerScheme)]);
+        assert_eq!((summary.restored, summary.remaining), (1, 0));
+        assert_eq!(active(), temp.original);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn switching_records_the_users_plan_and_restore_puts_it_back() {
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         let temp = TempScheme::new();
         let dir = temp_dir("power-a");
         let mut journal = Journal::open(Some(&dir));
@@ -465,7 +563,7 @@ mod tests {
 
     #[test]
     fn a_plan_the_user_picks_meanwhile_is_kept() {
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         let target = TempScheme::new();
         let users = TempScheme::new();
         let dir = temp_dir("power-b");
@@ -485,7 +583,7 @@ mod tests {
 
     #[test]
     fn a_performance_plan_already_active_is_left_alone() {
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         let dir = temp_dir("power-c");
         let mut journal = Journal::open(Some(&dir));
         // Only checkable where High performance exists; the policy check
@@ -511,7 +609,7 @@ mod tests {
 
     #[test]
     fn a_copy_of_a_performance_plan_is_left_alone() {
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         let users = TempScheme::new();
         let target = TempScheme::new();
         // As `powercfg -duplicatescheme` of Ultimate Performance would make:
@@ -543,7 +641,7 @@ mod tests {
 
     #[test]
     fn a_deleted_original_plan_is_not_restorable_and_not_retried() {
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         let users = TempScheme::new();
         users.activate(users.scheme);
         let mut target = TempScheme::new(); // its original is the user's copy
@@ -569,7 +667,7 @@ mod tests {
 
     #[test]
     fn a_plan_that_no_longer_exists_is_not_written() {
-        let _machine = MACHINE.lock().unwrap_or_else(|p| p.into_inner());
+        let _machine = machine();
         let gone = Scheme(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
         let dir = temp_dir("power-d");
         let mut journal = Journal::open(Some(&dir));

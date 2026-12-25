@@ -117,10 +117,17 @@ component Pressable inherits FocusScope {
 
     accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.activated(); }
+    // A disabled control says so, and neither a screen reader nor a key
+    // activates it: the TouchArea alone only stops the mouse.
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.activated();
+        }
+    }
 
     key-pressed(event) => {
-        if (event.text == " " || event.text == Key.Return) {
+        if (root.enabled && (event.text == " " || event.text == Key.Return)) {
             root.activated();
             return accept;
         }
@@ -829,7 +836,7 @@ export component MainWindow inherits Window {
                             locked: root.options-locked;
                         }
                         if root.bg-pause-updates && !root.options-locked : Text {
-                            text: "Pauses Windows Update and cuts app updaters off the internet until Stop. Security updates wait too. Microsoft Store app updates are not held.";
+                            text: "Pauses Windows Update and cuts app updaters off the internet until Stop. Security updates wait too. Microsoft Store app updates are not held. Edge and Microsoft 365 updates may still download.";
                             font-size: 11px;
                             wrap: word-wrap;
                             color: root.text-secondary;

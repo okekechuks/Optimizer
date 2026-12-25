@@ -56,8 +56,8 @@ The installed build was commit dcfac37, service protocol 10. Neither run was tri
 3. **Process tracing needs administrator rights.** The service runs as SYSTEM, so this does not affect normal use. A service run by hand without rights falls back to reading the process list every 2 seconds, and says so in its log.
 4. **A blocked program could get the internet back for a moment. Found 25 December 2026.**
    - **What happened:** in session 26, a short-lived second copy of a blocked program exited while it was being read. It read as "could not be verified", so the service lifted the block on the file (`go-netprobe2.exe`), then blocked it again at once.
-   - **What changed:** in the source, one unread process no longer lifts a block. TEST-PENDING
-   - **When it is still lifted:** the same process is unread again on the next update and a fresh list of the processes still has it, or a reason that was read keeps the file online. TEST-PENDING
+   - **What changed:** in the source, one unread process no longer lifts a block. This is unit tested with fake rules and not yet run live.
+   - **When it is still lifted:** the same process is unread again on the next update and a fresh list of the processes still has it, or a reason that was read keeps the file online.
    - **Still true:** the build installed during the run (commit dcfac37) has the bug.
 
 ## Not supported, or not tested

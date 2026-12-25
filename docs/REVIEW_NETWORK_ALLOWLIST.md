@@ -179,7 +179,7 @@ The live runs named here used the installed build of commit dcfac37, with Fortni
 | A new program is decided when it starts | Built as a check every 2 s. A program started during the live run was blocked after 3.5 s. |
 | Stop, crash and recovery remove every rule | Stop: live with the update hold's rules only (13 and 19 December, ADR-041 and ADR-043), and Windows listed no rule after. In the run with the full block, Restore network had removed the rules before Stop; unit tests with fake rules cover Stop there. Killed service: live with the updater rules only (ADR-045). Shutdown or restart during a session: not run. |
 | A process that cannot be read keeps its file online | Built. Live, a short-lived copy that had exited lifted a block for a moment. |
-| The fix for that | One unread process lifts a block only if it is unread again on the next update and a fresh list of the processes still has it. TEST-PENDING |
+| The fix for that | One unread process lifts a block only if it is unread again on the next update and a fresh list of the processes still has it. Unit tested with fake rules, not run live. |
 | Blocks scoped to the user (test T2) | Not built. A Block applies to every user who runs the file. |
 
 Section 5 still describes what Step 1's rules do not reach, with two changes that came with ADR-041: app updaters are cut by file name even where a service runs them, and Windows Update is paused for the session, so its downloads no longer simply keep going. The pause is not a network rule.
@@ -194,7 +194,7 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | 4. Loopback, address range, protocol and package conditions | Loopback only, as "not loopback". The rest is not built. |
 | 5. The `FilterSpec` comment | Not fixed. |
 | 6. Replace a policy in one transaction | Not built. |
-| 7. Periodic check | Added 25 December: every 30 s, only in a session that can follow programs. It differs from the design: the session stays Active and reports `NetworkRulesLost` instead of moving to Attention Required. The block is not applied again. TEST-PENDING |
+| 7. Periodic check | Added 25 December: every 30 s, only in a session that can follow programs. It differs from the design: the session stays Active and reports `NetworkRulesLost` instead of moving to Attention Required. The block is not applied again. Unit tested with fake rules; the 30 s timer and the real query of Windows are not tested and have not run. |
 | 8. List of blocked connections | Not built. |
 
 ### Risks (section 6)
@@ -206,7 +206,7 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | The user's own tools are cut | The list before Start names them. The command behind Restore network ran live; no click on the button is recorded. |
 | Packaged apps | T6 not run. No claim is made. |
 | The service crashes | The rules go with the dynamic session, shown by test and by a live kill. |
-| The filtering engine restarts | The 30 s check reports that the block ended. A real engine restart has not been tried. TEST-PENDING |
+| The filtering engine restarts | The 30 s check is built to report that the block ended. It is unit tested with fake rules; a real engine restart has not been tried. |
 | A third-party firewall or VPN | Not tested (GO-047), not detected and not reported. NetLimiter and Windscribe services were running live and the block still refused the test program; that is not a conflict test. |
 | Program paths change | A new path is decided when its program is seen. Not tested. A file that cannot be blocked is counted as failed and shown. |
 | Update traffic is expected to drop | The report says what was restricted. The cap is not built (D5). |
@@ -219,7 +219,7 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | T2 | Not run: there is no user condition. |
 | T3 | Not run. |
 | T4 | Partly. A rule added later cut an open TCP connection on loopback (13 December). ICMP has no test, and no figure for how fast is recorded. |
-| T4, UDP | A test against 192.0.2.1 was written on 25 December. TEST-PENDING |
+| T4, UDP | A test against 192.0.2.1 was written on 25 December. Not run: it needs administrator rights. |
 | T5 | Not run. |
 | T6 | Not run. |
 | T7 | Passed on 13 December with a Windows Firewall rule, not a test sublayer. |
@@ -227,7 +227,7 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | T9, T10 | Not run. Step 2 is not built. |
 | Step 1's own tests | Applied and removed live (Restore network did the removing). A killed service was tried with the updater rules, not with the full block. |
 | Remote hosts (GO-043) | IPv4 to 192.0.2.1 was refused (13 December). |
-| Remote IPv6 (GO-043) | A test against 2001:db8::1 was written on 25 December; it skips where there is no IPv6 route. It also asserts that UDP over IPv6 is refused. TEST-PENDING |
+| Remote IPv6 (GO-043) | A test against 2001:db8::1 was written on 25 December; it skips where there is no IPv6 route. It also asserts that UDP over IPv6 is refused. Not run: it needs administrator rights. |
 
 Of the claims in section 9: c5 is shown for TCP only, its re-check of an open connection only on loopback, and c7 for a crash only, not for a stopped engine. c4 and c6 are not measured.
 

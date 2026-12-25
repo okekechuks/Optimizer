@@ -953,7 +953,7 @@ fn read_only(file: &Path) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
@@ -1315,6 +1315,168 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         fs::set_permissions(&file, permissions).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_replaces_the_journal_and_never_writes_into_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = temp_dir("in-place");
+        let mut journal = Journal::open(Some(&dir));
+        journal.begin(new_record(1, "a")).unwrap();
+        let file = dir.join(FILE_NAME);
+        let before = fs::read(&file).unwrap();
+        // Others may read and write the file, but not rename over it or
+        // delete it. A save that wrote or copied into it would get through.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&file)
+            .unwrap();
+        assert!(matches!(
+            journal.begin(new_record(1, "b")),
+            Err(JournalError::Io(_))
+        ));
+        assert_eq!(fs::read(&file).unwrap(), before, "written in place");
+        assert_eq!(journal.records().len(), 1);
+        drop(held);
+        journal.begin(new_record(1, "b")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The records already in the journal of the kill test.
+    const STANDING: usize = 64;
+
+    /// A record with two states near their size limit, different for each
+    /// `n`, so a journal of them takes a while to write.
+    fn large_record(n: usize) -> NewRecord {
+        let text = format!("{n:04}").repeat(950);
+        NewRecord {
+            desired: json!({"text": text}),
+            ..new_record(1, &text)
+        }
+    }
+
+    /// Runs as a child process of `a_kill_during_a_save_leaves_a_whole_journal`:
+    /// records and closes one more change, over and over, until it is killed.
+    #[test]
+    fn crash_child_saves() {
+        let Ok(dir) = std::env::var("GO_JOURNAL_SAVES_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mut journal = Journal::open(Some(&dir));
+        fs::write(dir.join("saving"), "").unwrap();
+        // Bounded, so a child whose parent died first ends by itself.
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until {
+            let id = journal.begin(large_record(STANDING)).unwrap();
+            journal.mark_restored(id).unwrap();
+        }
+    }
+
+    /// Whether `file` is not in its folder right now. Only its attributes are
+    /// asked for, so the child's rename over it is not disturbed.
+    fn missing(file: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError};
+        use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path that outlives the calls.
+        unsafe {
+            GetFileAttributesW(PCWSTR(wide.as_ptr())) == INVALID_FILE_ATTRIBUTES
+                && GetLastError() == ERROR_FILE_NOT_FOUND
+        }
+    }
+
+    #[test]
+    fn a_kill_during_a_save_leaves_a_whole_journal() {
+        let dir = temp_dir("killed");
+        let mut journal = Journal::open(Some(&dir));
+        for n in 0..STANDING {
+            journal.begin(large_record(n)).unwrap();
+        }
+        let file = dir.join(FILE_NAME);
+        let tmp = dir.join("journal.json.tmp");
+        let saving = dir.join("saving");
+        // The delays before each kill: pseudo-random, the same every run.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut newest = STANDING as u64;
+        // Kills that fell inside a save: its temporary file was left behind.
+        let mut inside = 0;
+        for kill in 0..40 {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&saving);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "journal::tests::crash_child_saves",
+                    "--test-threads=1",
+                ])
+                .env("GO_JOURNAL_SAVES_DIR", &dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !saving.exists()
+                && child.try_wait().unwrap().is_none()
+                && Instant::now() < deadline
+            {
+                sleep(Duration::from_millis(1));
+            }
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Looked for all the while: a save that deleted the journal before
+            // renaming over it would leave a moment with none, and a missing
+            // journal loads as an empty one without a word.
+            let until = Instant::now() + Duration::from_micros(seed % 100_000);
+            let mut gone = false;
+            while Instant::now() < until {
+                gone |= missing(&file);
+            }
+            let running = child.try_wait().unwrap().is_none();
+            // Ends it wherever it is: no destructor or handler of its runs.
+            let _ = child.kill();
+            child.wait().unwrap();
+            assert!(
+                running && saving.exists(),
+                "kill {kill}: the child was not saving"
+            );
+            assert!(!gone, "kill {kill}: the journal was missing during a save");
+            inside += usize::from(tmp.exists());
+
+            let mut after = Journal::open(Some(&dir));
+            assert_eq!(after.problem(), None, "kill {kill}");
+            // The standing records, and the child's own if it died between
+            // recording it and closing it.
+            let open: Vec<&Record> = after.incomplete().collect();
+            assert!(
+                (STANDING..=STANDING + 1).contains(&open.len()),
+                "kill {kill}: {} open records",
+                open.len()
+            );
+            for (n, record) in open.iter().enumerate() {
+                let whole = large_record(n);
+                assert!(
+                    record.original == whole.original && record.desired == whole.desired,
+                    "kill {kill}: record {} is not whole",
+                    record.id
+                );
+            }
+            let left: Vec<u64> = open.iter().skip(STANDING).map(|r| r.id).collect();
+            let last = after.records().iter().map(|r| r.id).max().unwrap();
+            assert!(last >= newest, "kill {kill}: the journal went back");
+            newest = last;
+            // Closed here, so each kill starts from the standing records alone.
+            for id in left {
+                after.mark_restored(id).unwrap();
+            }
+        }
+        assert!(inside > 0, "no kill fell inside a save");
+        assert!(newest > STANDING as u64, "the children saved nothing");
         fs::remove_dir_all(&dir).unwrap();
     }
 

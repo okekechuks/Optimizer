@@ -46,14 +46,14 @@ Toggles on screen (updated 25 December 2026):
 | Card | Toggle | State |
 |---|---|---|
 | Network Optimisation | Game-only internet isolation | Applied by the service, off by default |
-| Network Optimisation | Wi-Fi max performance while plugged in | Off, locked, "Not available in this version" TEST-PENDING |
+| Network Optimisation | Wi-Fi max performance while plugged in | Off, locked, "Not available in this version" |
 | Background Processes | Hold Windows & app updates | Applied by the service, on by default |
 | Background Processes | Throttle idle apps (EcoQoS) | Applied by the service, on by default |
 | Hardware Optimisation | High Performance power plan ("Only while plugged in") | Applied by the service, off by default |
-| Hardware Optimisation | Force High-Performance GPU | Off, locked, "Not available in this version" TEST-PENDING |
-| Hardware Optimisation | Keep hard disks spinning during play | Off, locked, "Not available in this version" TEST-PENDING |
+| Hardware Optimisation | Force High-Performance GPU | Off, locked, "Not available in this version" |
+| Hardware Optimisation | Keep hard disks spinning during play | Off, locked, "Not available in this version" |
 
-"Disable Nagle packet delay", "Purge standby RAM on start" and "Ultimate Performance CPU plan" are no longer on the screen (ADR-026, ADR-042). TEST-PENDING A title too long for one line wraps. TEST-PENDING
+"Disable Nagle packet delay", "Purge standby RAM on start" and "Ultimate Performance CPU plan" are no longer on the screen (ADR-026, ADR-042). A title too long for one line wraps. The table and this paragraph describe the current source. No test covers these switches, and they have not been seen on screen.
 
 The owner's "yes for m3" (25 December 2026) was read as accepting the review recommendations for the standby purge, the Ultimate Performance plan and disk sleep. The disk sleep go is conditional, and its condition is not met. The Nagle no-go, the Wi-Fi setting's conditional go and the deferral of the GPU preference follow the reviewer's recommendations. The owner has not yet confirmed them.
 
@@ -75,9 +75,9 @@ Rules:
 
 As built (25 December 2026):
 
-- The tiles are sampled every 2 s, and not while the window is hidden. They are not sampled while it is minimised either, and are refreshed when it comes back. TEST-PENDING No automated test covers the minimised case.
+- The tiles are sampled every 2 s, and not while the window is hidden. They are not sampled while it is minimised either, and are refreshed when it comes back. No automated test covers the minimised case, and it has not been tried on screen.
 - The CPU temperature is the Windows thermal zone `_TZ.THRM`, labelled "CPU temp" by owner decision (ADR-040). It is not proven to be the CPU's own sensor.
-- A PC without that zone shows "N/A" with "No sensor", not "Could not read". TEST-PENDING
+- A PC without that zone shows "N/A" with "No sensor", not "Could not read". This is unit tested and not yet seen on screen.
 
 ## 3. Optimisation categories
 
@@ -100,16 +100,16 @@ As built (25 December 2026):
 - "Game-only internet isolation" is step 1 of the allowlist: the service works out which program files nothing keeps online, and blocks those (ADR-038, ADR-039). Strict default-deny (step 2) is not built.
 - A warning shows under the switch. Before Start, a list shows the running programs that will lose the internet, each with **Keep online**.
 - During a session the card shows how many programs are offline, with **Show** and **Restore network**. The keep-online list is edited under Settings.
-- A session that follows programs checks about every 30 s that Windows still lists the block's rules. If it no longer does, the home card says "The network block ended: Windows no longer holds its rules." and turns amber. If a rule may be left behind, it says "The network block ended." and that restarting the PC removes it. Nothing is blocked again until Stop and Start. TEST-PENDING It says the same in a session that only holds updates and lost the rules on the updaters. TEST-PENDING This has not been run live: the filtering engine was not restarted.
+- A session that follows programs checks about every 30 s that Windows still lists the block's rules. If it no longer does, the home card says "The network block ended: Windows no longer holds its rules." and turns amber. If a rule may be left behind, it says "The network block ended." and that restarting the PC removes it. Nothing is blocked again until Stop and Start. It says the same in a session that only holds updates and lost the rules on the updaters. The texts are unit tested, and the check itself with fake rules; the 30 s timer is not tested. Nothing here has been seen on screen or run live: the filtering engine was not restarted.
 - Conflicts with third-party firewalls are not detected or reported.
-- The warning under the switch names app updaters as cut off. TEST-PENDING
-- Without game detection, programs that start later are not blocked, and dropped rules are not checked for. In a session that has cut programs off, the home card also says that no further programs will be cut off. TEST-PENDING The card cuts off text that is too long, and whether this note shows has not been seen on screen. TEST-PENDING
+- The warning under the switch names app updaters as cut off (not yet seen on screen).
+- Without game detection, programs that start later are not blocked, and dropped rules are not checked for. In a session that has cut programs off, the home card also says that no further programs will be cut off. The card cuts off text that is too long, and whether this note shows has not been seen on screen.
 
 ### 3.2 Background Processes
 
 Initial purpose: reduce avoidable background resource use.
 
-As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. TEST-PENDING
+As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. It shows while the switch is on and no session runs. It is not yet seen on screen.
 
 Potential controls:
 

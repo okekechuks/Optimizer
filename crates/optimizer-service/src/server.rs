@@ -131,6 +131,9 @@ struct Shared {
     network: Mutex<Option<NetworkBlock>>,
     /// Opens the WFP rules of a session; a fake in tests.
     open_network: OpenRules,
+    /// How often the follow task checks that the network rules are still
+    /// listed: [`NETWORK_CHECK_INTERVAL`], shorter in tests.
+    network_check_interval: Duration,
     /// Whether the journal could be opened. Fixed at startup, so Start can
     /// check it without waiting for a restore that holds the lock. An
     /// unusable journal is only looked at again when the service restarts.
@@ -395,6 +398,7 @@ impl Shared {
             lowered: Mutex::new(lowered),
             network: Mutex::new(None),
             open_network: network::open_wfp(),
+            network_check_interval: NETWORK_CHECK_INTERVAL,
             journal_usable,
             restorers,
             os_supported,
@@ -1422,7 +1426,7 @@ async fn follow_game(
     network_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     network_tick.tick().await; // Start just blocked what runs
     let mut next_network = Instant::now() + NETWORK_INTERVAL;
-    let mut next_network_check = Instant::now() + NETWORK_CHECK_INTERVAL;
+    let mut next_network_check = Instant::now() + shared.network_check_interval;
 
     loop {
         let deadline = follower.restore_deadline();
@@ -1510,9 +1514,13 @@ async fn follow_game(
         // each one.
         if block_network && !update.restore_due && Instant::now() >= next_network {
             next_network = Instant::now() + NETWORK_INTERVAL;
+            // So the next tick comes a whole interval from now: one timed from
+            // the last tick would come a moment early and be skipped, leaving
+            // a new program online for two intervals.
+            network_tick.reset();
             let check = Instant::now() >= next_network_check;
             if check {
-                next_network_check = Instant::now() + NETWORK_CHECK_INTERVAL;
+                next_network_check = Instant::now() + shared.network_check_interval;
             }
             let worker = shared.clone();
             let tracker = tracker.clone();
@@ -2045,6 +2053,9 @@ async fn handle_client(
 mod tests {
     use super::*;
     use crate::journal::{ErrorInfo, NewRecord, Record, RestoreResult, Status};
+    use crate::operation::{self, Operation};
+    use crate::power::ActiveScheme;
+    use crate::power::testing::TempScheme;
     use crate::process_target::testing::{Family, Sleeper};
     use game_detection::ProcessInfo;
     use optimizer_core::protocol::ModuleId;
@@ -2133,10 +2144,13 @@ mod tests {
         assert_eq!(report.usable(2, now), None);
     }
 
+    /// A folder that does not exist, so nothing can be saved in it.
+    const NO_SUCH_FOLDER: &str = r"C:\go-server-test-no-such-folder";
+
     /// A usable journal that has never recorded anything: its folder does not
     /// exist, which `Journal::open` treats as an empty journal.
     fn empty_journal() -> Journal {
-        Journal::open(Some(Path::new(r"C:\go-server-test-no-such-folder")))
+        Journal::open(Some(Path::new(NO_SUCH_FOLDER)))
     }
 
     fn shared(os_supported: bool) -> Arc<Shared> {
@@ -2656,6 +2670,232 @@ mod tests {
         assert_eq!(lock(&log).released, 1);
     }
 
+    /// A client in this test's own Windows session, where the programs it
+    /// starts run: only that session's programs are blocked.
+    fn own_client() -> Client {
+        let session_id = sys::snapshot()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.key.pid == std::process::id())
+            .and_then(|p| p.session_id);
+        Client { id: 1, session_id }
+    }
+
+    #[test]
+    fn start_blocks_a_running_program_unless_it_is_kept_online() {
+        let program = Sleeper::start("srv-net-start");
+        let image = program.info().image;
+        let client = own_client();
+        let (s, log) = shared_with_network();
+        assert_eq!(
+            s.handle(&request(start_blocking(&[])), client),
+            Outcome::Accepted
+        );
+        assert!(lock(&log).blocked.contains(&image), "{image} not blocked");
+        let network = s.status_tx.borrow().network.clone().unwrap();
+        assert!(network.blocked.contains(&program.name), "{network:?}");
+        s.handle(&request(Command::StopSession), client);
+
+        lock(&log).blocked.clear();
+        // In any case, as the user may type it.
+        let keep = program.name.to_uppercase();
+        assert_eq!(
+            s.handle(&request(start_blocking(&[keep.as_str()])), client),
+            Outcome::Accepted
+        );
+        assert_eq!(lock(&log).opened, 2, "the second block did not start");
+        assert!(!lock(&log).blocked.contains(&image), "{image} blocked");
+    }
+
+    /// GO-039: holding updates without the network block cuts off the
+    /// updaters, by name, and nothing else.
+    #[test]
+    fn holding_updates_alone_blocks_only_updaters_and_stop_releases_them_once() {
+        // Nothing can be recorded there, so the Windows Update pause of this
+        // Start is not written to this PC.
+        assert!(!Path::new(NO_SUCH_FOLDER).exists());
+        let plain = Sleeper::start("srv-hold-plain");
+        let updater = Sleeper::start_as("updater.exe");
+        let (plain_image, updater_image) = (plain.info().image, updater.info().image);
+        let client = own_client();
+        let (s, log) = shared_with_network();
+        let hold = Command::StartSession {
+            throttle_background: false,
+            high_performance_power: false,
+            block_network: false,
+            keep_online: Vec::new(),
+            hold_updates: true,
+        };
+        assert_eq!(s.handle(&request(hold), client), Outcome::Accepted);
+        let blocked = lock(&log).blocked.clone();
+        assert!(blocked.contains(&updater_image), "{blocked:?}");
+        assert!(!blocked.contains(&plain_image), "{blocked:?}");
+        // Nor anything else that runs here: every rule names an updater.
+        let others: Vec<&String> = blocked
+            .iter()
+            .filter(|image| {
+                let file = image.rsplit('\\').next().unwrap_or_default();
+                process_engine::network::updater(file).is_none()
+            })
+            .collect();
+        assert!(others.is_empty(), "not updaters: {others:?}");
+        // The updater services this PC has are cut off before they run.
+        for service in network::updater_services() {
+            assert!(
+                blocked.iter().any(|b| b.eq_ignore_ascii_case(&service)),
+                "{service} not blocked"
+            );
+        }
+
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(lock(&log).released, 1);
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::NoChange
+        );
+        assert_eq!(lock(&log).released, 1);
+    }
+
+    /// Waits until `done`, letting the runtime's tasks run meanwhile.
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// GO-044: a program that starts during the session loses the internet
+    /// from the follow task, and that task's own check finds rules Windows no
+    /// longer lists. Without administrator rights the task reads the process
+    /// list; with them it traces.
+    #[tokio::test]
+    async fn the_follow_task_blocks_a_program_started_later_and_finds_lost_rules() {
+        let client = own_client();
+        let (mut s, log) = shared_with_network();
+        let shared = Arc::get_mut(&mut s).unwrap();
+        shared.trace_session = Some("GameOptimizerServerTest");
+        shared.network_check_interval = Duration::from_secs(1);
+        assert_eq!(
+            s.handle(&request(start_blocking(&[])), client),
+            Outcome::Accepted
+        );
+
+        // Started after Start blocked what ran.
+        let late = Sleeper::start("srv-net-late");
+        let image = late.info().image;
+        wait_until("the new program is not blocked and listed", || {
+            lock(&log).blocked.contains(&image)
+                && s.status_tx
+                    .borrow()
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| n.blocked.contains(&late.name))
+        })
+        .await;
+
+        // As after a restart of the Base Filtering Engine.
+        lock(&log).gone = true;
+        wait_until("the lost rules are not reported", || {
+            s.status_tx
+                .borrow()
+                .issues
+                .contains(&ServiceIssue::NetworkRulesLost)
+        })
+        .await;
+        assert!(s.status_tx.borrow().network.as_ref().unwrap().released);
+        assert_eq!(lock(&log).released, 1);
+        s.handle(&request(Command::StopSession), client);
+    }
+
+    /// The power plan that is active now.
+    fn active_plan() -> power::Scheme {
+        PowerScheme.read(&ActiveScheme {}).unwrap()
+    }
+
+    /// Switches to `plan` with the operation and record that Start uses for
+    /// High performance, which a PC may not have.
+    fn switch_plan(journal: &mut Journal, session_id: u64, plan: power::Scheme) {
+        let outcome = operation::apply(journal, session_id, &PowerScheme, &ActiveScheme {}, &plan);
+        assert!(
+            matches!(outcome, ApplyOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(active_plan(), plan);
+    }
+
+    #[test]
+    fn stop_puts_the_users_power_plan_back() {
+        let temp = TempScheme::new();
+        let dir = journal_dir("power-stop");
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        assert_eq!(s.handle_test(&request(start())), Outcome::Accepted);
+        let id = s.lock().machine.session_id().unwrap();
+        switch_plan(&mut lock(&s.journal), id, temp.scheme);
+
+        assert_eq!(
+            s.handle_test(&request(Command::StopSession)),
+            Outcome::Accepted
+        );
+        assert_eq!(active_plan(), temp.original);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_that_starts_again_puts_the_users_power_plan_back() {
+        let temp = TempScheme::new();
+        let dir = journal_dir("power-restart");
+        // Switched by a session whose service then died.
+        switch_plan(&mut Journal::open(Some(&dir)), 4, temp.scheme);
+
+        let s = shared_with(Journal::open(Some(&dir)), restorers());
+        assert_eq!(active_plan(), temp.original);
+        assert_eq!(s.lock().machine.state(), SessionState::Idle);
+        assert_eq!(lock(&s.journal).incomplete().count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// M3: every change a module journals has exactly one restorer, registered
+    /// whether the module is active or not (ADR-020).
+    #[test]
+    fn every_journaled_change_has_exactly_one_restorer() {
+        // The names as they are in journals on users' disks. The network block
+        // journals nothing: its rules end with the WFP session.
+        let journaled = [
+            (ModuleId::ProcessPriority, "set_priority_class"),
+            (ModuleId::ProcessEcoqos, "set_execution_speed"),
+            (ModuleId::PowerScheme, "set_active_scheme"),
+            (ModuleId::WindowsUpdate, "pause_windows_update"),
+        ];
+        let dir = journal_dir("restorers");
+        let mut journal = Journal::open(Some(&dir));
+        for (module, name) in journaled {
+            let record = NewRecord {
+                module,
+                operation: name.into(),
+                ..change(1)
+            };
+            journal.begin(record).unwrap();
+        }
+        let restorers = restorers();
+        for record in journal.records() {
+            let handling = restorers.iter().filter(|r| r.handles(record)).count();
+            assert_eq!(handling, 1, "{} {}", record.module, record.operation);
+        }
+        // And none is for something else: a new one belongs on the list above.
+        assert_eq!(restorers.len(), journaled.len());
+        // Nor are there more operations than restorers: every change is
+        // journaled through one, so a new one has to be registered.
+        let operations = crate::source_scan::operations();
+        assert_eq!(operations.len(), restorers.len(), "{operations:#?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn stop_puts_back_a_heir_no_pass_has_reached() {
         // cmd at Below Normal, and the program it started, which inherited it.
@@ -2801,15 +3041,25 @@ mod tests {
         let (_shutdown_tx, shutdown) = watch::channel(false);
         tokio::spawn(handle_client(server, CLIENT, s.clone(), shutdown));
         let (mut reader, mut writer) = tokio::io::split(pipe);
+        // A frame read cannot be given up halfway, so a task of its own reads
+        // and the test waits on what it passes on.
+        let (received, mut messages) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(message) = frame::read::<_, ServerMessage>(&mut reader).await {
+                if received.send(message).is_err() {
+                    break;
+                }
+            }
+        });
 
-        // Reads messages until `want` matches one, failing after a while.
+        // Takes messages until `want` matches one, failing after a while.
         async fn until(
-            reader: &mut (impl tokio::io::AsyncRead + Unpin),
+            messages: &mut mpsc::UnboundedReceiver<ServerMessage>,
             want: impl Fn(&ServerMessage) -> bool,
         ) {
             timeout(Duration::from_secs(5), async {
                 loop {
-                    let message = frame::read::<_, ServerMessage>(reader).await.unwrap();
+                    let message = messages.recv().await.expect("the pipe was closed");
                     if want(&message) {
                         return;
                     }
@@ -2819,17 +3069,29 @@ mod tests {
             .expect("the message never came");
         }
         let state_is = |state: SessionState| move |m: &ServerMessage| matches!(m, ServerMessage::Status { status, .. } if status.state == state);
-        until(&mut reader, state_is(SessionState::Active)).await;
+        until(&mut messages, state_is(SessionState::Active)).await;
 
         let journal = lock(&s.journal);
         frame::write(&mut writer, &Request::new(2, Command::StopSession))
             .await
             .unwrap();
-        until(&mut reader, state_is(SessionState::Restoring)).await;
+        until(&mut messages, state_is(SessionState::Restoring)).await;
+        // While the restore is held up, nothing says it is done: neither Idle
+        // nor the answer.
+        let quiet = tokio::time::Instant::now() + Duration::from_millis(300);
+        while let Ok(message) = tokio::time::timeout_at(quiet, messages.recv()).await {
+            let done = match &message {
+                Some(ServerMessage::Status { status, .. }) => status.state == SessionState::Idle,
+                Some(ServerMessage::Games { .. }) => false,
+                _ => true,
+            };
+            assert!(!done, "{message:?}");
+        }
+        assert_eq!(s.status_tx.borrow().state, SessionState::Restoring);
         drop(journal);
         // Then the answer and the Idle status, in either order.
         let (answered, idle) = (Cell::new(false), Cell::new(false));
-        until(&mut reader, |m| {
+        until(&mut messages, |m| {
             match m {
                 ServerMessage::Response {
                     request_id: 2,

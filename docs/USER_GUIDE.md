@@ -44,21 +44,21 @@ Every change is written to a recovery journal before it is made, so it can be un
 | **Throttle idle apps (EcoQoS)** | Puts background programs into Windows' efficiency mode and lowers their priority. Not throttled: your game, the program in front, programs with a sound session open, playing or not (such as a voice call), launchers, anti-cheat, security software, the VPN clients and driver tools the app knows, programs started by a game or launcher (but not a browser or Wallpaper Engine that a launcher starts), and Windows itself. |
 | **High Performance power plan** | Switches to the High Performance plan. Only while plugged in: on battery, or if Windows cannot tell, the plan is left as it is. |
 
-Three switches are greyed out, marked **Not available in this version** and do nothing: **Wi-Fi max performance while plugged in**, **Force High-Performance GPU** and **Keep hard disks spinning during play**. TEST-PENDING
+Three switches are greyed out, marked **Not available in this version** and do nothing: **Wi-Fi max performance while plugged in**, **Force High-Performance GPU** and **Keep hard disks spinning during play**.
 
-**If the block ends on its own.** Windows can drop the block's rules during a session, for example when its filtering service restarts. While the session can follow programs, the app checks for this about every 30 seconds. TEST-PENDING It then turns the card amber and says **The network block ended: Windows no longer holds its rules.** TEST-PENDING It does not block again by itself. Select **STOP OPTIMISATION**, then start again. TEST-PENDING The rest of the session goes on, including the Windows Update pause. The app updaters that had been cut off are back online. TEST-PENDING The app shows the same message if only **Hold Windows & app updates** was on and the rules that cut the updaters off are dropped. TEST-PENDING
+**If the block ends on its own.** Windows can drop the block's rules during a session, for example when its filtering service restarts. While the session can follow programs, the app checks for this about every 30 seconds. It then turns the card amber and says **The network block ended: Windows no longer holds its rules.** It does not block again by itself. Select **STOP OPTIMISATION**, then start again. The rest of the session goes on, including the Windows Update pause. The app updaters that had been cut off are back online. The app shows the same message if only **Hold Windows & app updates** was on and the rules that cut the updaters off are dropped.
 
-**What the app says about the limits.** The line under **Hold Windows & app updates** says that Microsoft Store app updates are not held. TEST-PENDING The warning under **Game-only internet isolation** names app updaters among what is cut. TEST-PENDING
+**What the app says about the limits.** The line under **Hold Windows & app updates** says that Microsoft Store app updates are not held. The warning under **Game-only internet isolation** names app updaters among what is cut.
 
-**If game detection is unavailable.** A session that cannot follow programs does not block ones that start later, and does not check whether Windows has dropped the block's rules. TEST-PENDING With **Game-only internet isolation** or **Hold Windows & app updates** on, the card's text also says that no further programs will be cut off, once some have been. TEST-PENDING The card cuts off text that is too long, so the note may not show; this has not been seen on screen. TEST-PENDING
+**If game detection is unavailable.** A session that cannot follow programs does not block ones that start later, and does not check whether Windows has dropped the block's rules. With **Game-only internet isolation** or **Hold Windows & app updates** on, the card's text also says that no further programs will be cut off, once some have been. The card cuts off text that is too long, so the note may not show; this has not been seen on screen.
 
 ## The figures on the home page
 
-- **CPU:** how busy the processor is, and a temperature labelled **CPU temp**. The temperature comes from a thermal zone that Windows reports. It is not proven to be the processor's own sensor, so it may differ from what your PC maker's app shows. A PC without that zone shows **N/A** and **No sensor**. TEST-PENDING
+- **CPU:** how busy the processor is, and a temperature labelled **CPU temp**. The temperature comes from a thermal zone that Windows reports. It is not proven to be the processor's own sensor, so it may differ from what your PC maker's app shows. A PC without that zone shows **N/A** and **No sensor**.
 - **GPU:** usage and temperature. On a laptop with two GPUs, it is the one with the most memory of its own. While that GPU is idle the tile says **Idle** instead of a temperature, so as not to wake it.
 - **RAM:** memory in use.
 
-The app stops reading these figures while its window is hidden in the notification area. It stops while the window is minimised too. TEST-PENDING When you bring the window back, usage may say **Measuring…** for a moment. TEST-PENDING
+The app stops reading these figures while its window is hidden in the notification area. It stops while the window is minimised too. When you bring the window back, usage may say **Measuring…** for a moment.
 
 ## The tray icon
 
@@ -81,7 +81,7 @@ Your settings are put back when any of these happens:
 
 When it is done, the card says, for example, "Settings restored: 23 changes put back."
 
-One limit concerns lower priority. A program started by a throttled program takes on its lower priority. Stop looks for these and puts them back, but it can miss one, for example when a program in between has already closed, or after a crash of the service. Such a program keeps the lower priority until you close it. TEST-PENDING
+One limit concerns lower priority. A program started by a throttled program takes on its lower priority. Stop looks for these and puts them back, but it can miss one, for example when a program in between has already closed, or after a crash of the service. Such a program keeps the lower priority until you close it.
 
 ## If something was not put back
 
@@ -124,6 +124,7 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
 - **Not yet tested:** a restart or shutdown during a session on real hardware, a restart of the Windows filtering service during a session, a clean install on a second PC, a desktop PC, and a laptop on battery.
+- **Newest changes.** The changes of 25 December 2026 have not yet been tried in the installed app. They include the greyed-out switches and new notes, the check for dropped block rules, and putting back lower priority when you stop.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help

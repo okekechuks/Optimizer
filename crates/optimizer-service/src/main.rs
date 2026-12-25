@@ -26,6 +26,8 @@ mod process_target;
 mod security;
 mod server;
 mod service_host;
+#[cfg(test)]
+mod source_scan;
 mod updates;
 mod watch;
 

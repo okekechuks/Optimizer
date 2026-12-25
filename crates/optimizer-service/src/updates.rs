@@ -76,35 +76,7 @@ impl Operation for WindowsUpdatePause {
     }
 
     fn read(&self, _target: &UpdatePause) -> Result<PauseValues, OpError> {
-        let key =
-            match RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(KEY, KEY_QUERY_VALUE) {
-                Ok(key) => key,
-                // No key: no pause was ever set.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(PauseValues(
-                        VALUES
-                            .iter()
-                            .map(|(n, _)| ((*n).to_owned(), None))
-                            .collect(),
-                    ));
-                }
-                Err(e) => return Err(OpError::Failed(io_error("reading the update pause", &e))),
-            };
-        let mut values = BTreeMap::new();
-        for (name, _) in VALUES {
-            let value = match key.get_value::<String, _>(name) {
-                Ok(text) => Some(text),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                // Another type than text: not a pause this module knows.
-                Err(_) => {
-                    return Err(OpError::Gone(format!(
-                        "{name} is not text, so the update pause is left as it is"
-                    )));
-                }
-            };
-            values.insert(name.to_owned(), value);
-        }
-        Ok(PauseValues(values))
+        read_values(&RegKey::predef(HKEY_LOCAL_MACHINE), KEY)
     }
 
     fn write(
@@ -113,43 +85,87 @@ impl Operation for WindowsUpdatePause {
         _target: &UpdatePause,
         state: &PauseValues,
     ) -> Result<(), OpError> {
-        let (key, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
-            .create_subkey_with_flags(KEY, KEY_SET_VALUE)
-            .map_err(|e| OpError::Failed(io_error("opening the update pause", &e)))?;
-        for (name, _) in VALUES {
-            let result = match state.0.get(name).cloned().flatten() {
-                Some(text) => key.set_value(name, &text),
-                None => match key.delete_value(name) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    other => other,
-                },
-            };
-            result.map_err(|e| OpError::Failed(io_error("writing the update pause", &e)))?;
-        }
-        Ok(())
+        write_values(&RegKey::predef(HKEY_LOCAL_MACHINE), KEY, state)
     }
+}
+
+/// The six values under `path` in `root`. Tests give a key of their own.
+fn read_values(root: &RegKey, path: &str) -> Result<PauseValues, OpError> {
+    let key = match root.open_subkey_with_flags(path, KEY_QUERY_VALUE) {
+        Ok(key) => key,
+        // No key: no pause was ever set.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(PauseValues(
+                VALUES
+                    .iter()
+                    .map(|(n, _)| ((*n).to_owned(), None))
+                    .collect(),
+            ));
+        }
+        Err(e) => return Err(OpError::Failed(io_error("reading the update pause", &e))),
+    };
+    let mut values = BTreeMap::new();
+    for (name, _) in VALUES {
+        let value = match key.get_value::<String, _>(name) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            // Another type than text: not a pause this module knows.
+            Err(_) => {
+                return Err(OpError::Gone(format!(
+                    "{name} is not text, so the update pause is left as it is"
+                )));
+            }
+        };
+        values.insert(name.to_owned(), value);
+    }
+    Ok(PauseValues(values))
+}
+
+/// Writes the six values under `path` in `root`; an absent one is deleted.
+fn write_values(root: &RegKey, path: &str, state: &PauseValues) -> Result<(), OpError> {
+    let (key, _) = root
+        .create_subkey_with_flags(path, KEY_SET_VALUE)
+        .map_err(|e| OpError::Failed(io_error("opening the update pause", &e)))?;
+    for (name, _) in VALUES {
+        let result = match state.0.get(name).cloned().flatten() {
+            Some(text) => key.set_value(name, &text),
+            None => match key.delete_value(name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        result.map_err(|e| OpError::Failed(io_error("writing the update pause", &e)))?;
+    }
+    Ok(())
 }
 
 /// Pauses Windows Update for `session_id` until [`HOLD`] from now, unless a
 /// pause already lasts that long.
 pub fn hold(journal: &mut Journal, session_id: u64) -> ApplyOutcome {
-    let op = WindowsUpdatePause;
+    let outcome = hold_with(journal, session_id, &WindowsUpdatePause);
+    log_info!("windows update: {outcome:?}");
+    outcome
+}
+
+/// [`hold`], for the pause that `op` reads and writes.
+fn hold_with<O>(journal: &mut Journal, session_id: u64, op: &O) -> ApplyOutcome
+where
+    O: Operation<Target = UpdatePause, State = PauseValues>,
+{
     let now = unix_secs(SystemTime::now());
-    let outcome = match op.read(&UpdatePause {}) {
+    match op.read(&UpdatePause {}) {
         Ok(current) => match covered(&current, now + HOLD.as_secs()) {
             Some(until) => {
                 ApplyOutcome::Skipped(format!("Windows Update is already paused until {until}"))
             }
-            None => operation::apply(journal, session_id, &op, &UpdatePause {}, &paused(now)),
+            None => operation::apply(journal, session_id, op, &UpdatePause {}, &paused(now)),
         },
         Err(OpError::Gone(why)) => ApplyOutcome::Skipped(why),
         Err(OpError::Failed(error)) => ApplyOutcome::Failed {
             error,
             record: None,
         },
-    };
-    log_info!("windows update: {outcome:?}");
-    outcome
+    }
 }
 
 /// The pause from `now` for [`HOLD`].
@@ -244,6 +260,170 @@ fn io_error(what: &str, error: &io::Error) -> ErrorInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operation::OperationRestorer;
+    use crate::process_target::testing::temp_dir;
+    use std::sync::Arc;
+    use winreg::RegValue;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    fn current_user() -> RegKey {
+        RegKey::predef(HKEY_CURRENT_USER)
+    }
+
+    /// [`WindowsUpdatePause`] on a key of one test's own under HKCU, which
+    /// is removed when the test ends. Windows' own pause is never touched.
+    struct TestPause(String);
+
+    impl TestPause {
+        fn new(tag: &str) -> Arc<Self> {
+            let path = format!(r"Software\GameOptimizer-test-{}-{tag}", std::process::id());
+            let _ = current_user().delete_subkey_all(&path);
+            Arc::new(Self(path))
+        }
+
+        fn key(&self) -> RegKey {
+            current_user().create_subkey(&self.0).unwrap().0
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            self.key().set_value(name, &value.to_owned()).unwrap();
+        }
+
+        /// The value as it is in the registry, type and bytes.
+        fn raw(&self, name: &str) -> Option<RegValue<'static>> {
+            match current_user().open_subkey(&self.0) {
+                Ok(key) => match key.get_raw_value(name) {
+                    Ok(value) => Some(value),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => panic!("{name}: {e}"),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{}: {e}", self.0),
+            }
+        }
+
+        /// The six values, in the order of [`VALUES`].
+        fn all(&self) -> Vec<Option<RegValue<'static>>> {
+            VALUES.iter().map(|(name, _)| self.raw(name)).collect()
+        }
+
+        fn text(&self, name: &str) -> Option<String> {
+            self.raw(name)?;
+            Some(self.key().get_value(name).unwrap())
+        }
+    }
+
+    impl Drop for TestPause {
+        fn drop(&mut self) {
+            let _ = current_user().delete_subkey_all(&self.0);
+        }
+    }
+
+    impl Operation for TestPause {
+        type Target = UpdatePause;
+        type State = PauseValues;
+
+        fn module(&self) -> ModuleId {
+            WindowsUpdatePause.module()
+        }
+        fn name(&self) -> &'static str {
+            WindowsUpdatePause.name()
+        }
+        fn read(&self, _: &UpdatePause) -> Result<PauseValues, OpError> {
+            read_values(&current_user(), &self.0)
+        }
+        fn write(&self, _: &Recorded, _: &UpdatePause, state: &PauseValues) -> Result<(), OpError> {
+            write_values(&current_user(), &self.0, state)
+        }
+    }
+
+    #[test]
+    fn a_pause_is_recorded_written_and_put_back_value_for_value() {
+        // A PC that never paused (not even the key is there), and one whose
+        // user paused long ago, with only some of the values left.
+        let old: [&[(&str, &str)]; 2] = [
+            &[],
+            &[
+                ("PauseUpdatesStartTime", "2020-01-01T00:00:00Z"),
+                (EXPIRY, "2020-01-07T00:00:00Z"),
+                ("PauseFeatureUpdatesEndTime", ""),
+            ],
+        ];
+        for (case, preset) in old.into_iter().enumerate() {
+            let pause = TestPause::new(&format!("back-{case}"));
+            for (name, value) in preset {
+                pause.set(name, value);
+            }
+            if case == 1 {
+                pause.key().set_value("Unrelated", &7u32).unwrap();
+            }
+            let before = pause.all();
+            let unrelated = pause.raw("Unrelated");
+            let dir = temp_dir(&format!("updates-back-{case}"));
+            let mut journal = Journal::open(Some(&dir));
+
+            let outcome = hold_with(&mut journal, 1, &*pause);
+            assert!(
+                matches!(outcome, ApplyOutcome::Applied { .. }),
+                "{case}: {outcome:?}"
+            );
+            let time = |name: &str| parse_utc(&pause.text(name).expect(name)).expect(name);
+            for (name, _) in VALUES {
+                time(name);
+            }
+            assert_eq!(time(EXPIRY) - time("PauseUpdatesStartTime"), HOLD.as_secs());
+
+            // As after a crash: a fresh journal from disk restores it.
+            drop(journal);
+            let mut journal = Journal::open(Some(&dir));
+            let summary = journal.restore_incomplete(&[&OperationRestorer(pause.clone())]);
+            assert_eq!((summary.restored, summary.remaining), (1, 0), "{case}");
+            assert_eq!(pause.all(), before, "{case}: exactly as they were");
+            assert_eq!(pause.raw("Unrelated"), unrelated, "{case}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pause_the_user_changes_during_the_session_is_kept() {
+        let pause = TestPause::new("changed");
+        let dir = temp_dir("updates-changed");
+        let mut journal = Journal::open(Some(&dir));
+        assert!(matches!(
+            hold_with(&mut journal, 1, &*pause),
+            ApplyOutcome::Applied { .. }
+        ));
+        pause.set(EXPIRY, "2099-01-01T00:00:00Z"); // the user pauses longer
+        let users = pause.all();
+
+        let summary = journal.restore_incomplete(&[&OperationRestorer(pause.clone())]);
+        assert_eq!((summary.not_restorable, summary.remaining), (1, 0));
+        assert_eq!(pause.all(), users, "nothing is written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_longer_pause_or_a_value_of_another_type_is_not_touched() {
+        let longer = TestPause::new("longer");
+        longer.set(EXPIRY, "2099-01-01T00:00:00Z");
+        let odd = TestPause::new("odd");
+        odd.key()
+            .set_value("PauseQualityUpdatesEndTime", &1u32)
+            .unwrap();
+        let dir = temp_dir("updates-left");
+        let mut journal = Journal::open(Some(&dir));
+        for (pause, why) in [(longer, "already paused"), (odd, "is not text")] {
+            let before = pause.all();
+            let outcome = hold_with(&mut journal, 1, &*pause);
+            assert!(
+                matches!(&outcome, ApplyOutcome::Skipped(reason) if reason.contains(why)),
+                "{outcome:?}"
+            );
+            assert_eq!(pause.all(), before, "{why}");
+        }
+        assert!(journal.records().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn times_are_written_as_the_settings_app_writes_them() {

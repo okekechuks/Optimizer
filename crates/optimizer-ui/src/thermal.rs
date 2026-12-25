@@ -143,6 +143,15 @@ mod tests {
         assert_eq!(without_a_value(PDH_CSTATUS_VALID_DATA), TempRead::Failed);
     }
 
+    #[test]
+    fn a_counter_that_is_not_there_opens_nothing() {
+        // Every Windows PC has this one, so `None` below is not a broken PDH.
+        let there = w!(r"\Processor(_Total)\% Processor Time");
+        assert!(CpuTemperature::open_counter(there).is_some());
+        let not_there = w!(r"\No Such Object\No Such Counter");
+        assert!(CpuTemperature::open_counter(not_there).is_none());
+    }
+
     /// Run by hand, to see PDH answer as documented for a zone that is not
     /// there:
     /// `cargo test -p optimizer-ui a_missing_zone_on_this_pc -- --ignored`.

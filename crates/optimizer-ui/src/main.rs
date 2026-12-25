@@ -17,6 +17,8 @@ mod telemetry;
 mod theme;
 mod thermal;
 mod tray;
+#[cfg(test)]
+mod ui_tests;
 mod window;
 
 use std::cell::RefCell;
@@ -26,7 +28,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use optimizer_core::protocol::{Command, GAME_EXIT_GRACE_SECS};
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
 
@@ -68,35 +70,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let client = Rc::new(service_client::ServiceClient::spawn(ui.as_weak())?);
     foreground::init(client.downgrade());
     show_keep_online(&ui, &settings.borrow().keep_online);
-    ui.on_start_requested({
+    wire_session_requests(&ui, settings.clone(), {
         let client = client.clone();
-        let settings = settings.clone();
-        let ui = ui.as_weak();
-        move || {
-            let Some(ui) = ui.upgrade() else { return };
-            if ui.get_net_isolate_game() {
-                // The user sees what loses the internet before Start (D3).
-                ui.set_net_preview(ModelRc::default());
-                ui.set_net_preview_more(0);
-                ui.set_net_note("".into());
-                ui.set_net_preview_loading(true);
-                ui.set_net_panel(1);
-                client.send(Command::PreviewNetwork {
-                    keep_online: settings.borrow().keep_online.clone(),
-                });
-            } else {
-                client.send(start_command(&ui, &settings.borrow()));
-            }
-        }
-    });
-    ui.on_start_confirmed({
-        let client = client.clone();
-        let settings = settings.clone();
-        let ui = ui.as_weak();
-        move || {
-            let Some(ui) = ui.upgrade() else { return };
-            client.send(start_command(&ui, &settings.borrow()));
-        }
+        move |command| client.send(command)
     });
     ui.on_keep_online_requested({
         let client = client.clone();
@@ -130,14 +106,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             ui.set_settings_error(save_note(&settings).into());
             show_keep_online(&ui, &settings.keep_online);
         }
-    });
-    ui.on_release_network_requested({
-        let client = client.clone();
-        move || client.send(Command::ReleaseNetwork)
-    });
-    ui.on_stop_requested({
-        let client = client.clone();
-        move || client.send(Command::StopSession)
     });
     ui.on_exit_requested({
         let client = client.clone();
@@ -213,17 +181,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
-    // Clicking X hides the window; the tray host keeps running because the
-    // event loop only ends on slint::quit_event_loop() (tray Exit).
-    ui.window().on_close_requested({
-        let ui = ui.as_weak();
-        move || {
-            if let Some(ui) = ui.upgrade() {
-                window::mark_hidden(&ui);
-            }
-            CloseRequestResponse::HideWindow
-        }
-    });
+    window::hide_on_close(&ui);
 
     let _tray = tray::install(ui.as_weak())?;
 
@@ -242,6 +200,49 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     slint::run_event_loop_until_quit()?;
     Ok(())
+}
+
+/// Start, its confirmation from the network panel, Restore network and Stop.
+/// `send` takes each command to the service.
+fn wire_session_requests(
+    ui: &MainWindow,
+    settings: Rc<RefCell<settings::UiSettings>>,
+    send: impl Fn(Command) + Clone + 'static,
+) {
+    ui.on_start_requested({
+        let send = send.clone();
+        let settings = settings.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            if ui.get_net_isolate_game() {
+                // The user sees what loses the internet before Start (D3).
+                ui.set_net_preview(ModelRc::default());
+                ui.set_net_preview_more(0);
+                ui.set_net_note("".into());
+                ui.set_net_preview_loading(true);
+                ui.set_net_panel(1);
+                send(Command::PreviewNetwork {
+                    keep_online: settings.borrow().keep_online.clone(),
+                });
+            } else {
+                send(start_command(&ui, &settings.borrow()));
+            }
+        }
+    });
+    ui.on_start_confirmed({
+        let send = send.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            send(start_command(&ui, &settings.borrow()));
+        }
+    });
+    ui.on_release_network_requested({
+        let send = send.clone();
+        move || send(Command::ReleaseNetwork)
+    });
+    ui.on_stop_requested(move || send(Command::StopSession));
 }
 
 /// Start with the options as they are now: the session runs with them.
