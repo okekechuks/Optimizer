@@ -252,8 +252,9 @@ pub mod testing {
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
     use windows::Win32::System::Threading::{
-        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+        BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, NORMAL_PRIORITY_CLASS,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        TerminateProcess, WaitForSingleObject,
     };
 
     /// A real, harmless process outside the Windows folder: a copy of ping
@@ -283,6 +284,9 @@ pub mod testing {
             .unwrap();
             let child = Command::new(dir.join(&name))
                 .args(["-n", "120", "127.0.0.1"])
+                // Normal whatever the test's own class is: a CI runner's
+                // programs run at Below Normal.
+                .creation_flags(NORMAL_PRIORITY_CLASS.0)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()

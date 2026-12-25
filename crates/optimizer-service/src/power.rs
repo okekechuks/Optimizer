@@ -349,7 +349,9 @@ pub(crate) mod testing {
     use std::cell::RefCell;
     use std::rc::{Rc, Weak};
     use std::sync::{Mutex, MutexGuard};
-    use windows::Win32::System::Power::{PowerDeleteScheme, PowerDuplicateScheme};
+    use windows::Win32::System::Power::{
+        PowerDeleteScheme, PowerDuplicateScheme, PowerWriteACValueIndex,
+    };
 
     /// Tests that switch the machine's plan run one at a time.
     static MACHINE: Mutex<()> = Mutex::new(());
@@ -424,11 +426,35 @@ pub(crate) mod testing {
             }
         }
     }
+
+    /// For a test that switches away from the user's plan: while this is held
+    /// the active plan does not favour performance. A server, such as a CI
+    /// runner, starts on High performance. `None` when nothing was changed.
+    pub fn balanced_start() -> Option<TempScheme> {
+        let temp = TempScheme::new();
+        if favours_performance(temp.original) != Some(true) {
+            return None;
+        }
+        let guid = temp.scheme.guid();
+        // SAFETY: valid GUID pointers that outlive the call.
+        let written = unsafe {
+            PowerWriteACValueIndex(
+                None,
+                &guid,
+                Some(&NO_SUBGROUP as *const GUID),
+                Some(&PERSONALITY as *const GUID),
+                2, // Balanced
+            )
+        };
+        assert_eq!(written, ERROR_SUCCESS);
+        temp.activate(temp.scheme);
+        Some(temp)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{TempScheme, machine};
+    use super::testing::{TempScheme, balanced_start, machine};
     use super::*;
     use crate::journal::Status;
     use crate::operation::OperationRestorer;
@@ -496,6 +522,7 @@ mod tests {
     #[test]
     fn on_battery_or_an_unknown_source_nothing_is_recorded_or_switched() {
         let _machine = machine();
+        let _start = balanced_start();
         let temp = TempScheme::new();
         let dir = temp_dir("power-g");
         let mut journal = Journal::open(Some(&dir));
@@ -537,6 +564,7 @@ mod tests {
     #[test]
     fn switching_records_the_users_plan_and_restore_puts_it_back() {
         let _machine = machine();
+        let _start = balanced_start();
         let temp = TempScheme::new();
         let dir = temp_dir("power-a");
         let mut journal = Journal::open(Some(&dir));
@@ -564,6 +592,7 @@ mod tests {
     #[test]
     fn a_plan_the_user_picks_meanwhile_is_kept() {
         let _machine = machine();
+        let _start = balanced_start();
         let target = TempScheme::new();
         let users = TempScheme::new();
         let dir = temp_dir("power-b");
@@ -642,6 +671,7 @@ mod tests {
     #[test]
     fn a_deleted_original_plan_is_not_restorable_and_not_retried() {
         let _machine = machine();
+        let _start = balanced_start();
         let users = TempScheme::new();
         users.activate(users.scheme);
         let mut target = TempScheme::new(); // its original is the user's copy
@@ -668,6 +698,7 @@ mod tests {
     #[test]
     fn a_plan_that_no_longer_exists_is_not_written() {
         let _machine = machine();
+        let _start = balanced_start();
         let gone = Scheme(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
         let dir = temp_dir("power-d");
         let mut journal = Journal::open(Some(&dir));
