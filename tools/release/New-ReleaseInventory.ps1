@@ -4,10 +4,11 @@
   materials and a licence summary (GO-076).
 
 .DESCRIPTION
-  Reads `cargo metadata` for the Windows target and follows normal and build
-  dependencies from the two shipped crates (optimizer-ui and
-  optimizer-service). Test-only dependencies are left out, because they are
-  not in the binaries. Each component carries its version, package URL,
+  Takes the crate set from `cargo tree` for the Windows target: the normal
+  and build dependencies of the two shipped crates (optimizer-ui and
+  optimizer-service), as Cargo's feature resolver selects them.
+  `cargo metadata` supplies each crate's details. Test-only dependencies are
+  left out, because they are not in the binaries. Each component carries its version, package URL,
   licence expression, and the crate's SHA-256 from Cargo.lock.
 
   Writes to -OutDir:
@@ -35,8 +36,6 @@ New-Item -ItemType Directory -Force $OutDir | Out-Null
 $meta = cargo metadata --format-version 1 --locked --filter-platform x86_64-pc-windows-msvc --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
 $byId = @{}
 foreach ($p in $meta.packages) { $byId[$p.id] = $p }
-$nodes = @{}
-foreach ($n in $meta.resolve.nodes) { $nodes[$n.id] = $n }
 
 # Checksums from Cargo.lock.
 $sums = @{}
@@ -48,22 +47,36 @@ foreach ($block in ($lock -split '\[\[package\]\]')) {
   if ($n.Success -and $v.Success -and $c.Success) { $sums["$($n.Groups[1].Value)@$($v.Groups[1].Value)"] = $c.Groups[1].Value }
 }
 
-# Walk normal and build dependencies from the shipped crates.
+# The crate set comes from `cargo tree`, which runs Cargo's real feature
+# resolver for the Windows target, built the way Build-Package.ps1 builds.
+# The metadata graph is not used for this: it keeps edges that the resolver
+# drops, such as Slint's Skia renderer, which is only pulled in on Apple
+# mobile targets, so walking it listed about 70 crates the binaries lack.
 $shipped = @('optimizer-ui', 'optimizer-service')
-$start = @($meta.packages | Where-Object { $shipped -contains $_.name } | ForEach-Object id)
-$seen = New-Object System.Collections.Generic.HashSet[string]
-$queue = New-Object System.Collections.Generic.Queue[string]
-foreach ($id in $start) { [void]$seen.Add($id); $queue.Enqueue($id) }
-while ($queue.Count) {
-  $id = $queue.Dequeue()
-  foreach ($d in $nodes[$id].deps) {
-    # A normal dependency's kind is null; ForEach-Object would drop it, so
-    # test the kind objects themselves.
-    if (-not @($d.dep_kinds | Where-Object { $null -eq $_.kind -or $_.kind -eq 'build' }).Count) { continue }
-    if ($seen.Add($d.pkg)) { $queue.Enqueue($d.pkg) }
-  }
+$treeArgs = @('tree', '--locked', '--manifest-path', (Join-Path $root 'Cargo.toml'),
+  '--target', 'x86_64-pc-windows-msvc', '-e', 'normal,build', '--prefix', 'none', '-f', '{p}')
+foreach ($s in $shipped) { $treeArgs += @('-p', $s) }
+$tree = & cargo @treeArgs
+if ($LASTEXITCODE -ne 0) { throw "cargo tree failed ($LASTEXITCODE)" }
+$byNameVersion = @{}
+foreach ($p in $meta.packages) {
+  $key = "$($p.name)@$($p.version)"
+  if ($byNameVersion.ContainsKey($key)) { throw "Two packages are named $key; the inventory cannot tell them apart." }
+  $byNameVersion[$key] = $p
 }
 $workspace = @($meta.workspace_members)
+$seen = New-Object System.Collections.Generic.HashSet[string]
+foreach ($line in $tree) {
+  $m = [regex]::Match($line, '^(\S+) v(\S+)')
+  if (-not $m.Success) { continue }
+  $key = "$($m.Groups[1].Value)@$($m.Groups[2].Value)"
+  $p = $byNameVersion[$key]
+  if (-not $p) { throw "cargo tree names $key, which cargo metadata does not list." }
+  [void]$seen.Add($p.id)
+}
+foreach ($s in $shipped) {
+  if (-not @($meta.packages | Where-Object { $_.name -eq $s -and $seen.Contains($_.id) }).Count) { throw "cargo tree did not list $s." }
+}
 $components = @($seen | Where-Object { $workspace -notcontains $_ } | ForEach-Object { $byId[$_] } | Sort-Object name, version)
 
 $permissive = '^(MIT|Apache-2\.0|Apache-2\.0 WITH LLVM-exception|BSD-2-Clause|BSD-3-Clause|ISC|Zlib|Unicode-3\.0|Unicode-DFS-2016|MPL-2\.0|CC0-1\.0|Unlicense|BSL-1\.0|0BSD)$'
@@ -84,7 +97,7 @@ $bom = [ordered]@{
   version      = 1
   metadata     = [ordered]@{
     timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    component = [ordered]@{ type = 'application'; name = 'Game Optimizer'; version = ($byId[$start[0]]).version }
+    component = [ordered]@{ type = 'application'; name = 'Game Optimizer'; version = @($meta.packages | Where-Object { $_.name -eq 'optimizer-ui' })[0].version }
   }
   components   = @($components | ForEach-Object {
       $c = [ordered]@{

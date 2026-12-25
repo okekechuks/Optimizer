@@ -4,11 +4,10 @@ Reviewed 25 December 2026. Covers the source at this document's commit, the 0.1.
 
 ## Verdict
 
-Not ready to distribute. Two owner decisions and one gap block a release:
+Not ready to distribute. Two owner decisions block a release:
 
 1. **Code signing.** Both executables are unsigned. There is no certificate.
-2. **Skia notices.** The notices file lacks the native Skia library's notices (see Licences).
-3. **The product's own licence.** ADR-014 asks for one before any binary is distributed. Until then the code is proprietary, all rights reserved.
+2. **The product's own licence.** ADR-014 asks for one before any binary is distributed. Until then the code is proprietary, all rights reserved.
 
 The Slint licence is decided: Royalty-free 2.0, with the AboutSlint widget on the About page (ADR-014).
 
@@ -16,9 +15,11 @@ Everything else in this review was checked and passes, with the open risks liste
 
 ## What ships
 
-`tools/release/New-ReleaseInventory.ps1` reads `cargo metadata` for x86_64-pc-windows-msvc. It follows normal and build dependencies from optimizer-ui and optimizer-service. Test-only dependencies are left out.
+`tools/release/New-ReleaseInventory.ps1` takes the crate set from `cargo tree` for x86_64-pc-windows-msvc: the normal and build dependencies of optimizer-ui and optimizer-service, as Cargo's feature resolver selects them. `cargo metadata` supplies each crate's details. Test-only dependencies are left out.
 
-- **Bill of materials:** `dist/sbom.cdx.json`, CycloneDX 1.5. 339 crates, each with version, package URL, licence expression and its SHA-256 from Cargo.lock.
+Until 25 December the script walked the `cargo metadata` graph instead. That graph keeps edges the resolver drops for Windows, so it listed 70 crates the binaries do not contain, among them Slint's Skia renderer, skia-bindings, wgpu, glutin and bincode. Slint's Skia renderer is pulled in only on Apple mobile targets. The app uses Slint's software renderer.
+
+- **Bill of materials:** `dist/sbom.cdx.json`, CycloneDX 1.5. 269 crates, each with version, package URL, licence expression and its SHA-256 from Cargo.lock.
 - **Licence summary:** `dist/licenses.md`.
 - `dist/` is not committed. Run the script again for every release, after the build:
 
@@ -30,9 +31,9 @@ $pkg = '.\dist\GameOptimizer-0.1.0'
 
 ## Licences
 
-327 of the 339 crates have a permissive licence or a permissive option: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0 or Unlicense. None has a missing licence field.
+259 of the 269 crates have a permissive licence or a permissive option: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0 or Unlicense. None has a missing licence field.
 
-The other 12 are `slint`, `slint-build`, `slint-macros` and nine `i-slint-*` crates, all 1.19.1. Their licence is `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`. The owner chose Slint Royalty-free 2.0 on 25 December 2026 (ADR-014). The options were:
+The other 10 are `slint`, `slint-build`, `slint-macros` and seven `i-slint-*` crates, all 1.19.1. Their licence is `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`. The owner chose Slint Royalty-free 2.0 on 25 December 2026 (ADR-014). The options were:
 
 | Option | What it means for this product |
 |---|---|
@@ -40,11 +41,16 @@ The other 12 are `slint`, `slint-build`, `slint-macros` and nine `i-slint-*` cra
 | Slint Royalty-free 2.0 (chosen) | No fee for desktop applications. Condition: show the `AboutSlint` widget on an About screen reached from the top-level menu, or a badge on a public download page. The app shows the widget on its About page, reached from the header. |
 | Slint commercial | Paid licence, no GPL or attribution duty from Slint. |
 
-**Notices.** MIT, BSD, Apache-2.0 and similar licences require their copyright and licence notices to travel with the binaries. Build-Package.ps1 now writes `THIRD_PARTY_NOTICES.txt` into the package, which lists it in `SHA256SUMS.txt`. Install.ps1 copies it next to the app, and Uninstall.ps1 removes it. For each crate the file gives its licence, authors, source, and the licence, copyright and NOTICE files from its published package. A text seen before is named instead of repeated. 175 distinct texts cover the 339 crates.
+**Notices.** MIT, BSD, Apache-2.0 and similar licences require their copyright and licence notices to travel with the binaries. Build-Package.ps1 now writes `THIRD_PARTY_NOTICES.txt` into the package, which lists it in `SHA256SUMS.txt`. Install.ps1 copies it next to the app, and Uninstall.ps1 removes it. For each crate the file gives its licence, authors, source, and the licence, copyright and NOTICE files from its published package. A text seen before is named instead of repeated. 141 distinct texts cover the 269 crates.
 
-33 crates ship no licence file of their own. The 21 that are not Slint each point at a matching MIT, Apache-2.0 or BSL-1.0 text in the same file, and list their authors. The 12 Slint crates carry the Slint Royalty-free 2.0 text, once, from `tools/release/licenses`.
+25 crates ship no licence file of their own. The 15 that are not Slint each point at a matching MIT, Apache-2.0 or BSL-1.0 text in the same file, and list their authors. The 10 Slint crates carry the Slint Royalty-free 2.0 text, once, from `tools/release/licenses`.
 
-**Gap: native code.** skia-bindings compiles Google's Skia C++ library into game-optimizer.exe, through Slint's Skia renderer. Skia's own BSD-3-Clause notice, and those of the libraries built with it, are not in crate metadata, so the script cannot find them. They must be added to the notices by hand, from the skia-bindings build, before release. No other shipped crate was checked for bundled C or C++ code.
+**Native code.** None ships. `cc` is not in the Windows build, so no crate compiles C or C++. The 269 crate packages were searched for C, C++, header, object and library files. Three hits, none of them a gap:
+- rayon-core declares a `links` name only, with no native code.
+- webbrowser has one test header, not compiled on Windows.
+- windows_x86_64_msvc carries Microsoft's import library from windows-rs, covered by that crate's MIT or Apache-2.0 licence.
+
+tiny-skia, which Slint's software renderer uses, is a pure Rust library with its own BSD-3-Clause file in the notices. It is not Google's Skia.
 
 ## Known advisories
 
@@ -53,10 +59,9 @@ Checked with cargo-audit 0.23.0, the official Windows release binary, SHA-256 ve
 - **Vulnerabilities:** none.
 - **Yanked:** serde, serde_core and serde_derive 1.0.229. Updated to 1.0.230 on 25 December. The full test suite and clippy pass after the update.
 - **Unmaintained, shipped:** these come in through Slint. No fix is available to this project. Check again when Slint is upgraded.
-  - bincode 2.0.1, through Slint's typed-index-collections.
   - chrono 0.4.45, through i-slint-core.
   - pin-utils 0.1.1, through spin_on. This one is used only at build time.
-- **Unmaintained, not shipped on Windows:** ttf-parser, zbus_names, zvariant and zvariant_derive. They are in Cargo.lock for other platforms.
+- **Unmaintained, not shipped on Windows:** bincode 2.0.1, which the old inventory listed wrongly and `cargo tree` finds in no build of this workspace; ttf-parser, zbus_names, zvariant and zvariant_derive. They are in Cargo.lock for other platforms.
 
 To repeat the check:
 
