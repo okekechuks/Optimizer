@@ -145,12 +145,13 @@ Record decisions here before implementation hardens them into code. Each entry s
 
 ## ADR-014 — Licence
 
-- **Status:** Partly decided. Slint: Royalty-free 2.0, chosen by the owner on 25 December 2026. The product's own licence is still open.
+- **Status:** Decided by the product owner, 25 December 2026. The product is proprietary, all rights reserved. Slint is used under Royalty-free 2.0.
 - **Date:** 8 December 2026
 - **Context:** GO-004 needs a licence decision placeholder.
 - **Decision:** Until a licence is chosen, the code is proprietary with all rights reserved, and no LICENSE file is added. Choose a licence before publishing the repository or distributing any binary. That choice must also fit the licences of dependencies. Slint is available under GPLv3, a royalty-free licence for desktop applications, or a paid commercial licence, so the Slint licence terms must be checked against the chosen distribution model.
 - **Update, 25 December 2026 (GO-076):** The dependency inventory found 12 Slint crates in the release binaries; every other shipped crate has a permissive option. The choice between GPL-3.0, Slint Royalty-free 2.0 and the commercial licence is still open and blocks distribution. The package also needs a third-party notices file. See docs/RELEASE_SECURITY_REVIEW.md.
 - **Slint decision, 25 December 2026:** the owner chose the Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0 for the Slint crates (10 in the Windows binaries; the inventory first counted 12, including two that are not built). Its condition is attribution, met by option (a) of its section 2: the `AboutSlint` widget on an About page reached from the header, beside Settings. Option (b), a badge on a public download page, is not used because there is no such page. Its limits do not apply: the product is a desktop application, does not ship Slint on its own, does not expose Slint's APIs, and keeps Slint's licence notices. The licence text is in `tools/release/licenses` and goes into `THIRD_PARTY_NOTICES.txt`. The About page must stay while the product uses this licence.
+- **Product licence decision, 25 December 2026:** the owner chose to keep the product proprietary, all rights reserved. No LICENSE file is added and the repository stays private. Binaries go only to the testers of the private beta (ADR-047), who receive them to test and have no right to pass them on or publish them; no written beta terms exist yet. This fits every dependency: the permissive crates need only their notices, which ship in `THIRD_PARTY_NOTICES.txt`, and Slint's Royalty-free 2.0 licence allows proprietary desktop applications. Publishing the source, or a public release, needs this ADR revisited.
 
 ## ADR-015 — Service identity, start type and IPC trust
 
@@ -916,3 +917,16 @@ Record decisions here before implementation hardens them into code. Each entry s
 - **Cost:** what a launcher starts that is not a game is also left alone, for example a web page a launcher opened in the browser, which then becomes the browser's child. That makes the throttle cover slightly less than ADR-032 intends, in exchange for never touching a game. The owner can review this.
 - **Not covered:** a game started without a launcher, from a shortcut straight to its file. It is still protected only while in front or playing sound, and the game list remains the way to protect it.
 - **Narrowed, 25 December 2026 (M7 review):** the review found the cost above was wider than written. A browser opened from Steam while no browser ran became the launcher's child, so the whole browser, and under the network block every process with its file name, escaped the throttle and kept the internet. Wallpaper Engine, started by Steam, did the same. And `is_child_of` accepts a parent when either creation time is unknown, so a reused PID could chain up to a launcher. Now the launcher rule does not reach through a browser (Firefox, Chrome, Edge, Brave, Opera, Opera GX, Vivaldi, Internet Explorer) or Wallpaper Engine, and it needs known creation times on every link up to the launcher. The rule for a listed game is unchanged. Test: `a_launcher_does_not_protect_browsers_or_unknown_links`.
+
+## ADR-047 — Unsigned private beta (GO-076)
+
+- **Status:** Decided by the product owner, 25 December 2026.
+- **Date:** 25 December 2026
+- **Context:** GO-076 asked for signed binaries and installer. There is no code-signing certificate, and the owner wants testers to use the product before buying one.
+- **Decision:** the first release is a private beta, unsigned. The owner sends the package zip to testers of the owner's choice. There is no public download page. A code-signing certificate is required before any public release, and the steps in RELEASE_SECURITY_REVIEW.md, Signing, then apply.
+- **Alternatives considered:** buying a certificate before the beta, which delays the beta and costs money before the product is tried by anyone but the owner; a public unsigned release, refused because strangers would meet SmartScreen warnings with no reason to trust the package.
+- **What testers will see:**
+  - SmartScreen may say "Windows protected your PC" when the app first starts. "More info", then "Run anyway", starts it.
+  - On a PC with Smart App Control turned on, Windows may block the unsigned app and scripts with no way past the block. Such a tester is left out of the beta rather than asked to change that setting.
+- **Integrity:** `SHA256SUMS.txt` inside the zip catches a damaged download but not a changed zip. The owner should send the zip's SHA-256 to each tester by a different channel from the zip, so a tester can check it with `Get-FileHash`. Which channel is the owner's choice and is still open.
+- **Consequences:** the release gate "installer and binaries signed" (TESTING_RELEASE.md §6) applies to the public release, not to the beta. The service checks no signatures, so nothing in the code changes. The product stays proprietary (ADR-014).

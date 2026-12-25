@@ -118,7 +118,7 @@ A release candidate must have:
 - No unresolved critical security or recovery defects.
 - Successful upgrade and uninstall tests.
 - Verified removal of product-owned WFP objects on uninstall.
-- Installer and binaries signed.
+- Installer and binaries signed. This gate applies to a public release; the private beta ships unsigned (ADR-047).
 - Dependency and licence audit.
 - Software bill of materials.
 - Privacy/data collection statement.

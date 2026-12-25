@@ -4,12 +4,13 @@ Reviewed 25 December 2026. Covers the source at this document's commit, the 0.1.
 
 ## Verdict
 
-Not ready to distribute. Two owner decisions block a release:
+Ready for an unsigned private beta. Not ready for a public release, which needs code signing.
 
-1. **Code signing.** Both executables are unsigned. There is no certificate.
-2. **The product's own licence.** ADR-014 asks for one before any binary is distributed. Until then the code is proprietary, all rights reserved.
+The owner decided on 25 December 2026:
 
-The Slint licence is decided: Royalty-free 2.0, with the AboutSlint widget on the About page (ADR-014).
+1. **Signing:** the first release is a private beta to testers of the owner's choice, unsigned (ADR-047). A certificate is required before any public release.
+2. **The product's licence:** proprietary, all rights reserved (ADR-014). Testers may not pass the binaries on.
+3. **Slint:** Royalty-free 2.0, with the AboutSlint widget on the About page (ADR-014).
 
 Everything else in this review was checked and passes, with the open risks listed below.
 
@@ -73,8 +74,11 @@ cargo-audit audit --file Cargo.lock
 
 Both executables report `NotSigned` from `Get-AuthenticodeSignature`. Until they are signed:
 
-- SmartScreen may warn about the package. INSTALL.md already says so.
-- The `SHA256SUMS.txt` inside the zip only catches a damaged download. Someone who changes the zip can change that file too. Publish the zip's own SHA-256 somewhere separate from the zip.
+- SmartScreen may warn when the app first starts. INSTALL.md and USER_GUIDE.md say how to get past it.
+- Smart App Control, where it is on, may block the app and scripts outright. ADR-047 leaves such testers out of the beta.
+- The `SHA256SUMS.txt` inside the zip only catches a damaged download. Someone who changes the zip can change that file too. Send the zip's own SHA-256 to each tester by a different channel from the zip.
+
+The private beta ships unsigned by the owner's decision (ADR-047). A public release must be signed.
 
 When a certificate exists:
 
@@ -106,10 +110,11 @@ Each item was checked in the code and, where marked, on the installed service on
 - **Any interactive user can start or stop a session.** Accepted in ADR-015 for a single-user gaming PC. On a shared PC, one signed-in user could lower the priority of another user's programs for a session. Every change is still journaled and restored. Revisit if multi-user support matters.
 - **Install and uninstall run elevated.** Both now run what they execute from an admin-only folder inside `%ProgramFiles%\GameOptimizer`, and Install checks the hashes of those copies, so a program running as the user cannot swap a file between the check and its use. `SHA256SUMS.txt` still proves integrity only, not origin, until the files are signed.
 - **No fuzzing.** The frame reader has tests for oversized and malformed frames, but no fuzzer has been run against it.
-- **Unsigned binaries,** covered above.
+- **Unsigned binaries,** accepted for the private beta (ADR-047) and covered above.
 
 ## Owner decisions needed
 
-1. The product's own licence (ADR-014).
-2. A code-signing certificate, or an explicit decision to ship unsigned for a private beta.
-3. Where the release zip's SHA-256 will be published.
+1. Which channel carries the zip's SHA-256 to testers (ADR-047).
+2. A code-signing certificate, before a public release.
+
+Decided on 25 December 2026: the product is proprietary (ADR-014), and the first release is an unsigned private beta (ADR-047).

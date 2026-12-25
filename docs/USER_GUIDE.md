@@ -18,7 +18,9 @@ Game Optimizer makes temporary changes to Windows while you play, then puts ever
 
 See [INSTALL.md](INSTALL.md). In short: unzip the package, right-click `Install.ps1`, choose **Run with PowerShell**, and accept the administrator prompt. Install puts a Windows service called Game Optimizer Service in `C:\Program Files\GameOptimizer`, and adds the app to the Start menu.
 
-The binaries are not yet code-signed, so SmartScreen may warn about them.
+This is a private beta and the app is not code-signed. When it first starts, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**. If Smart App Control is on, Windows may block the app entirely; tell the person who sent it to you. Before installing, you can check the zip against the SHA-256 they sent you separately: `Get-FileHash .\GameOptimizer-0.1.0.zip`.
+
+Game Optimizer is proprietary software. Please do not pass the package on.
 
 ## Your first session
 

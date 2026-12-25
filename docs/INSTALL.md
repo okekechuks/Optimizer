@@ -13,7 +13,7 @@ The package is built by `tools/installer/Build-Package.ps1` (GO-075). It is a fo
 | `THIRD_PARTY_NOTICES.txt` | Licences and copyright notices of the open-source crates built into the binaries. Install copies it next to the app. |
 | `SHA256SUMS.txt` | Hashes of the other files. Install checks them first. |
 
-The binaries are not code-signed yet (GO-076).
+The binaries are not code-signed. The first release is an unsigned private beta (ADR-047). Check the zip's SHA-256 against the one the owner sent you separately: `Get-FileHash .\GameOptimizer-<version>.zip`.
 
 ## Install or upgrade
 
@@ -55,5 +55,5 @@ Use Settings, Installed apps, Game Optimizer, Uninstall, or run `Uninstall.ps1` 
 
 ## Not done yet
 
-- Code signing of the binaries and the package (GO-076). Until then Windows SmartScreen may warn about the package.
+- Code signing of the binaries and the package, required before a public release (ADR-047). Until then SmartScreen may say "Windows protected your PC" when the app first starts: choose "More info", then "Run anyway". Where Smart App Control is on, Windows may block the app with no way past it.
 - An MSI or MSIX package. The PowerShell installer is enough for testing and for the owner's PC, but a signed MSI is the usual form for distribution.
