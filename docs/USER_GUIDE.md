@@ -48,7 +48,7 @@ Three switches are greyed out, marked **Not available in this version** and do n
 
 **If the block ends on its own.** Windows can drop the block's rules during a session, for example when its filtering service restarts. While the session can follow programs, the app checks for this about every 30 seconds. It then turns the card amber and says **The network block ended: Windows no longer holds its rules.** It does not block again by itself. Select **STOP OPTIMISATION**, then start again. The rest of the session goes on, including the Windows Update pause. The app updaters that had been cut off are back online. The app shows the same message if only **Hold Windows & app updates** was on and the rules that cut the updaters off are dropped.
 
-**What the app says about the limits.** The line under **Hold Windows & app updates** says that Microsoft Store app updates are not held. The warning under **Game-only internet isolation** names app updaters among what is cut.
+**What the app says about the limits.** The line under **Hold Windows & app updates** says that Microsoft Store app updates are not held, and that Edge and Microsoft 365 updates may still download. The warning under **Game-only internet isolation** names app updaters among what is cut.
 
 **If game detection is unavailable.** A session that cannot follow programs does not block ones that start later, and does not check whether Windows has dropped the block's rules. With **Game-only internet isolation** or **Hold Windows & app updates** on, the card's text also says that no further programs will be cut off, once some have been. The card cuts off text that is too long, so the note may not show; this has not been seen on screen.
 
@@ -121,10 +121,12 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **Games run as administrator or in another Windows session** are left alone.
 - **Other firewalls, VPNs and security software.** Game Optimizer does not detect a conflict between them and the internet block, and does not warn you about one.
 - **The internet block** has been run with Fortnite in the lobby, not during a match.
+- **A program that starts during a session** can connect for a few seconds, until the app notices it. One that runs only briefly may not be blocked at all. This applies to the internet block and to the updaters the update hold cuts off.
+- **Keyboard.** While the list of programs that will lose the internet is open, Tab can still reach the controls behind it. Starting with **Game-only internet isolation** on always shows the list first.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
-- **Not yet tested:** a restart or shutdown during a session on real hardware, a restart of the Windows filtering service during a session, a clean install on a second PC, a desktop PC, and a laptop on battery.
-- **Newest changes.** The changes of 25 December 2026 have not yet been tried in the installed app. They include the greyed-out switches and new notes, the check for dropped block rules, and putting back lower priority when you stop.
+- **Not yet tested:** a restart or shutdown during a session on real hardware, a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
+- **Newest changes.** The latest fixes of 25 December 2026 have not yet been tried in the installed app: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, the app no longer misses one of its checks for newly started programs, and the line about Edge and Microsoft 365 updates is new.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help

@@ -46,6 +46,14 @@ The installed build was commit dcfac37, service protocol 10. Neither run was tri
 - The game log had 2 "ClientAdjustPosition" movement warnings at 13:12:56 UTC, during the block (3 in the whole 21-minute log, 1 of them outside the block). They did not fall at a moment a rule changed.
 - With the block on, the service used 0.14 s of CPU time in 60 s and 3.0 MB of private memory.
 
+## Later runs of 25 December 2026 (build d6e5b47, no game)
+
+Build d6e5b47 (protocol 11) was installed later that day. No game was running, so these runs add nothing to the game results above.
+
+- With the block on, Stop without Restore network left no rule of the product, and so did killing the service.
+- A blocked program got no UDP reply over IPv4, and its sends reported success.
+- A program that started during the session and ran for only 0.3 s was not blocked: it is online until it is seen.
+
 ## Known issues
 
 1. **A game not in the game list could be throttled. Fixed and installed on 25 December 2026 (ADR-046).**
@@ -59,6 +67,7 @@ The installed build was commit dcfac37, service protocol 10. Neither run was tri
    - **What changed:** in the source, one unread process no longer lifts a block. This is unit tested with fake rules and not yet run live.
    - **When it is still lifted:** the same process is unread again on the next update and a fresh list of the processes still has it, or a reason that was read keeps the file online.
    - **Still true:** the build installed during the run (commit dcfac37) has the bug.
+   - **Later on 25 December:** build d6e5b47, installed that day, has the change. The case has not been tried live.
 
 ## Not supported, or not tested
 

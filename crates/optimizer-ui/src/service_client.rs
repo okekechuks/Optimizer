@@ -1339,7 +1339,7 @@ mod tests {
 
     /// GO-037: each state is named on screen and a click does only what it
     /// allows: nothing while the service is still preparing or restoring. The
-    /// screen reader and the keyboard are tested below, and fail.
+    /// screen reader and the keyboard are tested below.
     #[test]
     fn each_state_is_named_and_offers_only_what_it_allows() {
         let ui = main_window();

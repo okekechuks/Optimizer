@@ -171,12 +171,12 @@ Protocol requirements:
 - Log malformed or unauthorised requests without leaking sensitive data.
 - Support service restarts and UI reconnection.
 
-**Protocol version (25 December 2026).** The examples above are illustrative only. The source (`crates/optimizer-core/src/protocol.rs`) is at version 11, and the service installed on the development PC is still at version 10.
+**Protocol version (25 December 2026).** The examples above are illustrative only. The source (`crates/optimizer-core/src/protocol.rs`) is at version 11, and the service installed on the development PC is still at version 10. *Later on 25 December:* build d6e5b47, at version 11, was installed there.
 
 - Version 11 adds one status issue, `NetworkRulesLost`: the session's network block ended without being asked to (§6).
 - An older UI cannot read an issue it does not know, so the version was raised, and a UI and a service of different versions say so instead.
 - The UI then says first that the block ended, and does not show the session as a full success.
-- Version 11 is unit tested, and has not been run live or seen on screen.
+- Version 11 is unit tested, and has not been run live or seen on screen. *Later:* build d6e5b47 ran live with it. A `NetworkRulesLost` report has not happened live or been seen on screen.
 
 ## 5. Game detection
 
@@ -213,7 +213,7 @@ As built (note of 25 December 2026): the network block is a computed list, one B
 - If one of those filters is missing, or the engine is not running, the service releases what is left, reports `NetworkRulesLost` and does not block again in that session.
 - The session stays Active, the other modules go on, and Stop and Start block anew.
 - If Windows cannot be asked for any other reason, the service logs a warning and changes nothing.
-- The tests for this use fake rules as a stand-in for the engine. The 30 s timer and the real query of Windows have no test and have not run, and no real engine restart has been tried.
+- The tests for this use fake rules as a stand-in for the engine, the timer at a shorter interval. An elevated test has Windows list the real rules; it runs on CI and returns early without administrator rights. No real engine restart has been tried.
 
 ## 7. QoS and process management
 
@@ -233,7 +233,7 @@ The heir sweep and the cap rule (added 25 December 2026):
 - When a service starts after one that did not stop its session, it notes from the journal what had been lowered, restores the journal, and then makes the same sweep.
 - That start can find less than a Stop, because the full list of lowered processes is held in memory. A child of a program whose journal record had already been closed is not found.
 - A child of a program that had exited before the service started again is not found either, nor is a process a heir had started before that heir was recorded, if it has no record of its own.
-- The sweep is unit tested on real processes and has not run live. No test uses a protected heir or makes a heir's put-back fail. Of the limits above, a test shows the exited program; the others come from reading the code.
+- The sweep is unit tested on real processes. It ran live on 25 December (build d6e5b47), at Stop and after the service was killed. No test uses a protected heir or makes a heir's put-back fail. Of the limits above, a test shows the exited program; the others come from reading the code.
 
 ## 8. Power management
 
@@ -282,7 +282,7 @@ Do not run high-frequency telemetry loops continuously when the app is idle. Use
 |---|---|
 | UI closes/hides | Service continues; tray host remains after X-hide |
 | UI killed by Task Manager | Service owns session and recovery independently |
-| Service crashes | WFP dynamic objects are released with engine session; journal supports later recovery of other changes. The next start also puts back programs that inherited the lower priority, within the limits in §7 (25 December 2026; unit tested, not run live) |
+| Service crashes | WFP dynamic objects are released with engine session; journal supports later recovery of other changes. The next start also puts back programs that inherited the lower priority, within the limits in §7 (25 December 2026; unit tested, and run live on build d6e5b47) |
 | Windows restarts | Service startup recovery checks incomplete journal before new optimisation |
 | ETW events lost | Re-enumerate processes and rebuild state |
 | WFP/BFE unavailable | Fail closed for the optimiser feature: do not claim network rules are active; preserve normal network operation |

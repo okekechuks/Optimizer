@@ -89,8 +89,7 @@ pub fn shows(ui: &MainWindow, text: &str) -> bool {
     texts(ui).iter().any(|shown| shown == text)
 }
 
-/// A left click in the middle of `item`. A disabled control ignores it, which
-/// the accessibility action does not.
+/// A left click in the middle of `item`. A disabled control ignores it.
 pub fn click(ui: &MainWindow, item: &ItemRc) {
     let centre = item.map_to_window(item.geometry().center());
     let position = slint::LogicalPosition::new(centre.x, centre.y);

@@ -53,7 +53,7 @@ Toggles on screen (updated 25 December 2026):
 | Hardware Optimisation | Force High-Performance GPU | Off, locked, "Not available in this version" |
 | Hardware Optimisation | Keep hard disks spinning during play | Off, locked, "Not available in this version" |
 
-"Disable Nagle packet delay", "Purge standby RAM on start" and "Ultimate Performance CPU plan" are no longer on the screen (ADR-026, ADR-042). A title too long for one line wraps. The table and this paragraph describe the current source. No test covers these switches, and they have not been seen on screen.
+"Disable Nagle packet delay", "Purge standby RAM on start" and "Ultimate Performance CPU plan" are no longer on the screen (ADR-026, ADR-042). A title too long for one line wraps. The table and this paragraph describe the current source. No test covers these switches, and they have not been seen on screen. *Later on 25 December:* headless UI tests now cover them, and the installed build d6e5b47 shows them as in the table.
 
 The owner's "yes for m3" (25 December 2026) was read as accepting the review recommendations for the standby purge, the Ultimate Performance plan and disk sleep. The disk sleep go is conditional, and its condition is not met. The Nagle no-go, the Wi-Fi setting's conditional go and the deferral of the GPU preference follow the reviewer's recommendations. The owner has not yet confirmed them.
 
@@ -75,9 +75,9 @@ Rules:
 
 As built (25 December 2026):
 
-- The tiles are sampled every 2 s, and not while the window is hidden. They are not sampled while it is minimised either, and are refreshed when it comes back. No automated test covers the minimised case, and it has not been tried on screen.
+- The tiles are sampled every 2 s, and not while the window is hidden. They are not sampled while it is minimised either, and are refreshed when it comes back. No automated test covers the minimised case, and it has not been tried on screen. *Later:* a headless UI test covers the hidden and minimised cases. It has not been tried on a real screen.
 - The CPU temperature is the Windows thermal zone `_TZ.THRM`, labelled "CPU temp" by owner decision (ADR-040). It is not proven to be the CPU's own sensor.
-- A PC without that zone shows "N/A" with "No sensor", not "Could not read". This is unit tested and not yet seen on screen.
+- A PC without that zone shows "N/A" with "No sensor", not "Could not read". This is unit tested and not yet seen on screen. *Later:* a headless UI test shows the card so.
 
 ## 3. Optimisation categories
 
@@ -98,9 +98,9 @@ Do not expose low-level firewall terminology as the primary user experience. Pro
 As built (25 December 2026):
 
 - "Game-only internet isolation" is step 1 of the allowlist: the service works out which program files nothing keeps online, and blocks those (ADR-038, ADR-039). Strict default-deny (step 2) is not built.
-- A warning shows under the switch. Before Start, a list shows the running programs that will lose the internet, each with **Keep online**.
+- A warning shows under the switch. Before Start, a list shows the running programs that will lose the internet, each with **Keep online**. The confirm button is greyed out until the list is there. In the current source it then also ignores the keyboard and screen readers; the installed build d6e5b47 does not. Known limit, found by reading: with the panel open, Tab can still reach the controls behind it.
 - During a session the card shows how many programs are offline, with **Show** and **Restore network**. The keep-online list is edited under Settings.
-- A session that follows programs checks about every 30 s that Windows still lists the block's rules. If it no longer does, the home card says "The network block ended: Windows no longer holds its rules." and turns amber. If a rule may be left behind, it says "The network block ended." and that restarting the PC removes it. Nothing is blocked again until Stop and Start. It says the same in a session that only holds updates and lost the rules on the updaters. The texts are unit tested, and the check itself with fake rules; the 30 s timer is not tested. Nothing here has been seen on screen or run live: the filtering engine was not restarted.
+- A session that follows programs checks about every 30 s that Windows still lists the block's rules. If it no longer does, the home card says "The network block ended: Windows no longer holds its rules." and turns amber. If a rule may be left behind, it says "The network block ended." and that restarting the PC removes it. Nothing is blocked again until Stop and Start. It says the same in a session that only holds updates and lost the rules on the updaters. The texts are unit tested, and the check itself with fake rules; the 30 s timer is not tested. Nothing here has been seen on screen or run live: the filtering engine was not restarted. *Later:* the timer is now tested with fake rules at a shorter interval. The message has still not been seen.
 - Conflicts with third-party firewalls are not detected or reported.
 - The warning under the switch names app updaters as cut off (not yet seen on screen).
 - Without game detection, programs that start later are not blocked, and dropped rules are not checked for. In a session that has cut programs off, the home card also says that no further programs will be cut off. The card cuts off text that is too long, and whether this note shows has not been seen on screen.
@@ -109,7 +109,7 @@ As built (25 December 2026):
 
 Initial purpose: reduce avoidable background resource use.
 
-As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. It shows while the switch is on and no session runs. It is not yet seen on screen.
+As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. It shows while the switch is on and no session runs. It is not yet seen on screen. *Later:* seen on the installed build d6e5b47. In the current source the line also says "Edge and Microsoft 365 updates may still download." (not installed).
 
 Potential controls:
 
@@ -146,6 +146,8 @@ The primary button changes according to session state:
 | Attention Required | Show the issue and a recovery/retry path |
 
 A Stop/Restore control is required for user control and reversibility. Its final visual placement is not yet confirmed, but it must not be hidden in an inaccessible settings screen.
+
+As built (25 December 2026): a button that is greyed out, as during Preparing and Restoring, ignores a click, the keyboard and a screen reader. The keyboard and screen reader part is a fix in the current source, not yet installed.
 
 ## 5. Window and notification-area behaviour
 

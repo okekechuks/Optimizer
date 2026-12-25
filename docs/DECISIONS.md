@@ -269,6 +269,7 @@ Record decisions here before implementation hardens them into code. Each entry s
   - A broken journal blocks Start entirely. That is stricter than needed while no module exists, and intended: modules must not run without it.
   - Power loss between the rename and the disk is covered by write-through and the flush after the rename, but has not been tested on hardware.
   - GO-031 builds the module interface on `Journal::begin` and the restorer trait, so a module cannot apply without a durable record.
+- **Update, 25 December 2026, later (tests):** atomic writes now have tests. One holds the journal open so that it cannot be renamed over and sees that a save fails and leaves it byte for byte, so it is not written in place. Another kills a saving process 40 times, some inside a save: the journal was never missing and no record was cut off. That is a killed process, not lost power.
 
 ## ADR-020 — Reversible-operation interface
 
@@ -390,6 +391,7 @@ Record decisions here before implementation hardens them into code. Each entry s
   - The active plan is shared with other power tools. A tool that changes it during a session wins, as the user's choice does.
 - **Update, 25 December 2026 (an interpretation, not a decision the owner stated):** ADR-026 asked the owner to confirm that a built-in plan's own values do not count as forcing the CPU's minimum state, or else to limit this module to plans with a minimum below 100%. The review gave no recommendation on it, and the owner's yes to the M3 review did not answer it by name. It was read as leaving this ADR as it is: a built-in plan's own values are acceptable, and no check of the minimum state is added. The owner can overrule this.
 - **Update, 25 December 2026:** the "Ultimate Performance CPU plan" toggle is removed from the screen in the source (not yet seen on screen), because creating that plan was decided as no-go (ADR-026). The module still refuses to select it.
+- **Update, 25 December 2026, later:** the screen of the installed build d6e5b47 has no such toggle. Tests with temporary plans, switched as Start switches, now see the service's own restorers put the user's plan back at Stop and when a service starts with the change still recorded. A unit test shows that on battery or with an unknown source nothing is recorded or switched. The real High performance switch has still never run.
 
 ## ADR-026 — Safety review: standby purge, Ultimate Performance plan, disk sleep (GO-038)
 
@@ -441,6 +443,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **The disk condition** is a benchmark that shows a real pause which the change removes, on a PC with a rotating disk. No benchmark has shown one, and the development PC has only NVMe and USB storage.
 - **The service** gains no code for any of the three, and the power module still refuses Ultimate Performance (ADR-025).
 - **High performance:** the review made no recommendation on this point, so ADR-025 was left as it is. That is an interpretation of the owner's answer (ADR-025).
+- **Update, 25 December 2026, later:** headless UI tests now cover the screen changes: the switches that are there, and the disk switch staying off and locked. The installed build d6e5b47 shows them so.
 
 ## ADR-027 — WFP engine wrapper and ownership (GO-040)
 
@@ -467,6 +470,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - A layer added to `Layer` is listed and cleaned up automatically, because listing walks `Layer::ALL`. A filter this product creates at a layer outside that list would be invisible to it, so there is none.
   - Another WFP client that tags its own filters with this provider key could make them appear as the product's. The key is fixed and published in this repository. Windows does not stop a program from using any provider key, so this is not a security boundary. It protects against mistakes, not against a hostile administrator.
   - Tests that need administrator rights cannot run in a normal CI job. They need an elevated runner (GO-047, GO-073).
+- **Update, 25 December 2026, later:** the CI runner is administrator, so these tests run there. The elevated tests also ran on the development PC on the source of build d6e5b47: 30 ran, 29 passed, and the one that failed expected a blocked UDP send to report an error (ADR-030). The remote IPv6 test skipped itself.
 
 ## ADR-028 — WFP session manager (GO-041)
 
@@ -488,6 +492,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Consequences:**
   - `Left` can also be the result when another live copy of the service holds the provider. Only one copy runs, so this is a sign of a leftover or a second install.
   - Tests that kill a process and tests that need administrator rights need an elevated runner (GO-047, GO-073).
+- **Update, 25 December 2026, later:** the service of build d6e5b47 was killed mid-session with the full block on (19 program files). No filter of the product was left after the kill or after the service had started again.
 
 ## ADR-029 — Filter sets in one transaction (GO-042)
 
@@ -502,6 +507,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Tested:** 3 new elevated tests, 18 in the crate, all passed as administrator with `NETWORK_ENGINE_REQUIRE_ELEVATED=1`. A set of three, IPv4 and IPv6, added and listed whole. A set whose third filter Windows refuses (it reuses the first one's key) leaves neither of the two added before it, and an existing filter is untouched. A set holding a filter with no conditions is refused before anything is added. A removal that includes another program's filter or an unknown key removes nothing, and a whole set with a repeated key is removed.
 - **Not tested:** the `NotVerified` path. It needs a committed filter to disappear before the read-back, which no test can arrange safely. Its cleanup uses `delete_filters`, which is tested.
 - **Not decided here:** service wiring. Nothing applies network rules yet. GO-044 is the first feature that blocks anything, and it wires `NetworkSession` into Start, Stop, shutdown and recovery.
+- **Update, 25 December 2026, later:** the `NotVerified` path is now unit tested. The check after the commit is a function of its own, and tests give it a list with a filter missing, and a list that cannot be read: the set is removed and the call fails. The service is wired (ADR-039).
 
 ## ADR-030 — Application identity in filters (GO-043)
 
@@ -517,6 +523,10 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Tested:** 21 tests in the crate, all passed as administrator with `NETWORK_ENGINE_REQUIRE_ELEVATED=1`. The live test copies the test program twice into a temporary folder, opens loopback listeners on IPv4 and IPv6, and adds two Block filters that name one copy and the listeners' ports. That copy could not connect on either IP version. The other copy, the same file at a different path, connected on both, and so did the test process. After `delete_filters` the named copy connected again. The test blocks only that copy on two loopback ports, inside a dynamic session, so it cannot affect anything else. A second test checks that a set with a program path that does not exist adds nothing.
 - **Supported matrix covered so far:** outbound TCP over loopback, IPv4 and IPv6, on Windows 11 build 26200. Not yet covered: UDP, connections to other hosts, programs started from a network share or a junction, and programs that are replaced or updated while a rule is active. GO-044 tests real background programs, and GO-047 tests alongside Windows Firewall and third-party products.
 - **Update, 25 December 2026:** outbound TCP to a remote IPv4 address, the documentation address 192.0.2.1, has been covered since 13 December (ADR-039). Two elevated tests are now written for more: a UDP send to 192.0.2.1, and a TCP connect over IPv6 to the documentation address 2001:db8::1, which skips on a PC with no IPv6 route. They need administrator rights, so a UAC prompt, and have not been run: a normal test run returns early from them. So UDP and remote IPv6 are still not covered. The IPv6 test also asserts that the rule refuses a UDP send over IPv6.
+- **Update, 25 December 2026, later (UDP, IPv6 and short paths):**
+  - **The elevated tests ran.** The UDP send to 192.0.2.1 returned success, not the error 10013 the test expected. The test was removed, and the UDP assertion of the IPv6 test with it. The IPv6 test skipped itself, as this PC has no IPv6 route, so **remote IPv6 is still not shown**.
+  - **UDP is blocked, without an error.** Live on build d6e5b47, a blocked program asked a DNS server on the local network over IPv4. Its sends reported success and it got no reply, on a socket opened before the session and on new ones. Replies came back after Stop. Windows 11 build 26200 drops the packet; a program cannot tell from the send that it was blocked. Only IPv4 and one server.
+  - **Short 8.3 paths.** A program started through a short path keeps the short names in the process list, while Windows matches rules by the long ones. In the current source a rule names the program by its long names (unit tested on the development PC, not installed). The elevated test `a_program_started_by_its_short_path_is_blocked` returns early without administrator rights and ran on CI (Windows Server 2025 runner, 25 December): the process list kept the short names, a rule with the short names did not block the program, and the rule with the long names did. So the gap was real and the fix closes it. Not run on the development PC.
 
 ## ADR-031 — Network mode is an allowlist (owner direction)
 
@@ -547,6 +557,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - The user's own tools, such as the browser, chat and editor, lose network access during a session. The warning must say so.
   - On a PC with several signed-in users, Step 1 blocks a file for everyone until its Blocks also match the user (test T2). Step 2 restricts only the user who started the session.
   - **Update, 25 December 2026:** D5's Delivery Optimization cap is not built. It waits for an elevated check that the setting takes effect on Windows 11 Home without a restart and that reset returns the exact earlier state, and that check has not run. Windows Update is now paused for the session, and the toggle is called "Hold Windows & app updates" (ADR-041). Store app downloads are still not limited.
+  - **Update, 25 December 2026, later: the check has run,** elevated. The background download limit was 45% (set by Windows). After `Set-DOPercentageMaxBackgroundBandwidth 20` it read 20% (set by an administrator), with no restart. After the reset it read 45% again, and every `Get-DOConfig` value was as before. Not tested: whether the limit slows a download already running, or Store updates. The cap is still not built; that is the owner's choice (GO-039).
 
 ## ADR-032 — Throttle every unprotected program (owner decision)
 
@@ -606,6 +617,11 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - Nor is a program that a heir had started before the service recorded that heir, if no pass had recorded the program itself.
   - **Not found at all:** what a heir started is not recognised if that heir ended before any pass or sweep reached it.
   - **Tests:** unit tests for the heirs at Stop, a chain of heirs, the cap and a service that starts again pass. No test uses a protected heir. Of the limits above, a test shows the exited program; the others come from reading the code. None of this has run live.
+- **Update, 25 December 2026, later (run live on build d6e5b47, no game):**
+  - At Stop, a child that was born Below Normal and that no pass had recorded was put back ("put back 1 process(es) that inherited Below Normal and no pass had recorded"). Parent and child ended at Normal.
+  - The service was killed mid-session just after a throttled program started a child. The restarted service's sweep put the child back, and parent and child ended at Normal.
+  - A unit test shows that a program started by one in EcoQoS does not inherit EcoQoS, so looking by priority alone is enough.
+  - Not run live: the cap of 384, and a chain of heirs.
 
 ## ADR-034 — Fewer journal saves at Start and Stop
 
@@ -730,7 +746,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 ## ADR-039 — How a session blocks the network (GO-044 to GO-047, protocol 9)
 
-- **Status:** Implemented. Unit tests and the elevated engine tests passed (13 December 2026). Run live with the block on in the Fortnite lobby on 25 December 2026 (installed build dcfac37, protocol 10), not during a match. That run found a bug. A fix for it and a check that Windows still lists the rules are in source, with protocol 11. They are unit tested with fake rules and are not installed (update below).
+- **Status:** Implemented. Unit tests and the elevated engine tests passed (13 December 2026). Run live with the block on in the Fortnite lobby on 25 December 2026 (installed build dcfac37, protocol 10), not during a match. That run found a bug. A fix for it and a check that Windows still lists the rules are in source, with protocol 11. They are unit tested with fake rules and are not installed (update below). *Later that day build d6e5b47, which has them, was installed and run live with no game; the changes made after that build are not installed (updates at the end).*
 - **Date:** 12 December 2026
 - **Context:** ADR-038 works out which program files keep network access. This ADR records how the service applies that plan during a session, how the user sees and changes it, and how it is undone. It follows ADR-031 and the owner's answers D1 to D7.
 - **Decision:**
@@ -770,6 +786,18 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - The check runs from the task that follows processes, so a session that cannot follow them does not check.
   - **Protocol 11** adds the `NetworkRulesLost` issue, which an older app could not read. The installed service speaks protocol 10.
   - **Tests:** unit tests with fake rules for the fix and the check pass. The 30 s timer and the real query of Windows have no test and have not run. A real restart of the Base Filtering Engine has not been tried.
+- **Update, 25 December 2026, later: build d6e5b47 (protocol 11), live with no game.** It was installed over the old one, so the fix and the check above are now installed.
+  - **Full block:** 20 program files blocked, updaters among them. A test copy of curl that held a connection open got HTTP 200 before the block; its next two transfers failed, the reconnect refused. Stop, without Restore network, left no rule of the product.
+  - **Killed service:** with 19 program files blocked, no filter of the product was left after the kill or after the restart (ADR-045).
+  - **A new program is online until it is seen:** a copy of curl started during the session that finished in 0.3 s was not blocked.
+  - **UDP** over IPv4 is dropped, without an error to the program (ADR-030).
+  - **Not tried:** the lifted-block case of the bug above, the lost-rules message, and the block during a match.
+- **Update, 25 December 2026, later: changes after d6e5b47 (in source, not installed).**
+  - **The 2 s check is not skipped.** The pass could skip a tick, which left a new program online for up to about 4 s (3.5 s was measured on build dcfac37). The tick is now reset after each pass. No test covers this, and it has not been measured again.
+  - **Short 8.3 paths** are named by their long names (ADR-030).
+  - **A greyed-out button can no longer be activated** from the keyboard or a screen reader. Before, Stop could be sent during Preparing or Restoring, and the start with isolation could be confirmed before the list of programs going offline was shown (D3). Tests cover both.
+  - **Known limit, found by reading:** with the network panel open, Tab can still reach the controls behind it. This does not skip the list, because Start with isolation on always shows it first.
+  - **Tests added:** the filters the service builds (each a Block on one program, over both IP versions, loopback spared), and an elevated test that has Windows list them; Start blocking a running program unless it is kept online; the follow task blocking a later one and finding lost rules (fake rules, the check every 1 s).
 
 ## ADR-040 — Telemetry sources and what is not shown (GO-050 to GO-057)
 
@@ -834,7 +862,8 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
   - In source, a GPU that gets a new id after a driver reset or reinstall is listed and opened again. Only the check for a changed id is unit tested, and a real driver reset has not been tried.
   - In source, nothing is sampled while the window is minimised. No test covers this, and it has not been tried.
-- **GPU preference (GO-057), 25 December 2026: deferred.** The "Force High-Performance GPU" switch stays off and locked, marked "Not available in this version" (in the source, not yet seen on screen). This was taken on the reviewer's recommendation, and the owner has not confirmed it. ADR-011 still allows it later as a per-game, user-approved preference.
+- **Update, 25 December 2026, later (tests; the table above is as it was):** tests now check the RAM figures against a second Windows source, the CPU times against Windows' per-processor counters, that a failed RAM read shows as stale and then as an error, that the whole RAM tile has no temperature, that a GPU failure leaves the CPU and RAM tiles live, that a GPU with a new id is opened again, that a PC without the thermal zone counter reads "No sensor" (also on the card, headless), and that nothing is sampled while the window is hidden or minimised. The installed build d6e5b47 showed "CPU temp" with usage, "Idle" for the GPU and RAM with its percent; the stale and "No sensor" states were not seen. That `THRM` is the CPU is still not shown.
+- **GPU preference (GO-057), 25 December 2026: deferred.** The "Force High-Performance GPU" switch stays off and locked, marked "Not available in this version" (in the source, not yet seen on screen; *later that day seen on build d6e5b47*). This was taken on the reviewer's recommendation, and the owner has not confirmed it. ADR-011 still allows it later as a per-game, user-approved preference.
 - **Review of the graphics preference and the vendor APIs (GO-057), 25 December 2026.** It comes from reading published pages only, some of them not from Microsoft, NVIDIA or AMD. Nothing was built, run or tested for it, and no registry value or driver profile was read or written.
   - **Recommendation, not confirmed by the owner:** v1 does not read or write the Windows per-app graphics preference from a program, and the switch stays unavailable. At most, a later button may open Windows' own page with the documented address `ms-settings:display-advancedgraphics`. Microsoft notes that the page exists only on devices with advanced graphics options. No documented link to one app's setting was found. The button is not built.
   - **Mechanism.** The user sets it under Settings, System, Display, Graphics: pick the app, choose Let Windows decide, Power saving or High performance, save and restart the app. A Microsoft DirectX blog post (19 January 2023) says the per-app choice overrides the system-wide one and that an entry can be reset or removed. No documented Microsoft API was found that lets one program set it for another. `IDXGIFactory6::EnumAdapterByGpuPreference` only lets an app choose the adapter for its own device.
@@ -888,6 +917,12 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - At Stop, 66 changes of the session were put back, 2 were not restorable (both the stand-in's, which had exited) and 0 remained. The Windows Update pause, set for 12 hours, was restored exactly.
   - Not tried: a vendor's own updater, and a download already running when the block lands.
 - **Update, 25 December 2026:** the check that Windows still lists the rules (ADR-039) also covers the rules of the update hold (unit tested with fake rules, not run live). Store app updates are still not held, and the D5 cap is not built (ADR-031).
+- **Update, 25 December 2026, later:**
+  - Tests now run the pause against a registry key of their own: recorded, written and put back value for value, also from a fresh journal as after a crash; a pause the user changes meanwhile is kept; a longer pause, or a value of another type, is left alone.
+  - Live on build d6e5b47, after the runs, the six values were as before them. The installed app says under the switch that Store app updates are not held.
+  - In the current source that note also says "Edge and Microsoft 365 updates may still download." It is not installed.
+  - The tick fix of ADR-039 also covers updaters that start during a session.
+  - The Delivery Optimization check for D5 has run (ADR-031). The cap is not built.
 
 ## ADR-042 — Safety review: Nagle and adapter power toggles (GO-049)
 
@@ -943,6 +978,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **Adapter power:** conditional go as in §2, not wired. The toggle is renamed "Wi-Fi max performance while plugged in", a shorter name than the one proposed above, stays off and locked, and reads "Not available in this version". The live link check and the benchmark have not been done.
   - **Dead switches:** three are left of the six: "Wi-Fi max performance while plugged in", "Force High-Performance GPU" and "Keep hard disks spinning during play". All three are off, locked and marked "Not available in this version". "Disable Nagle packet delay" (this ADR), "Purge standby RAM on start" and "Ultimate Performance CPU plan" (ADR-026) are gone. These switch changes are in the source, have no test and have not been seen on screen.
   - **Forced GPU preference:** deferred (ADR-040).
+- **Update, 25 December 2026, later:** headless UI tests now cover the switch changes above, and the installed build d6e5b47 shows them so. Decisions 1 and 2 are still not confirmed by the owner.
 
 ## ADR-043 — The report says how the session went and what a Stop put back (GO-065)
 
@@ -1001,6 +1037,20 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - The window-open figure by cycles agrees with the telemetry cost measured in ADR-040 (about 0.15% of one core). The hidden figure is higher than the 1 ms of the earlier run, probably because pages taken out come back as the idle app touches them. It stays under the 0.05% budget.
   - The window was opened again after a trim: it drew normally, showed the service's latest status, and had 8.2 MB in its working set four seconds later.
   - The PC was short of memory during this run, and Windows had trimmed the service to 1.8 MB on its own, so the open-window figure may be lower than on a PC with free memory. Measure again on another PC before release.
+- **Update, 25 December 2026, later: build d6e5b47 measured** with `tools/measure-overhead.ps1 -Seconds 60 -RunSession`, 16:20 to 16:24, no game, whole-PC CPU 23 to 31%. The session had the throttle and the update hold, no network block; Stop restored 68 changes with none remaining, and the Windows Update pause values were back exactly. The service figures are tick-based and may be low.
+
+    | State | Process | CPU, one core = 100% | Working set at most | Private |
+    |---|---|---|---|---|
+    | Idle, window open | service | 0 (tick) | 10.3 MB | 2.7 MB |
+    | Idle, window open | app | 0.10% (cycles) | 39.9 MB | 11.1 MB |
+    | Idle, app hidden | service | 0 (tick) | 10.2 MB | 2.4 MB |
+    | Idle, app hidden | app | 0.004% (cycles) | 3.6 MB | 11.2 MB |
+    | Session, app hidden | service | 0.60% (tick) | 11.0 MB | 3.5 MB |
+    | Session, app hidden | app | 0.27% (cycles) | 8.5 MB | 11.2 MB |
+
+  - **Within the budgets:** the service idle and in a session, and the hidden app while idle.
+  - **Above a budget:** the app's working set with its window open, 39.9 MB against 30 MB. The 24 December run read 29.9 MB on a PC short of memory.
+  - **Not settled:** the hidden app during a session used 0.27%, as it did on 24 December (0.29%). The budget "App, hidden: under 0.05%" does not say whether it covers sessions.
 
 ## ADR-045 — Recovery matrix results (GO-073)
 
@@ -1029,6 +1079,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 - **Owner steps for the restart test:** start a session with the update hold on, note the time, and restart Windows from the Start menu. After signing in, open the app: it should say "Settings restored" with a count. `C:\ProgramData\GameOptimizer\logs\service.log` should show "session N: restoring" before "service stopped", or, if the restore did not finish, "recovery restored N change(s)" after "service starting". In Settings, Windows Update should not be paused.
 - **Limit of the crash script:** the service restarts itself only twice in 24 hours (install.rs). A third kill in a day leaves it stopped until started by hand, and its journal is then recovered at that start.
+- **Update, 25 December 2026, later: run on build d6e5b47, with the full block** (16:13, no game). The service was killed while 19 program files were blocked and a test program at Below Normal had just started a child that no pass had recorded. No filter of the product was left after the kill or after the restart. The service was running again about 6 s later, restored 71 changes and was Idle with none remaining and no issues. The startup sweep put the child back, and parent and child ended at Normal. The six Windows Update pause values were as before the day's sessions. A test now also shows that a service that starts with a power plan change still recorded puts the plan back.
 
 ## ADR-046 — Programs started by a game launcher are protected (GO-074)
 

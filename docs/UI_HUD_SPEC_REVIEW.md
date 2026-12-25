@@ -2,6 +2,8 @@
 
 **Date:** 9 December 2026
 **For:** the engineer implementing `game_optimizer_tactical_console_hud_ui_specification.md` on the `ui-updates` branch.
+**Update, 25 December 2026, later:** build d6e5b47 was installed and read on screen. It shows the locked and removed switches that are marked below as "not yet seen on screen". The "No sensor" state has still not been seen on a real screen. Headless tests now cover "No sensor" and no sampling while minimised.
+
 **Checked against:** the current `crates/optimizer-ui` (Slint 1.19.1 from Cargo.lock), docs/UI_SPEC.md, and ADR-006, ADR-007, ADR-009, ADR-010, ADR-011, ADR-017 and ADR-018 in docs/DECISIONS.md. The spec was compiled and rendered headless with the software renderer. Nothing in the repo was changed by the review.
 
 ## 1. Short answer

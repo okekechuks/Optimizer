@@ -157,15 +157,17 @@ Main sources (Microsoft Learn): [Filter Arbitration](https://learn.microsoft.com
 
 The live runs named here used the installed build of commit dcfac37, with Fortnite in the lobby (docs/COMPATIBILITY.md). The exceptions are the service kill (ADR-045), which used the service of 19 December with updater rules only and no game, and the runs a row dates 13 or 19 December.
 
+**Update, later on 25 December:** build d6e5b47 (protocol 11) was installed and run live with no game. What a row says after "*Later:*" comes from that build, its source, or the tests added after it. Changes made after d6e5b47 are not installed.
+
 ### Decisions (section 8)
 
 | Item | State |
 | --- | --- |
 | D1 | Step 1 is built and wired (GO-044, ADR-039). Step 2 is not built. |
 | D2 | Built: the voice chat names are kept online (ADR-038). Unit tests only; not checked live with a voice call. |
-| D3 | Built: the list before Start and one-click keep online. The preview ran live. No live click on Keep online is recorded. |
+| D3 | Built: the list before Start and one-click keep online. The preview ran live. No live click on Keep online is recorded. *Later:* headless tests show that Start asks for the list first and that nothing can be confirmed before it is there. A greyed-out confirm button could be activated from the keyboard or a screen reader before the list was shown; fixed in source, not installed. With the panel open, Tab can still reach the controls behind it. |
 | D4 | Built. The live preview listed Widgets to be blocked. That WebView2 stays online is covered by unit tests. |
-| D5 | Not built: there is no Delivery Optimization cap. The toggle is now "Hold Windows & app updates", which pauses Windows Update and cuts app updaters (ADR-041). A cap waits on an elevated probe on Windows 11 Home: it must take effect without a restart, and a reset must give back the exact earlier state. The probe has not run. |
+| D5 | Not built: there is no Delivery Optimization cap. The toggle is now "Hold Windows & app updates", which pauses Windows Update and cuts app updaters (ADR-041). A cap waits on an elevated probe on Windows 11 Home: it must take effect without a restart, and a reset must give back the exact earlier state. The probe has not run. *Later:* it ran. The background limit took effect without a restart, and a reset gave back the earlier values. Whether it slows a running download or Store updates is not tested. The cap is still not built, which is the owner's choice. |
 | D6 | Built (GO-045). |
 | D7 | Holds: no service is stopped. |
 
@@ -176,10 +178,10 @@ The live runs named here used the installed build of commit dcfac37, with Fortni
 | One Block per IP version for each blocked file | Built. Each file's two filters go in one transaction and are read back. The files are not all in one transaction. |
 | Rules leave loopback and the PC's own addresses alone (added after the design) | Built. An engine test showed loopback spared (13 December). |
 | Who is kept online | Built. Added since: crash reporters and installers by name (ADR-038), and what a game launcher starts, except through browsers and Wallpaper Engine (ADR-046). |
-| A new program is decided when it starts | Built as a check every 2 s. A program started during the live run was blocked after 3.5 s. |
-| Stop, crash and recovery remove every rule | Stop: live with the update hold's rules only (13 and 19 December, ADR-041 and ADR-043), and Windows listed no rule after. In the run with the full block, Restore network had removed the rules before Stop; unit tests with fake rules cover Stop there. Killed service: live with the updater rules only (ADR-045). Shutdown or restart during a session: not run. |
+| A new program is decided when it starts | Built as a check every 2 s. A program started during the live run was blocked after 3.5 s. *Later:* one that ran for 0.3 s was not blocked. In source, not installed, the tick is reset after each pass so that none is skipped (not measured). |
+| Stop, crash and recovery remove every rule | Stop: live with the update hold's rules only (13 and 19 December, ADR-041 and ADR-043), and Windows listed no rule after. In the run with the full block, Restore network had removed the rules before Stop; unit tests with fake rules cover Stop there. Killed service: live with the updater rules only (ADR-045). Shutdown or restart during a session: not run. *Later:* with a full block, Stop without Restore network left no rule, and a killed service left none after the kill or after the restart. |
 | A process that cannot be read keeps its file online | Built. Live, a short-lived copy that had exited lifted a block for a moment. |
-| The fix for that | One unread process lifts a block only if it is unread again on the next update and a fresh list of the processes still has it. Unit tested with fake rules, not run live. |
+| The fix for that | One unread process lifts a block only if it is unread again on the next update and a fresh list of the processes still has it. Unit tested with fake rules, not run live. *Later:* it is in build d6e5b47; the case has not been tried live. |
 | Blocks scoped to the user (test T2) | Not built. A Block applies to every user who runs the file. |
 
 Section 5 still describes what Step 1's rules do not reach, with two changes that came with ADR-041: app updaters are cut by file name even where a service runs them, and Windows Update is paused for the session, so its downloads no longer simply keep going. The pause is not a network rule.
@@ -194,7 +196,7 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | 4. Loopback, address range, protocol and package conditions | Loopback only, as "not loopback". The rest is not built. |
 | 5. The `FilterSpec` comment | Not fixed. |
 | 6. Replace a policy in one transaction | Not built. |
-| 7. Periodic check | Added 25 December: every 30 s, only in a session that can follow programs. It differs from the design: the session stays Active and reports `NetworkRulesLost` instead of moving to Attention Required. The block is not applied again. Unit tested with fake rules; the 30 s timer and the real query of Windows are not tested and have not run. |
+| 7. Periodic check | Added 25 December: every 30 s, only in a session that can follow programs. It differs from the design: the session stays Active and reports `NetworkRulesLost` instead of moving to Attention Required. The block is not applied again. Unit tested with fake rules; the 30 s timer and the real query of Windows are not tested and have not run. *Later:* the timer is tested with fake rules at a shorter interval, and an elevated test has Windows list the real rules (it runs on CI). |
 | 8. List of blocked connections | Not built. |
 
 ### Risks (section 6)
@@ -203,12 +205,12 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | --- | --- |
 | The Block matches service traffic | A Step 2 risk. Step 1 has no user condition, and apart from updaters it blocks no file that a service or another Windows session runs. The probe after commit is not built. |
 | The list is too tight | Opt-in, the list before Start and keep online are built. Refusing to start when a game's rules cannot be resolved is not built; Step 1 has no required rules. |
-| The user's own tools are cut | The list before Start names them. The command behind Restore network ran live; no click on the button is recorded. |
+| The user's own tools are cut | The list before Start names them. The command behind Restore network ran live; no click on the button is recorded. *Later:* a headless test shows that both buttons send that command. |
 | Packaged apps | T6 not run. No claim is made. |
-| The service crashes | The rules go with the dynamic session, shown by test and by a live kill. |
+| The service crashes | The rules go with the dynamic session, shown by test and by a live kill. *Later:* also live with the full block. |
 | The filtering engine restarts | The 30 s check is built to report that the block ended. It is unit tested with fake rules; a real engine restart has not been tried. |
 | A third-party firewall or VPN | Not tested (GO-047), not detected and not reported. NetLimiter and Windscribe services were running live and the block still refused the test program; that is not a conflict test. |
-| Program paths change | A new path is decided when its program is seen. Not tested. A file that cannot be blocked is counted as failed and shown. |
+| Program paths change | A new path is decided when its program is seen. Not tested. A file that cannot be blocked is counted as failed and shown. *Later:* a program started through a short 8.3 path is named by its long names, in source only; an elevated test on CI showed that Windows did not apply a rule with the short names, and did apply the long-named one. |
 | Update traffic is expected to drop | The report says what was restricted. The cap is not built (D5). |
 
 ### Tests (section 7)
@@ -218,18 +220,18 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | T1 | Not run: the wrapper sets no weights. |
 | T2 | Not run: there is no user condition. |
 | T3 | Not run. |
-| T4 | Partly. A rule added later cut an open TCP connection on loopback (13 December). ICMP has no test, and no figure for how fast is recorded. |
-| T4, UDP | A test against 192.0.2.1 was written on 25 December. Not run: it needs administrator rights. |
+| T4 | Partly. A rule added later cut an open TCP connection on loopback (13 December). ICMP has no test, and no figure for how fast is recorded. *Later:* live, a test program that held a connection open could not use it again or reconnect once blocked; whether the block itself ended the connection was not told apart. |
+| T4, UDP | A test against 192.0.2.1 was written on 25 December. Not run: it needs administrator rights. *Later:* it ran and failed, because Windows reported the blocked send as a success, and it was removed. Live, over IPv4, a blocked program got no reply from a DNS server on the local network, on a socket opened before the rules and on new ones, while its sends reported success. |
 | T5 | Not run. |
 | T6 | Not run. |
 | T7 | Passed on 13 December with a Windows Firewall rule, not a test sublayer. |
-| T8 | Rules gone when the holder dies: passed (the crash test of GO-041, and the installed service killed on 25 December). The dead-man is not built. |
+| T8 | Rules gone when the holder dies: passed (the crash test of GO-041, and the installed service killed on 25 December). The dead-man is not built. *Later:* the installed service was also killed with the full block on. |
 | T9, T10 | Not run. Step 2 is not built. |
-| Step 1's own tests | Applied and removed live (Restore network did the removing). A killed service was tried with the updater rules, not with the full block. |
+| Step 1's own tests | Applied and removed live (Restore network did the removing). A killed service was tried with the updater rules, not with the full block. *Later:* Stop removed a full block, and a killed service with the full block left no rule. Not tried in a match. |
 | Remote hosts (GO-043) | IPv4 to 192.0.2.1 was refused (13 December). |
-| Remote IPv6 (GO-043) | A test against 2001:db8::1 was written on 25 December; it skips where there is no IPv6 route. It also asserts that UDP over IPv6 is refused. Not run: it needs administrator rights. |
+| Remote IPv6 (GO-043) | A test against 2001:db8::1 was written on 25 December; it skips where there is no IPv6 route. It also asserts that UDP over IPv6 is refused. Not run: it needs administrator rights. *Later:* it ran as administrator and skipped itself, as this PC has no IPv6 route. The UDP assertion was removed. Remote IPv6 is not shown. |
 
-Of the claims in section 9: c5 is shown for TCP only, its re-check of an open connection only on loopback, and c7 for a crash only, not for a stopped engine. c4 and c6 are not measured.
+Of the claims in section 9: c5 is shown for TCP only, its re-check of an open connection only on loopback, and c7 for a crash only, not for a stopped engine. c4 and c6 are not measured. *Later:* c5 is also shown live for UDP over IPv4, on a socket opened before the rules and on new ones. ICMP is not shown.
 
 ## Appendix A. Corrections to the whitelist file
 
