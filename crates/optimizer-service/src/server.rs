@@ -1515,7 +1515,7 @@ async fn follow_game(
         if block_network && !update.restore_due && Instant::now() >= next_network {
             next_network = Instant::now() + NETWORK_INTERVAL;
             // So the next tick comes a whole interval from now: one timed from
-            // the last tick would come a moment early and be skipped, leaving
+            // the last tick could come a moment early and be skipped, leaving
             // a new program online for two intervals.
             network_tick.reset();
             let check = Instant::now() >= next_network_check;
