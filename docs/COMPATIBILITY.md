@@ -16,7 +16,7 @@ What has been run with Game Optimizer, what happened, and what is not supported 
 
 | Game | Anti-cheat | Sessions | Result |
 |---|---|---|---|
-| Apex Legends (`r5apex_dx12.exe`) | Easy Anti-Cheat | Session 12 (11 December), session 22 (19 December) | Followed the game. Restored itself 30 s after the game closed, both times. In session 22: 82 background apps given EcoQoS, 73 lowered in priority, Windows Update paused, 4 updaters cut off. No warning or error, and the owner mentioned no anti-cheat message after playing. |
+| Apex Legends (`r5apex_dx12.exe`) | EA Anticheat (see 26 December) | Sessions 12 (11 December), 22 (19 December) and 33 (26 December) | Followed the game. Restored itself 30 s after the game closed, both times. In session 22: 82 background apps given EcoQoS, 73 lowered in priority, Windows Update paused, 4 updaters cut off. No warning or error, and the owner mentioned no anti-cheat message after playing. Session 33 ran with the internet block on (see below). |
 | Fortnite (`FortniteClient-Win64-Shipping.exe`) | Easy Anti-Cheat, BattlEye | Sessions 7 and 11 (10 and 11 December), sessions 25 and 26 (25 December, lobby only) | Followed the game once it was in the game list. On 25 December, in the lobby only, it stayed at Normal priority under the throttle and stayed connected with the internet block on (see below). **Known issue, fixed:** see below. |
 | Test games (`gotest`, "Test Game") | none | Sessions 1, 7 to 9 and others | Followed, restored after the grace period, and restored by startup recovery after the service was killed (ADR-034, ADR-045). |
 
@@ -60,6 +60,16 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
 - No program file of the game, its launcher or an anti-cheat was among the 19 blocked, and no rule was left after Stop.
 - One Office helper had its block lifted because its account could not be read, and kept its internet (ADR-039).
 
+## 26 December 2026 (build a7c69d6, Apex Legends with the network block on)
+
+- Session 33, about an hour. The owner reported no lag and no disconnects. The number of matches was not recorded.
+- Apex and its anti-cheat had been running for about 3 minutes when Start was pressed. The game had 6 to 7 established TCP connections.
+- 22 program files were blocked, none of the game, its launcher or its anti-cheat. They were updaters, Widgets, Office, OMEN background programs and developer tools. Xbox Game Bar (`gamebar.exe`, `gamebarftserver.exe`) started as the game closed and was blocked for 13 seconds.
+- The session ended 30 s after the game closed. Windows Update resumed, no rule of the product was left and no restore failed.
+- Windows refused the process trace at Start (known issue 3).
+- MusicBee had been added to **Ignore network isolation** but was not run, so an added app keeping its internet is not yet shown live.
+- The table said Easy Anti-Cheat for Apex until now. The anti-cheat process seen in this session was `EAAntiCheat.GameService.exe`, EA's own, and no EasyAntiCheat process was seen. Which one ran on 11 and 19 December was not recorded.
+
 ## Known issues
 
 1. **A game not in the game list could be throttled. Fixed and installed on 25 December 2026 (ADR-046).**
@@ -67,7 +77,7 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
    - **What changed:** a program started by a known game launcher is now protected, as a program started by a listed game already was. Narrowed the same day so that it does not reach through a browser or Wallpaper Engine. Installed on the development PC on 25 December.
    - **Still true:** a game started some other way, for example from a desktop shortcut straight to its file, is protected only while it is in front or playing sound. Add your games to the game list.
 2. **A game not in the game list loses the internet** when "Game-only internet isolation" is on and it was not started by a launcher. No list is shown before Start (owner, 26 December 2026). **Show** on the card lists it during the session, and one click keeps it online (ADR-039).
-3. **Process tracing needs administrator rights.** The service runs as SYSTEM, so this does not affect normal use. A service run by hand without rights falls back to reading the process list every 2 seconds, and says so in its log.
+3. **Process tracing can be refused.** The service runs as SYSTEM, but on 26 December 2026 Windows refused its trace with "Access is denied" while Apex and EA Anticheat were running (session 33). The cause is not established. The Fortnite match earlier that day traced without this. Without tracing, the service reads the process list every 2 seconds instead: a new program is seen later, and one that runs very briefly may be missed. A service run by hand without administrator rights does the same.
 4. **A blocked program could get the internet back for a moment. Found 25 December 2026.**
    - **What happened:** in session 26, a short-lived second copy of a blocked program exited while it was being read. It read as "could not be verified", so the service lifted the block on the file (`go-netprobe2.exe`), then blocked it again at once.
    - **What changed:** in the source, one unread process no longer lifts a block. This is unit tested with fake rules and not yet run live.
@@ -79,7 +89,7 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
 
 - **Kernel anti-cheats** other than those above (Riot Vanguard, FACEIT, ESEA, nProtect GameGuard, Ricochet, ACE): protected by name and folder, but no session has been run with them. Expect them to work the same way, because Game Optimizer touches neither the game nor its anti-cheat. They are not tested.
 - **Games that run in another Windows session or as administrator:** the service leaves other sessions alone, and an elevated game is not something it changes.
-- **The internet block during a match:** run through one full Fortnite match on 26 December 2026, with no lag or disconnects reported. Other games have not been tried with it.
+- **The internet block during a match:** run through one full Fortnite match and about an hour of Apex Legends on 26 December 2026, with no lag or disconnects reported. Other games have not been tried with it.
 - **Third-party firewalls and VPNs:** not tested. Conflicts with them are not detected or reported.
 - **A vendor's own updater** being cut off while it downloads: only the stand-in above was tried.
 - **PresentMon during a benchmark** (docs/BENCHMARK.md) reads the game's frame events through event tracing, which is the method of common overlays. It has not been run beside these anti-cheats yet. Stop if a game warns about it.

@@ -123,16 +123,17 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 ## Known issues
 
 - **Add your games to the game list.** A game started by a known launcher, such as Steam, Epic or EA, is protected automatically. A game started some other way, for example from a shortcut straight to its file, is protected only while it is in front or has a sound session open. With **Game-only internet isolation** on, such a game also loses the internet, even while in front. **Show** on the card lists it during the session, and **Keep online** gives it its internet back.
-- **Anti-cheat coverage.** Sessions have been run with Apex Legends (Easy Anti-Cheat) and Fortnite (Easy Anti-Cheat and BattlEye). Riot Vanguard, FACEIT, ESEA and other kernel anti-cheats are protected by name, but no session has been run with them. See [COMPATIBILITY.md](COMPATIBILITY.md).
+- **Anti-cheat coverage.** Sessions have been run with Apex Legends (EA Anticheat) and Fortnite (Easy Anti-Cheat and BattlEye). Riot Vanguard, FACEIT, ESEA and other kernel anti-cheats are protected by name, but no session has been run with them. See [COMPATIBILITY.md](COMPATIBILITY.md).
 - **Games run as administrator or in another Windows session** are left alone.
 - **Other firewalls, VPNs and security software.** Game Optimizer does not detect a conflict between them and the internet block, and does not warn you about one.
-- **The internet block** has been run through one full Fortnite match. Other games have not been tried with it.
+- **The internet block** has been run through one full Fortnite match and about an hour of Apex Legends. Other games have not been tried with it.
+- **Xbox Game Bar** is cut off by the internet block, and **Add apps…** does not list it.
 - **A program that starts during a session** can connect for a few seconds, until the app notices it. One that runs only briefly may not be blocked at all. This applies to the internet block and to the updaters the update hold cuts off.
 - **Keyboard.** While the list of offline programs or the list of apps to add is open, Tab can still reach the controls behind it.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
 - **Not yet tested:** shutting down during a session (a restart was tested), a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
-- **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, and the app no longer misses one of its checks for newly started programs. **Ignore network isolation**, added on 26 December, is newer than that build and has been checked by tests only.
+- **Newest changes.** The latest fixes of 25 December 2026 have not been tried live: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, and the app no longer misses one of its checks for newly started programs. An app added under **Ignore network isolation** has not yet been checked live for keeping its internet.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help
