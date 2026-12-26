@@ -326,7 +326,7 @@ fn apply_message(
             };
             let _ = ui.upgrade_in_event_loop(move |ui| match answer {
                 Answer::Games => ui.set_games_note(text.into()),
-                Answer::Network => apply_network_answer(&ui, outcome, text),
+                Answer::Network => apply_network_answer(&ui, text),
                 Answer::Home if !text.is_empty() => ui.set_status_detail(text.into()),
                 Answer::Home | Answer::Silent => {}
             });
@@ -763,17 +763,11 @@ fn apply_status(ui: &MainWindow, status: &ServiceStatus) {
     }
 }
 
-/// Shows the answer to a network command in the network panel.
-fn apply_network_answer(ui: &MainWindow, outcome: Outcome, text: String) {
-    if let Outcome::NetworkPreview(preview) = outcome {
-        ui.set_net_preview(names_model(&preview.blocked));
-        ui.set_net_preview_more(count(preview.more));
-        ui.set_net_preview_kept(count(preview.kept));
-        ui.set_net_note("".into());
-    } else if !text.is_empty() {
+/// Shows why a network command was refused, in the network panel.
+fn apply_network_answer(ui: &MainWindow, text: String) {
+    if !text.is_empty() {
         ui.set_net_note(text.into());
     }
-    ui.set_net_preview_loading(false);
 }
 
 /// The session's network block, as the status reports it.
@@ -791,9 +785,7 @@ fn apply_network_status(ui: &MainWindow, network: Option<&NetworkStatus>) {
             ui.set_net_blocked_more(0);
             ui.set_net_released(false);
             // The session's list has nothing left to show.
-            if ui.get_net_panel() == 2 {
-                ui.set_net_panel(0);
-            }
+            ui.set_show_offline(false);
         }
     }
 }
@@ -833,9 +825,6 @@ fn show_disconnected(ui: &Weak<MainWindow>, version_mismatch: bool) {
         ui.set_status_detail(detail.into());
         ui.set_games(ModelRc::default());
         apply_network_status(&ui, None);
-        // A preview cannot arrive any more.
-        ui.set_net_panel(0);
-        ui.set_net_preview_loading(false);
         // Nothing more can be restored from here; the service owns the
         // session and restores it itself when it stops.
         if ui.get_exit_pending() {
@@ -853,7 +842,7 @@ mod tests {
     };
     use i_slint_backend_testing::AccessibleRole;
     use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
-    use optimizer_core::protocol::{NetworkPreview, SessionGame};
+    use optimizer_core::protocol::SessionGame;
     use slint::platform::Key;
 
     fn status(state: CoreState, os_supported: bool) -> ServiceStatus {
@@ -1375,11 +1364,10 @@ mod tests {
         }
     }
 
-    /// GO-045 (D3): with isolation on, Start first shows what would go
-    /// offline. A click starts only by confirming that list, with the saved
-    /// keep-online list.
+    /// GO-045: with isolation on, Start is sent at once, with the apps the
+    /// user listed to keep their internet.
     #[test]
-    fn isolation_previews_before_it_starts_with_the_saved_list() {
+    fn isolation_starts_at_once_with_the_saved_list() {
         let ui = main_window();
         let saved = vec!["brave.exe".to_owned()];
         let sent = recording(
@@ -1391,39 +1379,10 @@ mod tests {
         );
         apply_status(&ui, &status(CoreState::Idle, true));
         ui.set_net_isolate_game(true);
-        let press_start = || {
-            click(
-                &ui,
-                &control(&ui, AccessibleRole::Button, "START OPTIMISATION"),
-            )
-        };
-        let confirm = || {
-            click(
-                &ui,
-                &control(&ui, AccessibleRole::Button, "Start optimisation"),
-            )
-        };
-
-        press_start();
-        assert_eq!(
-            sent.take(),
-            vec![Command::PreviewNetwork {
-                keep_online: saved.clone(),
-            }]
+        click(
+            &ui,
+            &control(&ui, AccessibleRole::Button, "START OPTIMISATION"),
         );
-        assert_eq!(ui.get_net_panel(), 1);
-        // There is nothing to confirm until the list is there.
-        confirm();
-        assert!(sent.take().is_empty());
-
-        let preview = NetworkPreview {
-            blocked: vec!["chat.exe".into()],
-            more: 0,
-            kept: 7,
-        };
-        apply_network_answer(&ui, Outcome::NetworkPreview(preview), String::new());
-        assert!(shows(&ui, "chat.exe"));
-        confirm();
         assert_eq!(
             sent.take(),
             vec![Command::StartSession {
@@ -1434,16 +1393,6 @@ mod tests {
                 hold_updates: true,
             }]
         );
-        assert_eq!(ui.get_net_panel(), 0);
-
-        // A preview the service refused cannot be confirmed either.
-        press_start();
-        sent.take();
-        let refused = RejectReason::Busy;
-        let note = rejection_text(&refused);
-        apply_network_answer(&ui, Outcome::Rejected(refused), note);
-        confirm();
-        assert!(sent.take().is_empty());
     }
 
     /// GO-037, D3: a disabled button is reported as disabled, and a screen
@@ -1472,15 +1421,6 @@ mod tests {
             assert_eq!(sent.take(), Vec::new(), "{state:?}");
             assert_eq!(property(&button, enabled), "false", "{state:?}");
         }
-
-        // Nothing is confirmed before the list is there.
-        apply_status(&ui, &status(CoreState::Idle, true));
-        ui.set_net_isolate_game(true);
-        act("START OPTIMISATION");
-        sent.take();
-        let button = act("Start optimisation");
-        assert_eq!(sent.take(), Vec::new(), "before the list");
-        assert_eq!(property(&button, enabled), "false", "before the list");
     }
 
     /// GO-037, D3: a button that is disabled while it has the keyboard focus
@@ -1507,29 +1447,6 @@ mod tests {
             press(&ui, key);
             assert_eq!(sent.take(), Vec::new(), "{state:?}");
         }
-
-        // The confirm button, when the service refuses while it has the focus.
-        apply_status(&ui, &status(CoreState::Idle, true));
-        ui.set_net_isolate_game(true);
-        tab_to(&ui, &primary);
-        press(&ui, Key::Return);
-        assert!(matches!(
-            sent.take().as_slice(),
-            [Command::PreviewNetwork { .. }]
-        ));
-        let preview = NetworkPreview {
-            blocked: vec!["chat.exe".into()],
-            more: 0,
-            kept: 7,
-        };
-        apply_network_answer(&ui, Outcome::NetworkPreview(preview), String::new());
-        let confirm = control(&ui, AccessibleRole::Button, "Start optimisation");
-        tab_to(&ui, &confirm);
-        let refused = RejectReason::Busy;
-        let note = rejection_text(&refused);
-        apply_network_answer(&ui, Outcome::Rejected(refused), note);
-        press(&ui, Key::Return);
-        assert_eq!(sent.take(), Vec::new(), "after a refusal");
     }
 
     /// GO-046: both Restore network buttons ask the service to release the
@@ -1556,7 +1473,7 @@ mod tests {
         // The one under the list of what is offline, which comes later in the
         // markup than the home screen's.
         click(&ui, &control(&ui, AccessibleRole::Button, "Show"));
-        assert_eq!(ui.get_net_panel(), 2);
+        assert!(ui.get_show_offline());
         let mut both = controls(&ui, AccessibleRole::Button, "Restore network");
         assert_eq!(both.len(), 2);
         click(&ui, &both.remove(1));

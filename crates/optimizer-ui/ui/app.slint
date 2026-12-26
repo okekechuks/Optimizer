@@ -34,6 +34,14 @@ export struct SystemStats {
     ram: MetricView,
 }
 
+// One installed app in the picker (GO-045).
+export struct AppRow {
+    name: string,
+    executable: string,
+    icon: image,
+    selected: bool,
+}
+
 // One entry of the service's game list.
 export struct GameRow {
     id: string,
@@ -358,15 +366,10 @@ export component MainWindow inherits Window {
     // Set from optimizer_core::protocol::GAME_EXIT_GRACE_SECS.
     in property <int> game-exit-grace: 30;
 
-    // Network block (ADR-031). The panel lists the programs that lose the
-    // internet: 1 before Start, from the service's preview; 2 during the
-    // session, from its status. 0: closed.
-    in-out property <int> net-panel: 0;
-    in property <[string]> net-preview;
-    in property <int> net-preview-more: 0;
-    in property <int> net-preview-kept: 0;
-    in property <bool> net-preview-loading: false;
-    // Why the preview or a keep-online request was refused.
+    // Network block (ADR-031). The panel lists the programs that are offline
+    // during the session.
+    in-out property <bool> show-offline: false;
+    // Why a keep-online request was refused.
     in property <string> net-note: "";
     // The session blocks the network; what it blocks now.
     in property <bool> net-blocking: false;
@@ -375,6 +378,13 @@ export component MainWindow inherits Window {
     in property <bool> net-released: false;
     // The user's keep-online list, saved with the UI settings (GO-045).
     in property <[string]> keep-online;
+
+    // The picker of apps to add to it: the installed ones, read when opened.
+    in-out property <bool> apps-open: false;
+    in property <bool> apps-loading: false;
+    in property <[AppRow]> apps;
+    in property <int> apps-selected: 0;
+    in property <string> apps-note: "";
 
     // Individual optimisation toggles. bg-ecoqos-apps (ADR-024),
     // hw-high-perf-power (ADR-025), net-isolate-game (ADR-031) and
@@ -404,8 +414,11 @@ export component MainWindow inherits Window {
     callback theme-setting-changed(ThemeMode);
     callback add-game-requested();
     callback remove-game-requested(string);
-    // The user confirmed Start from the network panel.
-    callback start-confirmed();
+    callback add-apps-requested();
+    callback toggle-app(int);
+    callback add-selected-apps();
+    callback add-other-app();
+    callback close-apps();
     callback keep-online-requested(string);
     callback remove-keep-online(string);
     callback release-network-requested();
@@ -781,7 +794,7 @@ export component MainWindow inherits Window {
                                 fill: root.bg-card-alt;
                                 text-color: root.text-primary;
                                 border-col: root.border-subtle;
-                                activated => { root.net-panel = 2; }
+                                activated => { root.show-offline = true; }
                             }
                             if !root.net-released : SmallButton {
                                 width: 112px;
@@ -911,7 +924,7 @@ export component MainWindow inherits Window {
 
                     VerticalLayout {
                         width: 300px;
-                        spacing: 20px;
+                        spacing: 12px;
                         alignment: start;
 
                         // Option 1: Appearance / Theme Selector
@@ -978,7 +991,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: "Automatically start in the system tray when Windows starts.";
+                                text: "Start in the system tray when Windows starts.";
                                 font-size: 12px;
                                 color: root.text-secondary;
                             }
@@ -994,25 +1007,40 @@ export component MainWindow inherits Window {
 
                         Rectangle { height: 1px; background: root.border-subtle; }
 
-                        // The keep-online list (GO-045).
+                        // Apps that keep the internet while the network is
+                        // isolated (GO-045).
                         VerticalLayout {
                             spacing: 6px;
-                            Text {
-                                text: "Programs kept online";
-                                font-size: 14px;
-                                font-weight: 600;
-                                color: root.text-primary;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: "Ignore network isolation";
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    color: root.text-primary;
+                                }
+                                SmallButton {
+                                    width: 90px;
+                                    height: 28px;
+                                    text: "Add apps…";
+                                    ring-color: root.text-primary;
+                                    fill: root.accent-primary;
+                                    text-color: #ffffff;
+                                    border-col: root.accent-primary;
+                                    activated => { root.add-apps-requested(); }
+                                }
                             }
                             Text {
                                 text: root.keep-online.length == 0
-                                    ? "None yet. Add one from the list shown before Start."
-                                    : "These keep the internet when isolation is on.";
+                                    ? "No apps added yet."
+                                    : "These keep their internet while isolation is on.";
                                 font-size: 12px;
                                 wrap: word-wrap;
                                 color: root.text-secondary;
                             }
                             if root.keep-online.length > 0 : ListView {
-                                height: 90px;
+                                height: 72px;
                                 for name in root.keep-online : Rectangle {
                                     height: 32px;
                                     HorizontalLayout {
@@ -1219,13 +1247,8 @@ export component MainWindow inherits Window {
         }
     }
 
-    // 3. NETWORK PANEL: the programs that lose the internet (D3). Before
-    // Start it lists the service's preview and asks to go on; during the
-    // session it lists what is blocked now.
-    property <bool> panel-before-start: root.net-panel == 1;
-    property <[string]> panel-names: root.panel-before-start ? root.net-preview : root.net-blocked;
-    property <int> panel-more: root.panel-before-start ? root.net-preview-more : root.net-blocked-more;
-    if root.net-panel != 0 : Rectangle {
+    // 3. NETWORK PANEL: the programs that are offline during the session.
+    if root.show-offline : Rectangle {
         background: #000000a0;
         // Clicks outside the card do nothing.
         TouchArea { }
@@ -1243,33 +1266,26 @@ export component MainWindow inherits Window {
                 spacing: 10px;
 
                 Text {
-                    text: root.panel-before-start ? "These programs lose the internet" : "Programs offline now";
+                    text: "Programs offline now";
                     font-size: 18px;
                     font-weight: 700;
                     color: root.text-primary;
                 }
                 Text {
-                    text: root.panel-before-start
-                        ? "Your games, launchers, Discord, TeamSpeak, Mumble, Windows and security software keep their access (" + root.net-preview-kept + " program files). Select Keep online for any program you need: it is saved for next time."
-                        : "Select Keep online to give a program its internet back for the rest of the session. It is saved for next time.";
+                    text: "Select Keep online to give a program its internet back for the rest of the session. It is saved for next time.";
                     font-size: 12px;
                     wrap: word-wrap;
                     color: root.text-secondary;
                 }
 
-                if root.panel-before-start && root.net-preview-loading : Text {
-                    text: "Checking which programs are running…";
-                    font-size: 12px;
-                    color: root.text-secondary;
-                }
-                if !(root.panel-before-start && root.net-preview-loading) && root.panel-names.length == 0 : Text {
-                    text: "No program would lose the internet.";
+                if root.net-blocked.length == 0 : Text {
+                    text: "No program is offline.";
                     font-size: 12px;
                     color: root.text-secondary;
                 }
                 ListView {
                     vertical-stretch: 1;
-                    for name in root.panel-names : Rectangle {
+                    for name in root.net-blocked : Rectangle {
                         height: 34px;
                         HorizontalLayout {
                             padding-right: 12px;
@@ -1298,8 +1314,8 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
-                if root.panel-more > 0 : Text {
-                    text: "And " + root.panel-more + " more.";
+                if root.net-blocked-more > 0 : Text {
+                    text: "And " + root.net-blocked-more + " more.";
                     font-size: 12px;
                     color: root.text-secondary;
                 }
@@ -1313,7 +1329,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: end;
-                    if !root.panel-before-start && !root.net-released && root.net-blocking : SmallButton {
+                    if !root.net-released && root.net-blocking : SmallButton {
                         width: 130px;
                         height: 32px;
                         text: "Restore network";
@@ -1327,26 +1343,163 @@ export component MainWindow inherits Window {
                     SmallButton {
                         width: 90px;
                         height: 32px;
-                        text: root.panel-before-start ? "Cancel" : "Close";
+                        text: "Close";
                         ring-color: root.text-primary;
                         fill: root.bg-card-alt;
                         text-color: root.text-primary;
                         border-col: root.border-subtle;
-                        activated => { root.net-panel = 0; }
+                        activated => { root.show-offline = false; }
                     }
-                    if root.panel-before-start : SmallButton {
-                        width: 150px;
+                }
+            }
+        }
+    }
+
+    // 4. APP PICKER: the installed apps, to add to the ones that keep their
+    // internet (GO-045).
+    if root.apps-open : Rectangle {
+        background: #000000a0;
+        // Clicks outside the card do nothing.
+        TouchArea { }
+
+        Rectangle {
+            width: 540px;
+            height: 440px;
+            border-radius: 12px;
+            background: root.bg-card;
+            border-width: 1px;
+            border-color: root.border-subtle;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+
+                Text {
+                    text: "Add apps";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: root.text-primary;
+                }
+                Text {
+                    text: "Tick the apps that should keep their internet. Use Other for a program that is not listed.";
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.text-secondary;
+                }
+                if root.apps-loading : Text {
+                    text: "Looking for installed apps…";
+                    font-size: 12px;
+                    color: root.text-secondary;
+                }
+                if !root.apps-loading && root.apps.length == 0 : Text {
+                    text: "No apps to add. Use Other to choose a program.";
+                    font-size: 12px;
+                    color: root.text-secondary;
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for app[index] in root.apps : Rectangle {
+                        height: 40px;
+                        Pressable {
+                            width: parent.width - 12px;
+                            height: parent.height;
+                            accessible-role: checkbox;
+                            label: app.name;
+                            ring-color: root.text-primary;
+                            accessible-checkable: true;
+                            accessible-checked: app.selected;
+                            activated => { root.toggle-app(index); }
+                            Rectangle {
+                                border-radius: 8px;
+                                background: app.selected ? root.bg-card-alt : transparent;
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 18px;
+                                            height: 18px;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: app.selected ? root.accent-primary : root.text-secondary;
+                                            background: app.selected ? root.accent-primary : transparent;
+                                            if app.selected : Text {
+                                                text: "✓";
+                                                font-size: 12px;
+                                                color: #ffffff;
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Image {
+                                            width: 24px;
+                                            height: 24px;
+                                            source: app.icon;
+                                        }
+                                    }
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: app.name;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.text-primary;
+                                    }
+                                    Text {
+                                        max-width: 180px;
+                                        text: app.executable;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        color: root.text-secondary;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.apps-note != "" : Text {
+                    text: root.apps-note;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    color: root.attention-amber;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    SmallButton {
+                        width: 90px;
                         height: 32px;
-                        text: "Start optimisation";
+                        text: "Other…";
+                        ring-color: root.text-primary;
+                        fill: root.bg-card-alt;
+                        text-color: root.text-primary;
+                        border-col: root.border-subtle;
+                        activated => { root.add-other-app(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    SmallButton {
+                        width: 90px;
+                        height: 32px;
+                        text: "Cancel";
+                        ring-color: root.text-primary;
+                        fill: root.bg-card-alt;
+                        text-color: root.text-primary;
+                        border-col: root.border-subtle;
+                        activated => { root.close-apps(); }
+                    }
+                    SmallButton {
+                        width: 130px;
+                        height: 32px;
+                        text: "Add selected";
                         ring-color: root.text-primary;
                         fill: root.accent-primary;
                         text-color: #ffffff;
                         border-col: root.accent-primary;
-                        enabled: root.can-act && !root.net-preview-loading && root.net-note == "";
-                        activated => {
-                            root.net-panel = 0;
-                            root.start-confirmed();
-                        }
+                        enabled: root.apps-selected > 0;
+                        activated => { root.add-selected-apps(); }
                     }
                 }
             }

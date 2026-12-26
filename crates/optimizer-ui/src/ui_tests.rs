@@ -19,7 +19,7 @@ use i_slint_core::items::{ComplexText, SimpleText};
 use i_slint_core::window::WindowInner;
 use optimizer_core::protocol::Command;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, SharedString};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::settings::UiSettings;
 use crate::{MainWindow, MetricView, SystemStats, window};
@@ -267,7 +267,7 @@ fn without_isolation_start_is_sent_at_once() {
                 hold_updates,
             }]
         );
-        assert_eq!(ui.get_net_panel(), 0);
+        assert!(!ui.get_show_offline());
     }
     // Each switch clicked, so that each option is sent the other way too.
     for (category, title) in [
@@ -292,6 +292,41 @@ fn without_isolation_start_is_sent_at_once() {
             hold_updates: true,
         }]
     );
+}
+
+/// GO-045: a click on an app in the picker ticks it, adding is offered only
+/// with a tick, and closing the picker forgets the ticks.
+#[test]
+fn an_app_is_ticked_in_the_picker_before_it_can_be_added() {
+    let ui = main_window();
+    crate::wire_app_list(&ui);
+    let apps: Vec<crate::AppRow> = ["Browser", "Music"]
+        .map(|name| crate::AppRow {
+            name: name.into(),
+            executable: format!("{}.exe", name.to_lowercase()).into(),
+            ..Default::default()
+        })
+        .into();
+    ui.set_apps(ModelRc::new(VecModel::from(apps)));
+    ui.set_apps_open(true);
+    let add = || control(&ui, AccessibleRole::Button, "Add selected");
+    let enabled = AccessibleStringProperty::Enabled;
+    let checked = AccessibleStringProperty::Checked;
+    assert_eq!(property(&add(), enabled), "false");
+
+    for (ticked, offered) in [("true", "true"), ("false", "false")] {
+        click(&ui, &control(&ui, AccessibleRole::Checkbox, "Music"));
+        let music = control(&ui, AccessibleRole::Checkbox, "Music");
+        assert_eq!(property(&music, checked), ticked);
+        assert_eq!(property(&add(), enabled), offered);
+    }
+    click(&ui, &control(&ui, AccessibleRole::Checkbox, "Browser"));
+    assert_eq!(crate::selected_apps(&ui), ["browser.exe"]);
+
+    click(&ui, &control(&ui, AccessibleRole::Button, "Cancel"));
+    assert!(!ui.get_apps_open());
+    assert!(crate::selected_apps(&ui).is_empty());
+    assert!(controls(&ui, AccessibleRole::Checkbox, "Browser").is_empty());
 }
 
 /// GO-056: telemetry is asked for only while the window is shown and not

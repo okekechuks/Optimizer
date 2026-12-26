@@ -9,6 +9,7 @@
 mod file_dialog;
 mod foreground;
 mod gpu;
+mod installed_apps;
 mod service_client;
 mod settings;
 mod single_instance;
@@ -28,7 +29,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use optimizer_core::protocol::{Command, GAME_EXIT_GRACE_SECS};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use process_engine::network::check_file_name;
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
 slint::include_modules!();
 
@@ -74,6 +76,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let client = client.clone();
         move |command| client.send(command)
     });
+    wire_app_list(&ui);
+    wire_app_picker(&ui, settings.clone(), {
+        let client = client.clone();
+        move |command| client.send(command)
+    });
     ui.on_keep_online_requested({
         let client = client.clone();
         let settings = settings.clone();
@@ -84,12 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             settings.keep(&name);
             ui.set_net_note(save_note(&settings).into());
             show_keep_online(&ui, &settings.keep_online);
-            if ui.get_net_panel() == 1 {
-                ui.set_net_preview_loading(true);
-                client.send(Command::PreviewNetwork {
-                    keep_online: settings.keep_online.clone(),
-                });
-            } else if ui.get_net_blocking() {
+            if ui.get_net_blocking() {
                 client.send(Command::KeepOnline {
                     executable: name.into(),
                 });
@@ -126,7 +128,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let ui = ui.as_weak();
         move || {
             let Some(ui) = ui.upgrade() else { return };
-            match file_dialog::pick_executable(window::hwnd(&ui)) {
+            match file_dialog::pick_executable(window::hwnd(&ui), "Choose the game's program") {
                 Ok(Some(path)) => match add_game_command(&path) {
                     Some(command) => {
                         ui.set_games_note("".into());
@@ -202,35 +204,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Start, its confirmation from the network panel, Restore network and Stop.
-/// `send` takes each command to the service.
+/// Start, Restore network and Stop. `send` takes each command to the service.
 fn wire_session_requests(
     ui: &MainWindow,
     settings: Rc<RefCell<settings::UiSettings>>,
     send: impl Fn(Command) + Clone + 'static,
 ) {
     ui.on_start_requested({
-        let send = send.clone();
-        let settings = settings.clone();
-        let ui = ui.as_weak();
-        move || {
-            let Some(ui) = ui.upgrade() else { return };
-            if ui.get_net_isolate_game() {
-                // The user sees what loses the internet before Start (D3).
-                ui.set_net_preview(ModelRc::default());
-                ui.set_net_preview_more(0);
-                ui.set_net_note("".into());
-                ui.set_net_preview_loading(true);
-                ui.set_net_panel(1);
-                send(Command::PreviewNetwork {
-                    keep_online: settings.borrow().keep_online.clone(),
-                });
-            } else {
-                send(start_command(&ui, &settings.borrow()));
-            }
-        }
-    });
-    ui.on_start_confirmed({
         let send = send.clone();
         let ui = ui.as_weak();
         move || {
@@ -243,6 +223,150 @@ fn wire_session_requests(
         move || send(Command::ReleaseNetwork)
     });
     ui.on_stop_requested(move || send(Command::StopSession));
+}
+
+/// Ticking and closing in the picker of apps: nothing is kept yet.
+fn wire_app_list(ui: &MainWindow) {
+    ui.on_toggle_app({
+        let ui = ui.as_weak();
+        move |index| {
+            let Some(ui) = ui.upgrade() else { return };
+            let apps = ui.get_apps();
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            let Some(mut row) = apps.row_data(index) else {
+                return;
+            };
+            row.selected = !row.selected;
+            apps.set_row_data(index, row);
+            ui.set_apps_selected(selected_apps(&ui).len() as i32);
+        }
+    });
+    ui.on_close_apps({
+        let ui = ui.as_weak();
+        move || {
+            if let Some(ui) = ui.upgrade() {
+                close_apps(&ui);
+            }
+        }
+    });
+}
+
+/// Reading the installed apps, and keeping the chosen ones online.
+fn wire_app_picker(
+    ui: &MainWindow,
+    settings: Rc<RefCell<settings::UiSettings>>,
+    send: impl Fn(Command) + Clone + 'static,
+) {
+    ui.on_add_apps_requested({
+        let settings = settings.clone();
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            close_apps(&ui);
+            ui.set_apps_loading(true);
+            ui.set_apps_open(true);
+            let kept = settings.borrow().keep_online.clone();
+            let ui = ui.as_weak();
+            // Reading the shortcuts and icons takes a moment.
+            std::thread::spawn(move || {
+                let mut found = installed_apps::installed();
+                found.retain(|app| !kept.contains(&app.executable));
+                let _ = ui.upgrade_in_event_loop(move |ui| {
+                    if ui.get_apps_open() {
+                        show_apps(&ui, found);
+                    }
+                });
+            });
+        }
+    });
+    let keep = {
+        let ui = ui.as_weak();
+        move |names: Vec<String>| {
+            let Some(ui) = ui.upgrade() else { return };
+            let mut settings = settings.borrow_mut();
+            let added = match settings.keep_all(&names) {
+                Ok(added) => added,
+                Err(why) => return ui.set_apps_note(why.into()),
+            };
+            ui.set_settings_error(save_note(&settings).into());
+            show_keep_online(&ui, &settings.keep_online);
+            // A running block lets them through at once.
+            if ui.get_net_blocking() {
+                for name in added {
+                    send(Command::KeepOnline { executable: name });
+                }
+            }
+            close_apps(&ui);
+        }
+    };
+    ui.on_add_selected_apps({
+        let keep = keep.clone();
+        let ui = ui.as_weak();
+        move || {
+            if let Some(ui) = ui.upgrade() {
+                keep(selected_apps(&ui));
+            }
+        }
+    });
+    ui.on_add_other_app({
+        let ui = ui.as_weak();
+        move || {
+            let Some(ui) = ui.upgrade() else { return };
+            match file_dialog::pick_executable(window::hwnd(&ui), "Choose a program") {
+                Ok(Some(path)) => {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    match check_file_name(name) {
+                        Ok(name) => keep(vec![name]),
+                        Err(why) => ui.set_apps_note(why.into()),
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ui.set_apps_note(format!("Could not open the file picker: {err}").into())
+                }
+            }
+        }
+    });
+}
+
+fn show_apps(ui: &MainWindow, found: Vec<installed_apps::InstalledApp>) {
+    let rows: Vec<AppRow> = found
+        .into_iter()
+        .map(|app| AppRow {
+            name: app.name.into(),
+            executable: app.executable.into(),
+            icon: app
+                .icon
+                .map(Image::from_rgba8_premultiplied)
+                .unwrap_or_default(),
+            selected: false,
+        })
+        .collect();
+    ui.set_apps(ModelRc::new(VecModel::from(rows)));
+    ui.set_apps_loading(false);
+}
+
+/// The file names of the ticked apps.
+fn selected_apps(ui: &MainWindow) -> Vec<String> {
+    ui.get_apps()
+        .iter()
+        .filter(|app| app.selected)
+        .map(|app| app.executable.into())
+        .collect()
+}
+
+/// Closes the picker and lets its icons go.
+fn close_apps(ui: &MainWindow) {
+    ui.set_apps_open(false);
+    ui.set_apps_loading(false);
+    ui.set_apps(ModelRc::default());
+    ui.set_apps_selected(0);
+    ui.set_apps_note("".into());
 }
 
 /// Start with the options as they are now: the session runs with them.

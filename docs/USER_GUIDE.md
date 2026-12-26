@@ -27,7 +27,7 @@ Game Optimizer is proprietary software. Please do not pass the package on.
 
 1. **Add your games.** Open Settings, then **Games**, then **Add game…**, and pick the game's `.exe` file. The list starts empty. A session follows a game from this list.
 2. **Pick your switches.** On the home page, open a category and turn switches on or off. They are locked while a session runs.
-3. **Select START OPTIMISATION.** If **Game-only internet isolation** is on, you see first which of the running programs will lose the internet. Select **Keep online** next to any you need, then **Start optimisation**.
+3. **Select START OPTIMISATION.** If **Game-only internet isolation** is on, your other programs lose the internet as the session starts. To let an app keep it, add it first under Settings, [Ignore network isolation](#apps-that-keep-their-internet).
 4. **Play.** The card at the top says **Console Mode Active** and lists what was changed, for example "EcoQoS on 12 background apps".
 5. **Stop.** Select **STOP OPTIMISATION**, or just close the game. Your settings are put back 30 seconds after the game closes.
 
@@ -39,10 +39,16 @@ Every change is written to a recovery journal before it is made, so it can be un
 
 | Switch | What it does during a session |
 |---|---|
-| **Game-only internet isolation** | Cuts the internet of your other programs, your browser among them, and of app updaters. These keep it: your games, their launchers and what those start (but not a browser or Wallpaper Engine that a launcher starts), Discord, TeamSpeak and Mumble, anti-cheat, security software, the VPN clients and driver tools the app knows, installers, crash reporters and Windows. A known app updater's file name is cut even if it belongs to one of these, unless you keep it online. Before Start you see the running programs it will cut. **Restore network** gives every program its internet back at any time during the session. The programs you keep online are remembered under Settings, **Programs kept online**. |
+| **Game-only internet isolation** | Cuts the internet of your other programs, your browser among them, and of app updaters. These keep it: your games, their launchers and what those start (but not a browser or Wallpaper Engine that a launcher starts), Discord, TeamSpeak and Mumble, anti-cheat, security software, the VPN clients and driver tools the app knows, installers, crash reporters and Windows. A known app updater's file name is cut even if it belongs to one of these, unless you add that name under Settings, **Ignore network isolation**. During a session, **Show** lists the programs that are offline, each with **Keep online**, and **Restore network** gives every program its internet back. |
 | **Hold Windows & app updates** | Pauses Windows Update the way the Settings app does, and cuts known app updaters off the internet, such as the Edge, Google, Brave, Office and Adobe updaters. Security updates wait too, until Stop. Updates of Microsoft Store apps are not held. Edge and Microsoft 365 updates can also be downloaded by Windows' Delivery Optimization service, which the app does not block, so it does not promise to stop those. This comes from research and has not been observed. |
 | **Throttle idle apps (EcoQoS)** | Puts background programs into Windows' efficiency mode and lowers their priority. Not throttled: your game, the program in front, programs with a sound session open, playing or not (such as a voice call), launchers, anti-cheat, security software, the VPN clients and driver tools the app knows, programs started by a game or launcher (but not a browser or Wallpaper Engine that a launcher starts), and Windows itself. |
 | **High Performance power plan** | Switches to the High Performance plan. Only while plugged in: on battery, or if Windows cannot tell, the plan is left as it is. |
+
+## Apps that keep their internet
+
+Open Settings, then **Add apps…** under **Ignore network isolation**. Tick the apps and select **Add selected**. The list comes from your Start menu, so Microsoft Store apps are not in it. **Other…** takes any `.exe` file.
+
+An app is matched by its file name, such as `brave.exe`. If it downloads or syncs through a second program with another name, that one is still cut until you add it too. **Remove** takes an app off the list, from the next Start.
 
 Three switches are greyed out, marked **Not available in this version** and do nothing: **Wi-Fi max performance while plugged in**, **Force High-Performance GPU** and **Keep hard disks spinning during play**.
 
@@ -116,17 +122,17 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 
 ## Known issues
 
-- **Add your games to the game list.** A game started by a known launcher, such as Steam, Epic or EA, is protected automatically. A game started some other way, for example from a shortcut straight to its file, is protected only while it is in front or has a sound session open. With **Game-only internet isolation** on, such a game also loses the internet, even while in front. If it is running before Start, the list names it; otherwise it shows in the list during the session. One click keeps it online.
+- **Add your games to the game list.** A game started by a known launcher, such as Steam, Epic or EA, is protected automatically. A game started some other way, for example from a shortcut straight to its file, is protected only while it is in front or has a sound session open. With **Game-only internet isolation** on, such a game also loses the internet, even while in front. **Show** on the card lists it during the session, and **Keep online** gives it its internet back.
 - **Anti-cheat coverage.** Sessions have been run with Apex Legends (Easy Anti-Cheat) and Fortnite (Easy Anti-Cheat and BattlEye). Riot Vanguard, FACEIT, ESEA and other kernel anti-cheats are protected by name, but no session has been run with them. See [COMPATIBILITY.md](COMPATIBILITY.md).
 - **Games run as administrator or in another Windows session** are left alone.
 - **Other firewalls, VPNs and security software.** Game Optimizer does not detect a conflict between them and the internet block, and does not warn you about one.
 - **The internet block** has been run through one full Fortnite match. Other games have not been tried with it.
 - **A program that starts during a session** can connect for a few seconds, until the app notices it. One that runs only briefly may not be blocked at all. This applies to the internet block and to the updaters the update hold cuts off.
-- **Keyboard.** While the list of programs that will lose the internet is open, Tab can still reach the controls behind it. Starting with **Game-only internet isolation** on always shows the list first.
+- **Keyboard.** While the list of offline programs or the list of apps to add is open, Tab can still reach the controls behind it.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
 - **Not yet tested:** shutting down during a session (a restart was tested), a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
-- **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, and the app no longer misses one of its checks for newly started programs.
+- **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, and the app no longer misses one of its checks for newly started programs. **Ignore network isolation**, added on 26 December, is newer than that build and has been checked by tests only.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help

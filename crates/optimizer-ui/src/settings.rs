@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
+use process_engine::network::MAX_KEEP_ONLINE;
 use serde::{Deserialize, Serialize};
 
 use crate::ThemeMode;
@@ -54,6 +55,24 @@ impl UiSettings {
         self.keep_online.push(name);
         self.keep_online.sort();
         true
+    }
+
+    /// Adds several programs and returns those that were new. Refuses them all
+    /// if the list would grow past what the service accepts.
+    pub fn keep_all(&mut self, file_names: &[String]) -> Result<Vec<String>, String> {
+        let mut grown = self.clone();
+        let added: Vec<String> = file_names
+            .iter()
+            .filter(|name| grown.keep(name))
+            .map(|name| name.trim().to_lowercase())
+            .collect();
+        if grown.keep_online.len() > MAX_KEEP_ONLINE {
+            return Err(format!(
+                "At most {MAX_KEEP_ONLINE} apps can be listed. Remove some first."
+            ));
+        }
+        *self = grown;
+        Ok(added)
     }
 
     /// Takes a program off the keep-online list. False if it was not there.
@@ -154,6 +173,19 @@ mod tests {
         assert!(settings.forget("brave.exe"));
         assert!(!settings.forget("brave.exe"));
         assert_eq!(settings.keep_online, ["code.exe"]);
+    }
+
+    #[test]
+    fn several_apps_are_added_together_or_not_at_all() {
+        let mut settings = UiSettings::default();
+        settings.keep("a.exe");
+        let added = settings.keep_all(&["B.exe".into(), "a.exe".into()]);
+        assert_eq!(added, Ok(vec!["b.exe".to_owned()]));
+        assert_eq!(settings.keep_online, ["a.exe", "b.exe"]);
+
+        let too_many: Vec<String> = (0..MAX_KEEP_ONLINE).map(|n| format!("{n}.exe")).collect();
+        assert!(settings.keep_all(&too_many).is_err());
+        assert_eq!(settings.keep_online, ["a.exe", "b.exe"]);
     }
 
     #[test]

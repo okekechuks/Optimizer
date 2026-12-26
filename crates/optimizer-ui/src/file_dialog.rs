@@ -1,4 +1,5 @@
-//! The Windows Open dialog, used to choose a game's executable.
+//! The Windows Open dialog, used to choose a program's executable: a game,
+//! or an app that keeps its internet.
 //!
 //! Only the chosen file's *name* is sent to the service (ADR-017); the
 //! path never leaves the UI.
@@ -13,11 +14,11 @@ use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
 };
-use windows::core::w;
+use windows::core::{HSTRING, w};
 
 /// Shows the dialog over `owner` and returns the chosen file, or `None`
 /// if the user cancelled.
-pub fn pick_executable(owner: Option<HWND>) -> windows::core::Result<Option<PathBuf>> {
+pub fn pick_executable(owner: Option<HWND>, title: &str) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: COM calls on the UI thread; every returned string is freed.
     unsafe {
         // The windowing system has usually initialised COM on this thread
@@ -25,7 +26,7 @@ pub fn pick_executable(owner: Option<HWND>) -> windows::core::Result<Option<Path
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(w!("Choose the game's program"))?;
+        dialog.SetTitle(&HSTRING::from(title))?;
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("Programs (*.exe)"),
             pszSpec: w!("*.exe"),
