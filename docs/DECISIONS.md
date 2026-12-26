@@ -622,6 +622,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - The service was killed mid-session just after a throttled program started a child. The restarted service's sweep put the child back, and parent and child ended at Normal.
   - A unit test shows that a program started by one in EcoQoS does not inherit EcoQoS, so looking by priority alone is enough.
   - Not run live: the cap of 384, and a chain of heirs.
+- **Owner, 26 December 2026:** accepted as a limit that in rare cases a program started by a throttled one keeps Below Normal until it is closed.
 
 ## ADR-034 — Fewer journal saves at Start and Stop
 
@@ -924,6 +925,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - In the current source that note also says "Edge and Microsoft 365 updates may still download." It was installed at the end of that day (build 3e32e2e) and has not been seen on screen.
   - The tick fix of ADR-039 also covers updaters that start during a session.
   - The Delivery Optimization check for D5 has run (ADR-031). The cap is not built.
+- **Owner, 26 December 2026:** accepted as limits that Microsoft Store, Edge and Microsoft 365 updates can still download during a session, and that refusing an updater's download has only been shown with a stand-in program. The D5 cap stays unbuilt.
 
 ## ADR-042 — Safety review: Nagle and adapter power toggles (GO-049)
 
