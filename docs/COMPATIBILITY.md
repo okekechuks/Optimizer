@@ -54,6 +54,12 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
 - A blocked program got no UDP reply over IPv4, and its sends reported success.
 - A program that started during the session and ran for only 0.3 s was not blocked: it is online until it is seen.
 
+## 26 December 2026 (build 3e32e2e, Fortnite with the network block on)
+
+- A 20 minute session. The owner reported no lag and no disconnects. Whether it included a full match is not recorded.
+- No program file of the game, its launcher or an anti-cheat was among the 19 blocked, and no rule was left after Stop.
+- One Office helper had its block lifted because its account could not be read, and kept its internet (ADR-039).
+
 ## Known issues
 
 1. **A game not in the game list could be throttled. Fixed and installed on 25 December 2026 (ADR-046).**

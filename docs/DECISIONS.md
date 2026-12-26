@@ -800,6 +800,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **A greyed-out button can no longer be activated** from the keyboard or a screen reader. Before, Stop could be sent during Preparing or Restoring, and the start with isolation could be confirmed before the list of programs going offline was shown (D3). Tests cover both.
   - **Known limit, found by reading:** with the network panel open, Tab can still reach the controls behind it. This does not skip the list, because Start with isolation on always shows it first.
   - **Tests added:** the filters the service builds (each a Block on one program, over both IP versions, loopback spared), and an elevated test that has Windows list them; Start blocking a running program unless it is kept online; the follow task blocking a later one and finding lost rules (fake rules, the check every 1 s).
+- **Update, 26 December 2026: a session with Fortnite and the block on (build 3e32e2e).** 20 minutes. At Start 15 program files were blocked, updaters among them; 5 more were blocked as they appeared, an Office update client among them. The owner reported no lag and no disconnects. One lift: `sdxhelper.exe`, an Office helper, was blocked and 4 s later lifted as "could not be verified: could not read which account it runs as". It was not blocked again, so the lift-and-block loop of the earlier bug did not return. It had its internet for the rest of the session, which is the rule for a program that cannot be verified (ADR-038). Stop released 19 files and Windows listed no rule of the product. No warning or error in the log.
 
 ## ADR-040 — Telemetry sources and what is not shown (GO-050 to GO-057)
 
@@ -1054,6 +1055,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **Within the budgets:** the service idle and in a session, and the hidden app while idle.
   - **Above a budget:** the app's working set with its window open, 39.9 MB against 30 MB. The 24 December run read 29.9 MB on a PC short of memory.
   - **Not settled:** the hidden app during a session used 0.27%, as it did on 24 December (0.29%). The budget "App, hidden: under 0.05%" does not say whether it covers sessions.
+- **Update, 26 December 2026: a session with a game (build 3e32e2e).** Fortnite running, network block on, 18.5 minutes, read through WMI every 10 s while a recorder also asked the service for its status: service 0.14% of one core and 10.5 MB at most, app 0.66% of one core and 37.9 MB at most. Whether the app window was open was not recorded, so the app figures are not set against a budget.
 
 ## ADR-045 — Recovery matrix results (GO-073)
 
