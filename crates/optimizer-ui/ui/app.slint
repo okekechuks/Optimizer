@@ -764,12 +764,6 @@ export component MainWindow inherits Window {
                             track-off: root.border-subtle;
                             locked: root.options-locked;
                         }
-                        if root.net-isolate-game && !root.options-locked : Text {
-                            text: "Cuts the internet of your other programs and of app updaters. Your browser goes offline too. Games, launchers, anti-cheat, security software, Discord, TeamSpeak, Mumble and Windows otherwise keep it. You see the list before Start.";
-                            font-size: 11px;
-                            wrap: word-wrap;
-                            color: root.attention-amber;
-                        }
                         if root.net-blocking : HorizontalLayout {
                             spacing: 6px;
                             Text {
@@ -834,12 +828,6 @@ export component MainWindow inherits Window {
                             accent: root.accent-primary;
                             track-off: root.border-subtle;
                             locked: root.options-locked;
-                        }
-                        if root.bg-pause-updates && !root.options-locked : Text {
-                            text: "Pauses Windows Update and cuts app updaters off the internet until Stop. Security updates wait too. Microsoft Store app updates are not held. Edge and Microsoft 365 updates may still download.";
-                            font-size: 11px;
-                            wrap: word-wrap;
-                            color: root.text-secondary;
                         }
                         OptionToggle {
                             title: "Throttle idle apps (EcoQoS)";

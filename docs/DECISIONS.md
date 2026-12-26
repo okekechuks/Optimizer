@@ -558,6 +558,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - On a PC with several signed-in users, Step 1 blocks a file for everyone until its Blocks also match the user (test T2). Step 2 restricts only the user who started the session.
   - **Update, 25 December 2026:** D5's Delivery Optimization cap is not built. It waits for an elevated check that the setting takes effect on Windows 11 Home without a restart and that reset returns the exact earlier state, and that check has not run. Windows Update is now paused for the session, and the toggle is called "Hold Windows & app updates" (ADR-041). Store app downloads are still not limited.
   - **Update, 25 December 2026, later: the check has run,** elevated. The background download limit was 45% (set by Windows). After `Set-DOPercentageMaxBackgroundBandwidth 20` it read 20% (set by an administrator), with no restart. After the reset it read 45% again, and every `Get-DOConfig` value was as before. Not tested: whether the limit slows a download already running, or Store updates. The cap is still not built; that is the owner's choice (GO-039).
+- **Owner, 26 December 2026:** the warning under the switch is removed, although this ADR said the warning must say that the browser and other tools lose the internet. The list before Start still shows the running programs that will.
 
 ## ADR-032 — Throttle every unprotected program (owner decision)
 
@@ -927,6 +928,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - The tick fix of ADR-039 also covers updaters that start during a session.
   - The Delivery Optimization check for D5 has run (ADR-031). The cap is not built.
 - **Owner, 26 December 2026:** accepted as limits that Microsoft Store, Edge and Microsoft 365 updates can still download during a session, and that refusing an updater's download has only been shown with a stand-in program. The D5 cap stays unbuilt.
+- **Owner, 26 December 2026:** the explanation under the switch is removed. What is not held is said in the user guide, not on screen.
 
 ## ADR-042 — Safety review: Nagle and adapter power toggles (GO-049)
 

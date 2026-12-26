@@ -237,24 +237,6 @@ fn a_switch_this_version_does_not_apply_stays_off() {
     assert!(ui.get_hw_high_perf_power());
 }
 
-/// GO-039: what the hold does not cover is said before Start, while the
-/// switch is on.
-#[test]
-fn the_hold_updates_note_says_store_updates_are_not_held() {
-    let ui = main_window();
-    ui.set_selected_category(1);
-    let said = || {
-        texts(&ui).iter().any(|text| {
-            text.contains("Microsoft Store app updates are not held")
-                && text.contains("Edge and Microsoft 365 updates may still download")
-        })
-    };
-    // On from the start (ADR-041).
-    assert!(said());
-    ui.set_bg_pause_updates(false);
-    assert!(!said());
-}
-
 /// GO-045, ADR-041: without isolation Start is sent at once, with no list to
 /// look at. It carries the switches as they are set, and the keep-online list
 /// only when something is cut off.

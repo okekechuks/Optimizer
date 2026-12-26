@@ -98,16 +98,18 @@ Do not expose low-level firewall terminology as the primary user experience. Pro
 As built (25 December 2026):
 
 - "Game-only internet isolation" is step 1 of the allowlist: the service works out which program files nothing keeps online, and blocks those (ADR-038, ADR-039). Strict default-deny (step 2) is not built.
-- A warning shows under the switch. Before Start, a list shows the running programs that will lose the internet, each with **Keep online**. The confirm button is greyed out until the list is there. In the current source it then also ignores the keyboard and screen readers; the installed build d6e5b47 does not. Known limit, found by reading: with the panel open, Tab can still reach the controls behind it.
+- No explanation shows under the switch (owner, 26 December 2026). Before Start, a list shows the running programs that will lose the internet, each with **Keep online**. The confirm button is greyed out until the list is there. In the current source it then also ignores the keyboard and screen readers; the installed build d6e5b47 does not. Known limit, found by reading: with the panel open, Tab can still reach the controls behind it.
 - During a session the card shows how many programs are offline, with **Show** and **Restore network**. The keep-online list is edited under Settings.
 - A session that follows programs checks about every 30 s that Windows still lists the block's rules. If it no longer does, the home card says "The network block ended: Windows no longer holds its rules." and turns amber. If a rule may be left behind, it says "The network block ended." and that restarting the PC removes it. Nothing is blocked again until Stop and Start. It says the same in a session that only holds updates and lost the rules on the updaters. The texts are unit tested, and the check itself with fake rules; the 30 s timer is not tested. Nothing here has been seen on screen or run live: the filtering engine was not restarted. *Later:* the timer is now tested with fake rules at a shorter interval. The message has still not been seen.
 - Conflicts with third-party firewalls are not detected or reported.
-- The warning under the switch names app updaters as cut off (not yet seen on screen).
+- The warning that stood under the switch, naming the browser and app updaters as cut off, was removed at the owner's request on 26 December 2026.
 - Without game detection, programs that start later are not blocked, and dropped rules are not checked for. In a session that has cut programs off, the home card also says that no further programs will be cut off. The card cuts off text that is too long, and whether this note shows has not been seen on screen.
 
 ### 3.2 Background Processes
 
 Initial purpose: reduce avoidable background resource use.
+
+**26 December 2026:** at the owner's request no explanation shows under this switch. The limits are in the user guide. The paragraph below describes earlier builds.
 
 As built (25 December 2026): the line under "Hold Windows & app updates" says that Microsoft Store app updates are not held. It shows while the switch is on and no session runs. It is not yet seen on screen. *Later:* seen on the installed build d6e5b47. In the current source the line also says "Edge and Microsoft 365 updates may still download." (installed at the end of that day as build 3e32e2e, not yet seen on screen).
 

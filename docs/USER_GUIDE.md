@@ -48,7 +48,7 @@ Three switches are greyed out, marked **Not available in this version** and do n
 
 **If the block ends on its own.** Windows can drop the block's rules during a session, for example when its filtering service restarts. While the session can follow programs, the app checks for this about every 30 seconds. It then turns the card amber and says **The network block ended: Windows no longer holds its rules.** It does not block again by itself. Select **STOP OPTIMISATION**, then start again. The rest of the session goes on, including the Windows Update pause. The app updaters that had been cut off are back online. The app shows the same message if only **Hold Windows & app updates** was on and the rules that cut the updaters off are dropped.
 
-**What the app says about the limits.** The line under **Hold Windows & app updates** says that Microsoft Store app updates are not held, and that Edge and Microsoft 365 updates may still download. The warning under **Game-only internet isolation** names app updaters among what is cut.
+**The app does not explain these limits on screen.** They are in the table above.
 
 **If game detection is unavailable.** A session that cannot follow programs does not block ones that start later, and does not check whether Windows has dropped the block's rules. With **Game-only internet isolation** or **Hold Windows & app updates** on, the card's text also says that no further programs will be cut off, once some have been. The card cuts off text that is too long, so the note may not show; this has not been seen on screen.
 
@@ -126,7 +126,7 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
 - **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
 - **Not yet tested:** shutting down during a session (a restart was tested), a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
-- **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, the app no longer misses one of its checks for newly started programs, and the line about Edge and Microsoft 365 updates is new.
+- **Newest changes.** The latest fixes of 25 December 2026 are in the installed build 3e32e2e but have not yet been tried there: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, and the app no longer misses one of its checks for newly started programs.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
 
 ## Getting help

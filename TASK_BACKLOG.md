@@ -224,6 +224,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
   - **The probe has now run** (ADR-031): the Delivery Optimization setting takes effect without a restart, and a reset returns the earlier values.
   - **Still not shown:** a vendor's own updater refused, and a download already running. **Needs the owner:** accept Store app updates as a limit, or have the D5 cap built.
 - **26 December 2026:** Done. The owner accepted the limits: Microsoft Store, Edge and Microsoft 365 updates can still download during a session, and refusing an updater's download has only been shown with a stand-in program. The Delivery Optimization cap (D5) is not needed for this task and stays unbuilt.
+- **26 December 2026:** at the owner's request the app no longer explains anything under the switch. What is not held is said in the user guide only, not in the app.
 
 ## M4 — Network engine
 
