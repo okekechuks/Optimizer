@@ -56,7 +56,7 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
 
 ## 26 December 2026 (build 3e32e2e, Fortnite with the network block on)
 
-- A 20 minute session. The owner reported no lag and no disconnects. Whether it included a full match is not recorded.
+- A 20 minute session. The owner reported no lag and no disconnects. The owner confirmed it was a full match.
 - No program file of the game, its launcher or an anti-cheat was among the 19 blocked, and no rule was left after Stop.
 - One Office helper had its block lifted because its account could not be read, and kept its internet (ADR-039).
 
@@ -79,7 +79,7 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
 
 - **Kernel anti-cheats** other than those above (Riot Vanguard, FACEIT, ESEA, nProtect GameGuard, Ricochet, ACE): protected by name and folder, but no session has been run with them. Expect them to work the same way, because Game Optimizer touches neither the game nor its anti-cheat. They are not tested.
 - **Games that run in another Windows session or as administrator:** the service leaves other sessions alone, and an elevated game is not something it changes.
-- **The internet block during a match** (25 December 2026): it has been run with Fortnite in the lobby only.
+- **The internet block during a match:** run through one full Fortnite match on 26 December 2026, with no lag or disconnects reported. Other games have not been tried with it.
 - **Third-party firewalls and VPNs:** not tested. Conflicts with them are not detected or reported.
 - **A vendor's own updater** being cut off while it downloads: only the stand-in above was tried.
 - **PresentMon during a benchmark** (docs/BENCHMARK.md) reads the game's frame events through event tracing, which is the method of common overlays. It has not been run beside these anti-cheats yet. Stop if a game warns about it.

@@ -56,7 +56,7 @@ Note of 25 December 2026: the results below come from one machine, the developme
 | Cut a TCP connection to another host that is already open | Untested | Shown on loopback only, by an engine test whose rule, unlike the product's, does not spare loopback. Live on d6e5b47, a test copy of curl that held a connection open had its next two transfers fail and could not reconnect; whether the block itself ended the open connection was not told apart. How fast is not recorded |
 | Leave a program's loopback connections alone | Supported | Engine test |
 | Keep DNS working | Supported | Live: DNS answered during the block |
-| Keep the game online | Supported in the lobby | Live with Fortnite. Untested during a match |
+| Keep the game online | Supported | Live with Fortnite, a full match on 26 December (build 3e32e2e) with no lag or disconnects reported. Other games untried |
 | Keep chosen programs online | Supported | Live: a kept control program loaded a page |
 | Block a program started during the session | Supported | Checked every 2 s; the one live timing was 3.5 s. A program is online until it is seen: on d6e5b47 one that ran for 0.3 s was not blocked. A change that stops a 2 s check being skipped is in source, not measured. A session that cannot follow processes does not block later programs |
 | Cut app updaters by file name | Supported, with a stand-in | Live with a copy of `curl.exe` named `updater.exe`. No vendor's own updater was shown to be refused a connection. An updater that is not a service is blocked only when seen, every 2 s (3.5 s measured for a new program), so it has a short window |

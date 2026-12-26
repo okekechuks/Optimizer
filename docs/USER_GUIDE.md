@@ -120,7 +120,7 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **Anti-cheat coverage.** Sessions have been run with Apex Legends (Easy Anti-Cheat) and Fortnite (Easy Anti-Cheat and BattlEye). Riot Vanguard, FACEIT, ESEA and other kernel anti-cheats are protected by name, but no session has been run with them. See [COMPATIBILITY.md](COMPATIBILITY.md).
 - **Games run as administrator or in another Windows session** are left alone.
 - **Other firewalls, VPNs and security software.** Game Optimizer does not detect a conflict between them and the internet block, and does not warn you about one.
-- **The internet block** has been run with Fortnite in the lobby, not during a match.
+- **The internet block** has been run through one full Fortnite match. Other games have not been tried with it.
 - **A program that starts during a session** can connect for a few seconds, until the app notices it. One that runs only briefly may not be blocked at all. This applies to the internet block and to the updaters the update hold cuts off.
 - **Keyboard.** While the list of programs that will lose the internet is open, Tab can still reach the controls behind it. Starting with **Game-only internet isolation** on always shows the list first.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.

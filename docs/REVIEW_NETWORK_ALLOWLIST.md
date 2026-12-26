@@ -227,7 +227,7 @@ Section 5 still describes what Step 1's rules do not reach, with two changes tha
 | T7 | Passed on 13 December with a Windows Firewall rule, not a test sublayer. |
 | T8 | Rules gone when the holder dies: passed (the crash test of GO-041, and the installed service killed on 25 December). The dead-man is not built. *Later:* the installed service was also killed with the full block on. |
 | T9, T10 | Not run. Step 2 is not built. |
-| Step 1's own tests | Applied and removed live (Restore network did the removing). A killed service was tried with the updater rules, not with the full block. *Later:* Stop removed a full block, and a killed service with the full block left no rule. Not tried in a match. |
+| Step 1's own tests | Applied and removed live (Restore network did the removing). A killed service was tried with the updater rules, not with the full block. *Later:* Stop removed a full block, and a killed service with the full block left no rule. *26 December:* one full Fortnite match, with no lag or disconnects reported. |
 | Remote hosts (GO-043) | IPv4 to 192.0.2.1 was refused (13 December). |
 | Remote IPv6 (GO-043) | A test against 2001:db8::1 was written on 25 December; it skips where there is no IPv6 route. It also asserts that UDP over IPv6 is refused. Not run: it needs administrator rights. *Later:* it ran as administrator and skipped itself, as this PC has no IPv6 route. The UDP assertion was removed. Remote IPv6 is not shown. |
 
