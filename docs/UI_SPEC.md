@@ -46,14 +46,15 @@ Toggles on screen (updated 25 December 2026):
 | Card | Toggle | State |
 |---|---|---|
 | Network Optimisation | Game-only internet isolation | Applied by the service, off by default |
-| Network Optimisation | Wi-Fi max performance while plugged in | Off, locked, "Not available in this version" |
+| Network Optimisation | Disable Nagle packet delay | Applied by the service, off by default |
+| Network Optimisation | Wi-Fi max performance while plugged in | Applied by the service, off by default |
 | Background Processes | Hold Windows & app updates | Applied by the service, on by default |
 | Background Processes | Throttle idle apps (EcoQoS) | Applied by the service, on by default |
 | Hardware Optimisation | High Performance power plan ("Only while plugged in") | Applied by the service, off by default |
-| Hardware Optimisation | Force High-Performance GPU | Off, locked, "Not available in this version" |
-| Hardware Optimisation | Keep hard disks spinning during play | Off, locked, "Not available in this version" |
+| Hardware Optimisation | Force High-Performance GPU | Applied by the service, off by default |
+| Hardware Optimisation | Keep hard disks spinning during play | Applied by the service, off by default |
 
-"Disable Nagle packet delay", "Purge standby RAM on start" and "Ultimate Performance CPU plan" are no longer on the screen (ADR-026, ADR-042). A title too long for one line wraps. The table and this paragraph describe the current source. No test covers these switches, and they have not been seen on screen. *Later on 25 December:* headless UI tests now cover them, and the installed build d6e5b47 shows them as in the table.
+"Purge standby RAM on start" and "Ultimate Performance CPU plan" are not on the screen (ADR-026). *27 December 2026:* the owner re-enabled the Nagle, Wi-Fi, GPU and disk switches, overruling the review recommendations below (ADR-026, ADR-040, ADR-042). A title too long for one line wraps. The table and this paragraph describe the current source. No test covers these switches, and they have not been seen on screen. *Later on 25 December:* headless UI tests now cover them, and the installed build d6e5b47 shows them as in the table.
 
 The owner's "yes for m3" (25 December 2026) was read as accepting the review recommendations for the standby purge, the Ultimate Performance plan and disk sleep. The disk sleep go is conditional, and its condition is not met. The Nagle no-go, the Wi-Fi setting's conditional go and the deferral of the GPU preference follow the reviewer's recommendations. The owner has not yet confirmed them.
 

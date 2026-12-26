@@ -73,8 +73,13 @@ fn violations(file: &str, code: &str) -> Vec<String> {
                 flag("a right over a service");
             }
         }
-        // A service is also disabled by writing its registry key.
-        if line.contains("CurrentControlSet") && !line.contains("KEY_READ") {
+        // A service is also disabled by writing its registry key. The one
+        // exception is the TCP/IP interface values the Nagle switch sets
+        // (ADR-042), which lie under the TCP/IP service's key but are not
+        // how a service starts.
+        let nagle = file == "optimizer-service/src/nagle.rs"
+            && line.ends_with(r#"\Services\Tcpip\Parameters\Interfaces";"#);
+        if line.contains("CurrentControlSet") && !line.contains("KEY_READ") && !nagle {
             flag("the services' registry keys, not to read");
         }
     }

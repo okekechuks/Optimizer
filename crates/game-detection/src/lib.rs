@@ -26,5 +26,5 @@ pub mod tracker;
 pub use follower::{FollowUpdate, FollowedGame, GameFollower};
 pub use foreground::ForegroundReport;
 pub use identity::{ProcessInfo, ProcessKey};
-pub use profile::{DependencyRole, GameMatch, Listed, ProfileError, ProfileSet};
+pub use profile::{DependencyRole, GameMatch, GameProfile, Listed, ProfileError, ProfileSet};
 pub use tracker::{Change, ProcessTracker};

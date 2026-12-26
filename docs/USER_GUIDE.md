@@ -50,7 +50,14 @@ Open Settings, then **Add apps…** under **Ignore network isolation**. Tick the
 
 An app is matched by its file name, such as `brave.exe`. If it downloads or syncs through a second program with another name, that one is still cut until you add it too. **Remove** takes an app off the list, from the next Start.
 
-Three switches are greyed out, marked **Not available in this version** and do nothing: **Wi-Fi max performance while plugged in**, **Force High-Performance GPU** and **Keep hard disks spinning during play**.
+Four more switches are off until you turn them on. Each change is recorded first and put back at Stop:
+
+| Switch | What it does during a session |
+|---|---|
+| **Disable Nagle packet delay** | Sets `TcpAckFrequency` and `TCPNoDelay` to 1 on each network adapter with a default gateway. Windows may only read these when the adapter restarts, which the app never does, so the effect during a session is not proven. |
+| **Wi-Fi max performance while plugged in** | Sets Wi-Fi power saving to Maximum Performance in your active power plan. Only while plugged in. Already the default on many PCs, then nothing changes. |
+| **Force High-Performance GPU** | Sets Windows' graphics preference for your game to High performance, as Settings, System, Display, Graphics does. A game reads it when it starts, so press Start before opening the game. |
+| **Keep hard disks spinning during play** | Sets "Turn off hard disk after" to Never in your active power plan. Only while plugged in. |
 
 **If the block ends on its own.** Windows can drop the block's rules during a session, for example when its filtering service restarts. While the session can follow programs, the app checks for this about every 30 seconds. It then turns the card amber and says **The network block ended: Windows no longer holds its rules.** It does not block again by itself. Select **STOP OPTIMISATION**, then start again. The rest of the session goes on, including the Windows Update pause. The app updaters that had been cut off are back online. The app shows the same message if only **Hold Windows & app updates** was on and the rules that cut the updaters off are dropped.
 

@@ -413,6 +413,30 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     let power = tally(modules, ModuleId::PowerScheme);
     let net = tally(modules, ModuleId::NetworkBlocklist);
     let updates = tally(modules, ModuleId::WindowsUpdate);
+    // The hardware switches (ADR-026, ADR-040, ADR-042): what each did when
+    // it changed something, and its name when it did not.
+    let hardware = [
+        (
+            tally(modules, ModuleId::Nagle),
+            "Nagle delay off",
+            "Nagle setting",
+        ),
+        (
+            tally(modules, ModuleId::WifiPower),
+            "Wi-Fi at maximum performance",
+            "Wi-Fi power setting",
+        ),
+        (
+            tally(modules, ModuleId::GpuPreference),
+            "high-performance GPU set for the game",
+            "GPU preference",
+        ),
+        (
+            tally(modules, ModuleId::DiskSleep),
+            "hard disks kept spinning",
+            "Hard disk setting",
+        ),
+    ];
     let verdict = session_verdict(modules);
     let failures = verdict != ReportVerdict::Full;
 
@@ -425,6 +449,11 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     }
     if net.changed > 0 {
         done.push(format!("internet cut for {}", programs(net.changed)));
+    }
+    for (count, did, _) in &hardware {
+        if count.changed > 0 {
+            done.push((*did).to_owned());
+        }
     }
     if eco.changed > 0 {
         done.push(format!("EcoQoS on {}", apps(eco.changed)));
@@ -502,6 +531,13 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     }
     if updates.failed > 0 {
         text.push_str(" Windows Update could not be paused (see the service log).");
+    }
+    for (count, _, name) in &hardware {
+        if count.failed > 0 {
+            text.push_str(&format!(
+                " {name} could not be changed and was left as it was."
+            ));
+        }
     }
     if power.failed > 0 {
         text.push_str(" The power plan could not be changed and was left as it was.");
@@ -946,6 +982,18 @@ mod tests {
         assert!(status_text(&s).contains("Internet isolation could not start"));
         s.modules = vec![report(ModuleId::NetworkBlocklist, 3, 0, 1)];
         assert!(status_text(&s).contains("1 program could not be cut off and keeps the internet."));
+        s.modules = vec![
+            report(ModuleId::Nagle, 1, 0, 0),
+            report(ModuleId::WifiPower, 0, 1, 0),
+            report(ModuleId::DiskSleep, 0, 0, 1),
+        ];
+        let text = status_text(&s);
+        assert!(text.contains("Nagle delay off"), "{text}");
+        assert!(!text.contains("Wi-Fi"), "{text}");
+        assert!(
+            text.contains("Hard disk setting could not be changed"),
+            "{text}"
+        );
         s.modules = vec![report(ModuleId::WindowsUpdate, 1, 0, 0)];
         assert!(status_text(&s).contains("Windows Update paused."));
         s.modules = vec![report(ModuleId::WindowsUpdate, 0, 0, 1)];
@@ -1339,6 +1387,10 @@ mod tests {
             block_network: false,
             keep_online: Vec::new(),
             hold_updates: true,
+            disable_nagle: false,
+            wifi_max_performance: false,
+            gpu_high_performance: false,
+            keep_disks_spinning: false,
         };
         for (state, pill, button, command) in [
             (CoreState::Idle, "IDLE", "START OPTIMISATION", Some(start)),
@@ -1391,6 +1443,10 @@ mod tests {
                 block_network: true,
                 keep_online: saved,
                 hold_updates: true,
+                disable_nagle: false,
+                wifi_max_performance: false,
+                gpu_high_performance: false,
+                keep_disks_spinning: false,
             }]
         );
     }

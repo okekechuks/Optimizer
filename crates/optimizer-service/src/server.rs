@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use game_detection::sys::{self, ProcessTrace, TraceEvent};
 use game_detection::{
-    FollowedGame, ForegroundReport, GameFollower, ProcessKey, ProcessTracker, ProfileSet,
+    FollowedGame, ForegroundReport, GameFollower, GameProfile, ProcessKey, ProcessTracker,
+    ProfileSet,
 };
 use network_engine::session::{Problem, Release};
 use optimizer_core::frame::{self, FrameError};
@@ -39,12 +40,15 @@ use crate::background;
 use crate::data_dir;
 use crate::ecoqos::ProcessEcoQos;
 use crate::games::GameStore;
+use crate::gpu_pref::{self, GpuPreference};
 use crate::journal::{self, Journal, JournalStats, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
+use crate::nagle::{self, NagleOff};
 use crate::network::{self, Blocker, OpenRules, SessionRules};
 use crate::operation::ApplyOutcome;
 use crate::operation::OperationRestorer;
 use crate::os_check;
+use crate::plan_setting::{self, PlanValue, Setting};
 use crate::power::{self, PowerScheme};
 use crate::priority::{self, ProcessPriority};
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
@@ -165,6 +169,14 @@ struct Core {
     power: Option<ModuleReport>,
     /// What the Windows Update pause did; `None` when not turned on.
     updates: Option<ModuleReport>,
+    /// What the hardware switches did, each `None` when not turned on
+    /// (ADR-026, ADR-040, ADR-042).
+    nagle: Option<ModuleReport>,
+    wifi: Option<ModuleReport>,
+    disks: Option<ModuleReport>,
+    /// The graphics preference: changed, skipped and failed so far, as the
+    /// followed game's programs are seen.
+    gpu: Option<(u32, u32, u32)>,
     /// What the network block did, and what it blocks now; `None` when not
     /// turned on. The status is `None` when the block could not start.
     network: Option<(ModuleReport, Option<NetworkStatus>)>,
@@ -285,6 +297,17 @@ struct Follow {
     polling: bool,
 }
 
+/// The hardware switches of a Start (ADR-026, ADR-040, ADR-042).
+#[derive(Clone, Debug, Default)]
+struct Hardware {
+    nagle: bool,
+    wifi: bool,
+    disks: bool,
+    /// `Some` when the graphics preference is on: the SID of the user who
+    /// pressed Start, or `None` if it could not be read.
+    gpu: Option<Option<String>>,
+}
+
 /// A connected pipe client.
 #[derive(Clone, Copy, Debug)]
 struct Client {
@@ -385,6 +408,10 @@ impl Shared {
             background: None,
             power: None,
             updates: None,
+            nagle: None,
+            wifi: None,
+            disks: None,
+            gpu: None,
             network: None,
             restore: restore_report(&summary),
         };
@@ -427,6 +454,14 @@ impl Shared {
                 .into_iter()
                 .chain(core.power.clone())
                 .chain(core.updates.clone())
+                .chain(core.nagle.clone())
+                .chain(core.wifi.clone())
+                .chain(core.disks.clone())
+                .chain(
+                    core.gpu.map(|(c, s, f)| {
+                        ModuleReport::from_counts(ModuleId::GpuPreference, c, s, f)
+                    }),
+                )
                 .chain(core.network.as_ref().map(|(report, _)| report.clone()))
                 .collect(),
             game: core.game.clone(),
@@ -453,7 +488,19 @@ impl Shared {
                 block_network,
                 keep_online,
                 hold_updates,
+                disable_nagle,
+                wifi_max_performance,
+                gpu_high_performance,
+                keep_disks_spinning,
             } => {
+                let hardware = Hardware {
+                    nagle: *disable_nagle,
+                    wifi: *wifi_max_performance,
+                    disks: *keep_disks_spinning,
+                    // The preference is the user's own, in their hive.
+                    gpu: gpu_high_performance
+                        .then(|| client.session_id.and_then(gpu_pref::user_of_session)),
+                };
                 let network = if *block_network {
                     match network_request(client, keep_online) {
                         Ok((keep, user_session)) => Some((keep, user_session, Scope::Everything)),
@@ -476,6 +523,7 @@ impl Shared {
                     *high_performance_power,
                     network,
                     *hold_updates,
+                    hardware,
                 )
             }
             Command::StopSession => self.stop(None, "requested"),
@@ -592,6 +640,7 @@ impl Shared {
         high_performance_power: bool,
         network: Option<(KeepOnline, u32, Scope)>,
         hold_updates: bool,
+        hardware: Hardware,
     ) -> Outcome {
         if !self.os_supported {
             return Outcome::Rejected(RejectReason::UnsupportedOs);
@@ -656,10 +705,40 @@ impl Shared {
             }
             outcome
         });
+        // The hardware switches are machine-wide changes made once at Start,
+        // except the graphics preference, set as the game's programs are seen.
+        let nagle = hardware
+            .nagle
+            .then(|| self.machine_change(session_id, "nagle", |j| nagle::apply(j, session_id)));
+        let wifi = hardware.wifi.then(|| {
+            self.machine_change(session_id, "wi-fi power", |j| {
+                plan_setting::apply(j, session_id, Setting::WifiPower)
+            })
+        });
+        let disks = hardware.disks.then(|| {
+            self.machine_change(session_id, "disk sleep", |j| {
+                plan_setting::apply(j, session_id, Setting::DiskTimeout)
+            })
+        });
+        let gpu_user = match &hardware.gpu {
+            Some(None) => {
+                log_info!(
+                    "session {session_id}: gpu preference: skipped, the user who pressed Start \
+                     is not known"
+                );
+                None
+            }
+            Some(Some(sid)) => Some(sid.clone()),
+            None => None,
+        };
         // A change that failed and could not be put back needs Restore.
-        let all_applied = ![&power, &updates]
+        let all_applied = ![&power, &updates, &wifi, &disks]
             .iter()
-            .any(|o| matches!(o, Some(ApplyOutcome::NeedsRestore { .. })));
+            .any(|o| matches!(o, Some(ApplyOutcome::NeedsRestore { .. })))
+            && !nagle
+                .iter()
+                .flatten()
+                .any(|o| matches!(o, ApplyOutcome::NeedsRestore { .. }));
         // The network block needs no journal: its rules end with the WFP
         // session, whatever happens to the service (ADR-028).
         let block_network = network.is_some();
@@ -684,6 +763,19 @@ impl Shared {
         core.updates = updates
             .as_ref()
             .map(|o| outcome_report(ModuleId::WindowsUpdate, o));
+        core.nagle = nagle
+            .as_deref()
+            .map(|o| outcomes_report(ModuleId::Nagle, o));
+        core.wifi = wifi
+            .as_ref()
+            .map(|o| outcome_report(ModuleId::WifiPower, o));
+        core.disks = disks
+            .as_ref()
+            .map(|o| outcome_report(ModuleId::DiskSleep, o));
+        core.gpu = hardware
+            .gpu
+            .as_ref()
+            .map(|sid| if sid.is_some() { (0, 0, 0) } else { (0, 1, 0) });
         core.network = network;
         // A new session: the last restore is old news.
         core.restore = None;
@@ -722,6 +814,7 @@ impl Shared {
                 follow,
                 throttle_background,
                 block_network,
+                gpu_user,
             ));
         } else if block_network {
             log_warn!(
@@ -775,6 +868,59 @@ impl Shared {
             blocker,
         });
         shown
+    }
+
+    /// One machine-wide change at Start, with its journal mark saved at once.
+    fn machine_change<T>(
+        &self,
+        session_id: u64,
+        what: &str,
+        change: impl FnOnce(&mut Journal) -> T,
+    ) -> T {
+        let mut journal = lock(&self.journal);
+        let outcome = change(&mut journal);
+        if let Err(err) = journal.flush() {
+            log_warn!("session {session_id}: the {what} mark was not saved: {err}");
+        }
+        outcome
+    }
+
+    /// Sets the graphics preference of the followed game's `paths` for the
+    /// user `sid`, from the follow task, and counts the outcomes.
+    fn set_gpu(&self, session_id: u64, sid: &str, paths: &[String]) {
+        let outcomes: Vec<ApplyOutcome> = {
+            let mut journal = lock(&self.journal);
+            let outcomes = paths
+                .iter()
+                .map(|path| gpu_pref::apply(&mut journal, session_id, sid, path))
+                .collect();
+            if let Err(err) = journal.flush() {
+                log_warn!("session {session_id}: the gpu preference mark was not saved: {err}");
+            }
+            outcomes
+        };
+        let mut core = self.lock();
+        if core.machine.session_id() != Some(session_id) {
+            return;
+        }
+        if let Some(counts) = core.gpu.as_mut() {
+            for outcome in &outcomes {
+                match outcome {
+                    ApplyOutcome::Applied { .. } => counts.0 += 1,
+                    ApplyOutcome::Skipped(_) => counts.1 += 1,
+                    ApplyOutcome::Failed { .. } | ApplyOutcome::NeedsRestore { .. } => {
+                        counts.2 += 1;
+                    }
+                }
+            }
+        }
+        if outcomes
+            .iter()
+            .any(|o| matches!(o, ApplyOutcome::NeedsRestore { .. }))
+        {
+            let _ = core.machine.change_failed();
+        }
+        self.publish(&core);
     }
 
     /// Checks that Windows still lists the session's network rules, from the
@@ -1053,6 +1199,10 @@ impl Shared {
         core.background = None;
         core.power = None;
         core.updates = None;
+        core.nagle = None;
+        core.wifi = None;
+        core.disks = None;
+        core.gpu = None;
         core.network = None;
         core.restore = after_retry(core.restore, restore_report(&summary));
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
@@ -1398,7 +1548,10 @@ async fn follow_game(
     follow: Follow,
     throttle_background: bool,
     block_network: bool,
+    gpu_user: Option<String>,
 ) {
+    // Program paths whose graphics preference this session has dealt with.
+    let mut gpu_done: HashSet<String> = HashSet::new();
     let Follow {
         mut tracker,
         mut events,
@@ -1501,6 +1654,24 @@ async fn follow_game(
                 "session {session_id}: following {} (in the foreground)",
                 game.display_name
             );
+        }
+        if let Some(sid) = &gpu_user
+            && !update.restore_due
+        {
+            let paths = {
+                let games = lock(&shared.games);
+                game_paths(&follower, games.profiles().profiles(), &tracker)
+            };
+            let new: Vec<String> = paths
+                .into_iter()
+                .filter(|p| gpu_done.insert(p.clone()))
+                .collect();
+            if !new.is_empty() {
+                let worker = shared.clone();
+                let sid = sid.clone();
+                let _ = tokio::task::spawn_blocking(move || worker.set_gpu(session_id, &sid, &new))
+                    .await;
+            }
         }
         if update.changed || update.choosing_changed {
             shared.set_game(
@@ -1752,6 +1923,34 @@ fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
     }
 }
 
+/// The full paths of the followed game's own running programs, as Windows
+/// names them in the graphics settings (`C:\...\game.exe`).
+fn game_paths(
+    follower: &GameFollower,
+    profiles: &[GameProfile],
+    tracker: &ProcessTracker,
+) -> Vec<String> {
+    let Some(game) = follower.game().filter(|g| g.running) else {
+        return Vec::new();
+    };
+    let Some(profile) = profiles.iter().find(|p| p.id == game.id) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<String> = tracker
+        .iter()
+        .filter(|p| {
+            profile
+                .executables
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(p.file_name()))
+        })
+        .filter_map(|p| gpu_pref::dos_path(&p.image))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 /// Brings the tracker up to date from a fresh process list, when there is
 /// no ETW session. Quiet unless the list cannot be read.
 fn poll_processes(tracker: &mut ProcessTracker, session_id: u64) {
@@ -1763,6 +1962,19 @@ fn poll_processes(tracker: &mut ProcessTracker, session_id: u64) {
 /// The power-plan outcome as a module report.
 fn power_report(outcome: &ApplyOutcome) -> ModuleReport {
     outcome_report(ModuleId::PowerScheme, outcome)
+}
+
+/// Several outcomes of one module as one report.
+fn outcomes_report(module: ModuleId, outcomes: &[ApplyOutcome]) -> ModuleReport {
+    let mut counts = (0, 0, 0);
+    for outcome in outcomes {
+        match outcome {
+            ApplyOutcome::Applied { .. } => counts.0 += 1,
+            ApplyOutcome::Skipped(_) => counts.1 += 1,
+            ApplyOutcome::Failed { .. } | ApplyOutcome::NeedsRestore { .. } => counts.2 += 1,
+        }
+    }
+    ModuleReport::from_counts(module, counts.0, counts.1, counts.2)
 }
 
 /// The outcome of one machine-wide change as a module report.
@@ -1821,6 +2033,10 @@ pub fn restorers() -> Vec<Box<dyn Restorer>> {
         Box::new(OperationRestorer(ProcessEcoQos)),
         Box::new(OperationRestorer(PowerScheme)),
         Box::new(OperationRestorer(WindowsUpdatePause)),
+        Box::new(OperationRestorer(NagleOff)),
+        Box::new(OperationRestorer(PlanValue(Setting::WifiPower))),
+        Box::new(OperationRestorer(PlanValue(Setting::DiskTimeout))),
+        Box::new(OperationRestorer(GpuPreference)),
     ]
 }
 
@@ -2413,6 +2629,10 @@ mod tests {
             block_network: false,
             keep_online: Vec::new(),
             hold_updates: false,
+            disable_nagle: false,
+            wifi_max_performance: false,
+            gpu_high_performance: false,
+            keep_disks_spinning: false,
         }
     }
 
@@ -2423,6 +2643,10 @@ mod tests {
             block_network: true,
             keep_online: keep_online.iter().map(|s| (*s).to_owned()).collect(),
             hold_updates: false,
+            disable_nagle: false,
+            wifi_max_performance: false,
+            gpu_high_performance: false,
+            keep_disks_spinning: false,
         }
     }
 
@@ -2725,6 +2949,10 @@ mod tests {
             block_network: false,
             keep_online: Vec::new(),
             hold_updates: true,
+            disable_nagle: false,
+            wifi_max_performance: false,
+            gpu_high_performance: false,
+            keep_disks_spinning: false,
         };
         assert_eq!(s.handle(&request(hold), client), Outcome::Accepted);
         let blocked = lock(&log).blocked.clone();
@@ -2871,6 +3099,10 @@ mod tests {
             (ModuleId::ProcessEcoqos, "set_execution_speed"),
             (ModuleId::PowerScheme, "set_active_scheme"),
             (ModuleId::WindowsUpdate, "pause_windows_update"),
+            (ModuleId::Nagle, "set_tcp_no_delay"),
+            (ModuleId::WifiPower, "set_wifi_power_ac"),
+            (ModuleId::DiskSleep, "set_disk_timeout_ac"),
+            (ModuleId::GpuPreference, "set_gpu_preference"),
         ];
         let dir = journal_dir("restorers");
         let mut journal = Journal::open(Some(&dir));
@@ -2891,8 +3123,9 @@ mod tests {
         assert_eq!(restorers.len(), journaled.len());
         // Nor are there more operations than restorers: every change is
         // journaled through one, so a new one has to be registered.
+        // `PlanValue` is one operation that serves two plan settings.
         let operations = crate::source_scan::operations();
-        assert_eq!(operations.len(), restorers.len(), "{operations:#?}");
+        assert_eq!(operations.len() + 1, restorers.len(), "{operations:#?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use i_slint_backend_testing::{AccessibleRole, mock_elapsed_time};
-use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
+use i_slint_core::accessibility::AccessibleStringProperty;
 use i_slint_core::item_rendering::RenderText;
 use i_slint_core::item_tree::ItemRc;
 use i_slint_core::items::{ComplexText, SimpleText};
@@ -162,9 +162,9 @@ fn switches(ui: &MainWindow) -> Vec<(String, bool, bool)> {
         .collect()
 }
 
-/// GO-038: the three category cards hold these switches and no others, so one
-/// whose review ended in no-go has not come back, and only the applied ones
-/// can be changed.
+/// GO-038: the three category cards hold these switches and no others, and
+/// every one can be changed (the owner re-enabled the last four on 27
+/// December 2026).
 #[test]
 fn the_home_screen_has_exactly_these_switches() {
     let ui = main_window();
@@ -172,7 +172,8 @@ fn the_home_screen_has_exactly_these_switches() {
     let expected: [&[(&str, bool, bool)]; 3] = [
         &[
             ("Game-only internet isolation", true, false),
-            ("Wi-Fi max performance while plugged in", false, false),
+            ("Disable Nagle packet delay", true, false),
+            ("Wi-Fi max performance while plugged in", true, false),
         ],
         &[
             ("Hold Windows & app updates", true, true),
@@ -180,8 +181,8 @@ fn the_home_screen_has_exactly_these_switches() {
         ],
         &[
             ("High Performance power plan", true, false),
-            ("Force High-Performance GPU", false, false),
-            ("Keep hard disks spinning during play", false, false),
+            ("Force High-Performance GPU", true, false),
+            ("Keep hard disks spinning during play", true, false),
         ],
     ];
     for (category, wanted) in (0..).zip(expected) {
@@ -195,46 +196,43 @@ fn the_home_screen_has_exactly_these_switches() {
     }
 }
 
-/// GO-038, GO-049: a switch this version does not apply reports itself
-/// disabled and off, and neither a click nor a screen reader turns it on.
+/// ADR-026, ADR-040, ADR-042: each re-enabled switch turns on with a click
+/// and Start carries it to the service.
 #[test]
-fn a_switch_this_version_does_not_apply_stays_off() {
+fn the_re_enabled_switches_are_sent_with_start() {
     let ui = main_window();
+    let sent = recording(&ui, UiSettings::default());
+    ui.set_service_connected(true);
     for (category, title) in [
+        (0, "Disable Nagle packet delay"),
         (0, "Wi-Fi max performance while plugged in"),
         (2, "Force High-Performance GPU"),
         (2, "Keep hard disks spinning during play"),
     ] {
         ui.set_selected_category(category);
-        let switch = control(&ui, AccessibleRole::Checkbox, title);
-        click(&ui, &switch);
-        // Looked at after each, as two that got through would cancel out.
+        click(&ui, &control(&ui, AccessibleRole::Checkbox, title));
         let switch = control(&ui, AccessibleRole::Checkbox, title);
         let checked = property(&switch, AccessibleStringProperty::Checked);
-        assert_eq!(checked, "false", "{title} after a click");
-        switch.accessible_action(&AccessibilityAction::Default);
-        let switch = control(&ui, AccessibleRole::Checkbox, title);
-        assert_eq!(
-            (
-                property(&switch, AccessibleStringProperty::Enabled).as_str(),
-                property(&switch, AccessibleStringProperty::Checked).as_str(),
-                property(&switch, AccessibleStringProperty::Description).as_str(),
-            ),
-            ("false", "false", "Not available in this version"),
-            "{title}"
-        );
+        assert_eq!(checked, "true", "{title}");
     }
-    // The same click does turn on a switch that is applied, in each of those
-    // cards, so the clicks above were not lost on the way.
-    for (category, title) in [
-        (0, "Game-only internet isolation"),
-        (2, "High Performance power plan"),
-    ] {
-        ui.set_selected_category(category);
-        click(&ui, &control(&ui, AccessibleRole::Checkbox, title));
-    }
-    assert!(ui.get_net_isolate_game());
-    assert!(ui.get_hw_high_perf_power());
+    click(
+        &ui,
+        &control(&ui, AccessibleRole::Button, "START OPTIMISATION"),
+    );
+    assert_eq!(
+        sent.take(),
+        vec![Command::StartSession {
+            throttle_background: true,
+            high_performance_power: false,
+            block_network: false,
+            keep_online: Vec::new(),
+            hold_updates: true,
+            disable_nagle: true,
+            wifi_max_performance: true,
+            gpu_high_performance: true,
+            keep_disks_spinning: true,
+        }]
+    );
 }
 
 /// GO-045, ADR-041: without isolation Start is sent at once, with no list to
@@ -265,6 +263,10 @@ fn without_isolation_start_is_sent_at_once() {
                 block_network: false,
                 keep_online,
                 hold_updates,
+                disable_nagle: false,
+                wifi_max_performance: false,
+                gpu_high_performance: false,
+                keep_disks_spinning: false,
             }]
         );
         assert!(!ui.get_show_offline());
@@ -290,6 +292,10 @@ fn without_isolation_start_is_sent_at_once() {
             block_network: false,
             keep_online: vec!["brave.exe".into()],
             hold_updates: true,
+            disable_nagle: false,
+            wifi_max_performance: false,
+            gpu_high_performance: false,
+            keep_disks_spinning: false,
         }]
     );
 }

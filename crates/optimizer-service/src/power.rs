@@ -54,11 +54,11 @@ const PERSONALITY_HIGH_PERFORMANCE: u32 = 1;
 pub struct Scheme(u128);
 
 impl Scheme {
-    fn guid(self) -> GUID {
+    pub(crate) fn guid(self) -> GUID {
         GUID::from_u128(self.0)
     }
 
-    fn from_guid(guid: &GUID) -> Self {
+    pub(crate) fn from_guid(guid: &GUID) -> Self {
         Self(guid.to_u128())
     }
 

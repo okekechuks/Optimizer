@@ -26,12 +26,15 @@
 //! (GO-065). Version 11 added the `NetworkRulesLost` issue: the session's
 //! network block ended without being asked to. An older UI cannot read an
 //! issue it does not know, so it must be told the versions differ instead.
+//! Version 12 added the session options `disable_nagle`, `wifi_max_performance`,
+//! `gpu_high_performance` and `keep_disks_spinning`, and their modules
+//! (ADR-026, ADR-040, ADR-042; re-enabled by the owner on 27 December 2026).
 
 use serde::{Deserialize, Serialize};
 
 use crate::session::SessionState;
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The most program names a preview or the status lists as blocked. Far
 /// above a real desktop; the rest are counted in `more`. With names of at
@@ -86,6 +89,17 @@ pub enum Command {
         /// Hold updates the user did not start: pause Windows Update and
         /// cut the network of known app updaters for the session (ADR-041).
         hold_updates: bool,
+        /// Turn delayed ACK and Nagle off on the interfaces with a default
+        /// gateway (ADR-042).
+        disable_nagle: bool,
+        /// Wi-Fi power saving at maximum performance while plugged in
+        /// (ADR-042).
+        wifi_max_performance: bool,
+        /// Windows' high-performance graphics preference for the followed
+        /// game (ADR-040).
+        gpu_high_performance: bool,
+        /// Hard disks do not turn off while plugged in (ADR-026).
+        keep_disks_spinning: bool,
     },
     StopSession,
     /// Which programs a network block started now would cut, with this
@@ -380,6 +394,14 @@ pub enum ModuleId {
     PowerScheme,
     /// Windows Update paused for the session (ADR-041).
     WindowsUpdate,
+    /// Delayed ACK and Nagle off (ADR-042).
+    Nagle,
+    /// Wi-Fi power saving at maximum performance (ADR-042).
+    WifiPower,
+    /// The followed game's graphics preference (ADR-040).
+    GpuPreference,
+    /// Hard disks kept spinning (ADR-026).
+    DiskSleep,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,37 +459,44 @@ mod tests {
             block_network: true,
             keep_online: vec!["brave.exe".into()],
             hold_updates: true,
+            disable_nagle: false,
+            wifi_max_performance: true,
+            gpu_high_performance: false,
+            keep_disks_spinning: true,
         };
         let json = serde_json::to_string(&Request::new(7, start)).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol_version":11,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true}}}"#
+            r#"{"protocol_version":12,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":["brave.exe"],"hold_updates":true,"disable_nagle":false,"wifi_max_performance":true,"gpu_high_performance":false,"keep_disks_spinning":true}}}"#
         );
+        // A version 11 Start, without the four hardware options, does not parse.
+        let v11 = r#"{"protocol_version":12,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false,"block_network":true,"keep_online":[],"hold_updates":true}}}"#;
+        assert!(serde_json::from_str::<Request>(v11).is_err());
         // The option must be stated: an older UI's bare Start does not parse.
-        let bare = r#"{"protocol_version":11,"request_id":7,"command":"start_session"}"#;
+        let bare = r#"{"protocol_version":12,"request_id":7,"command":"start_session"}"#;
         assert!(serde_json::from_str::<Request>(bare).is_err());
-        let empty = r#"{"protocol_version":11,"request_id":7,"command":{"start_session":{}}}"#;
+        let empty = r#"{"protocol_version":12,"request_id":7,"command":{"start_session":{}}}"#;
         assert!(serde_json::from_str::<Request>(empty).is_err());
         // Nor does a version 8 Start, which says nothing about the network.
-        let v8 = r#"{"protocol_version":11,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
+        let v8 = r#"{"protocol_version":12,"request_id":7,"command":{"start_session":{"throttle_background":true,"high_performance_power":false}}}"#;
         assert!(serde_json::from_str::<Request>(v8).is_err());
         let preview = Command::PreviewNetwork {
             keep_online: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(11, preview)).unwrap(),
-            r#"{"protocol_version":11,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
+            r#"{"protocol_version":12,"request_id":11,"command":{"preview_network":{"keep_online":[]}}}"#
         );
         let keep = Command::KeepOnline {
             executable: "code.exe".into(),
         };
         assert_eq!(
             serde_json::to_string(&Request::new(12, keep)).unwrap(),
-            r#"{"protocol_version":11,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
+            r#"{"protocol_version":12,"request_id":12,"command":{"keep_online":{"executable":"code.exe"}}}"#
         );
         assert_eq!(
             serde_json::to_string(&Request::new(13, Command::ReleaseNetwork)).unwrap(),
-            r#"{"protocol_version":11,"request_id":13,"command":"release_network"}"#
+            r#"{"protocol_version":12,"request_id":13,"command":"release_network"}"#
         );
         let add = Command::AddGame {
             display_name: "Racer".into(),
@@ -475,7 +504,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(8, add)).unwrap(),
-            r#"{"protocol_version":11,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
+            r#"{"protocol_version":12,"request_id":8,"command":{"add_game":{"display_name":"Racer","executable":"racer.exe"}}}"#
         );
         let fg = Command::ReportForeground {
             pid: 42,
@@ -483,7 +512,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(9, fg)).unwrap(),
-            r#"{"protocol_version":11,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
+            r#"{"protocol_version":12,"request_id":9,"command":{"report_foreground":{"pid":42,"create_time":7}}}"#
         );
         let audio = Command::ReportAudio {
             sessions: vec![AudioUse {
@@ -493,22 +522,22 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_string(&Request::new(10, audio)).unwrap(),
-            r#"{"protocol_version":11,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
+            r#"{"protocol_version":12,"request_id":10,"command":{"report_audio":{"sessions":[{"pid":42,"playing":true}]}}}"#
         );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
-        let json = r#"{"protocol_version":11,"request_id":1,"command":"run_script"}"#;
+        let json = r#"{"protocol_version":12,"request_id":1,"command":"run_script"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 
     #[test]
     fn extra_fields_are_rejected() {
         let json =
-            r#"{"protocol_version":11,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
+            r#"{"protocol_version":12,"request_id":1,"command":"get_status","path":"C:\\x.exe"}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
-        let json = r#"{"protocol_version":11,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
+        let json = r#"{"protocol_version":12,"request_id":1,"command":{"remove_game":{"id":"a","path":"x"}}}"#;
         assert!(serde_json::from_str::<Request>(json).is_err());
     }
 

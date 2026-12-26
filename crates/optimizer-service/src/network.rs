@@ -569,6 +569,11 @@ fn expand(path: &str) -> String {
 
 /// `C:\dir\app.exe` as `\Device\HarddiskVolume3\dir\app.exe`, the form the
 /// rules name files by. `None` for anything without a drive letter.
+#[cfg(test)]
+pub(crate) fn native_path_for_tests(path: &str) -> Option<String> {
+    native_path(path)
+}
+
 fn native_path(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
     let bytes = path.as_bytes();

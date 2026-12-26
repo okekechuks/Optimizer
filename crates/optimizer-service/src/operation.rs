@@ -415,6 +415,14 @@ impl<O: Operation> Restorer for OperationRestorer<O> {
     }
 }
 
+/// A proof of a record, for tests that set up a starting state.
+#[cfg(test)]
+pub(crate) mod testing {
+    pub fn recorded(record: u64) -> super::Recorded {
+        super::Recorded { record }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
