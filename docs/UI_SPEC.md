@@ -213,7 +213,7 @@ Requirements:
 
 ### 6.3 About page
 
-Reached from **About** in the header. It shows the version, what the product does, that nothing leaves the PC, where the third-party notices are, and Slint's `AboutSlint` widget. The widget is the attribution the Slint Royalty-free licence requires (ADR-014): it must stay on this page, reachable from the header, while that licence is used.
+Reached from **About** in the header. It shows the version, a short summary of what the product does, an **Engine** note on what does the work, and Slint's `AboutSlint` widget (owner, 26 December 2026). The third-party notices ship as a file in the install folder and are not mentioned on the page. The widget is the attribution the Slint Royalty-free licence requires (ADR-014): it must stay on this page, reachable from the header, while that licence is used.
 
 ## 7. Accessibility and interaction standards
 

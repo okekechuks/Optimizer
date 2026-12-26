@@ -1199,22 +1199,26 @@ export component MainWindow inherits Window {
                         color: root.text-secondary;
                     }
                     Text {
-                        text: "Makes temporary changes to Windows while you play, then puts everything back. It never touches the game or its anti-cheat.";
+                        text: "Gets your PC ready for a game, then puts everything back. While you play it can slow background apps, hold updates, keep other programs offline and use the High performance power plan. It never closes a program or touches the game or its anti-cheat.";
                         font-size: 13px;
                         wrap: word-wrap;
                         color: root.text-primary;
                     }
+                    // Sets the engine apart from the summary.
+                    Rectangle {
+                        height: 6px;
+                    }
                     Text {
-                        text: "Nothing leaves your PC: no telemetry, no update check, no account.";
-                        font-size: 13px;
-                        wrap: word-wrap;
+                        text: "Engine";
+                        font-size: 14px;
+                        font-weight: 700;
                         color: root.text-primary;
                     }
                     Text {
-                        text: "Open-source licences: THIRD_PARTY_NOTICES.txt in the install folder.";
-                        font-size: 12px;
+                        text: "A Windows service written in Rust, using Windows' own features and no drivers. Its changes are undone when you stop, at shutdown or after a crash. The interface is built with Slint.";
+                        font-size: 13px;
                         wrap: word-wrap;
-                        color: root.text-secondary;
+                        color: root.text-primary;
                     }
                 }
 
