@@ -26,6 +26,7 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use optimizer_core::protocol::{Command, GAME_EXIT_GRACE_SECS};
@@ -268,13 +269,15 @@ fn wire_app_picker(
             ui.set_apps_loading(true);
             ui.set_apps_open(true);
             let kept = settings.borrow().keep_online.clone();
+            let scan = APP_SCAN.load(Ordering::Relaxed);
             let ui = ui.as_weak();
             // Reading the shortcuts and icons takes a moment.
             std::thread::spawn(move || {
                 let mut found = installed_apps::installed();
                 found.retain(|app| !kept.contains(&app.executable));
                 let _ = ui.upgrade_in_event_loop(move |ui| {
-                    if ui.get_apps_open() {
+                    // Only the picker this scan was started for.
+                    if ui.get_apps_open() && APP_SCAN.load(Ordering::Relaxed) == scan {
                         show_apps(&ui, found);
                     }
                 });
@@ -360,8 +363,12 @@ fn selected_apps(ui: &MainWindow) -> Vec<String> {
         .collect()
 }
 
+/// Counts the pickers opened, so a scan's result reaches only its own.
+static APP_SCAN: AtomicU32 = AtomicU32::new(0);
+
 /// Closes the picker and lets its icons go.
 fn close_apps(ui: &MainWindow) {
+    APP_SCAN.fetch_add(1, Ordering::Relaxed);
     ui.set_apps_open(false);
     ui.set_apps_loading(false);
     ui.set_apps(ModelRc::default());
