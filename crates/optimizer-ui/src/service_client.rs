@@ -612,6 +612,8 @@ fn ui_state(state: CoreState) -> SessionState {
 const BLOCK_ENDED: &str = "The network block ended: Windows no longer holds its rules.";
 /// The same when a rule may be left, so it cannot be said that none is held.
 const BLOCK_ENDED_LEFT: &str = "The network block ended.";
+/// Said when another program's rules override the block (GO-047).
+const BLOCK_OVERRIDDEN: &str = "Another firewall may let blocked programs online.";
 
 /// What the other modules did, for a session whose network block has ended:
 /// the network module's counts no longer say what is so. Empty when they
@@ -634,7 +636,11 @@ fn without_network(modules: &[ModuleReport], watching: bool) -> String {
 /// network block has ended is never a full success.
 fn shown_verdict(status: &ServiceStatus) -> ReportVerdict {
     let verdict = session_verdict(&status.modules);
-    if verdict == ReportVerdict::Full && status.issues.contains(&ServiceIssue::NetworkRulesLost) {
+    let weakened = status.issues.contains(&ServiceIssue::NetworkRulesLost)
+        || status
+            .issues
+            .contains(&ServiceIssue::NetworkRulesOverridden);
+    if verdict == ReportVerdict::Full && weakened {
         ReportVerdict::Partial
     } else {
         verdict
@@ -729,6 +735,12 @@ pub fn status_text(status: &ServiceStatus) -> String {
         // other module to report, the text above can hold a double space.
         text = format!("{ended} Stop and Start again to block. {}", text.trim_end())
             .replace("  ", " ");
+    } else if status
+        .issues
+        .contains(&ServiceIssue::NetworkRulesOverridden)
+    {
+        // First, for the same reason.
+        text = format!("{BLOCK_OVERRIDDEN} {}", text.trim_end()).replace("  ", " ");
     }
     text
 }
@@ -1035,6 +1047,33 @@ mod tests {
         );
         s.issues.clear();
         assert_eq!(shown_verdict(&s), ReportVerdict::Full);
+    }
+
+    #[test]
+    fn a_block_another_firewall_overrides_is_said_first() {
+        let mut s = status(CoreState::Active, true);
+        s.modules = vec![ModuleReport::from_counts(
+            ModuleId::NetworkBlocklist,
+            3,
+            140,
+            0,
+        )];
+        let plain = status_text(&s);
+        assert_eq!(shown_verdict(&s), ReportVerdict::Full);
+        s.issues = vec![ServiceIssue::NetworkRulesOverridden];
+        let text = status_text(&s);
+        assert_eq!(
+            text,
+            format!("Another firewall may let blocked programs online. {plain}")
+        );
+        assert_eq!(shown_verdict(&s), ReportVerdict::Partial);
+        // A block that has ended says that instead.
+        s.issues.push(ServiceIssue::NetworkRulesLost);
+        assert!(!status_text(&s).contains("Another firewall"));
+        // Not while idle.
+        let mut idle = status(CoreState::Idle, true);
+        idle.issues = vec![ServiceIssue::NetworkRulesOverridden];
+        assert!(!status_text(&idle).contains("Another firewall"));
     }
 
     #[test]

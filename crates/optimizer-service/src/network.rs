@@ -45,6 +45,11 @@ pub trait Rules {
     fn listed(&mut self) -> Result<Vec<Self::Rule>, Problem>;
     /// Removes every rule and closes, then says what Windows still lists.
     fn release(&mut self) -> Release;
+    /// Other programs' rules that Windows weighs before this product's and
+    /// that can let through what it blocks (GO-047). Only read.
+    fn contenders(&mut self) -> Result<Vec<wfp::Contender>, Problem> {
+        Ok(Vec::new())
+    }
 }
 
 impl<T: Rules + ?Sized> Rules for Box<T> {
@@ -64,6 +69,10 @@ impl<T: Rules + ?Sized> Rules for Box<T> {
 
     fn release(&mut self) -> Release {
         (**self).release()
+    }
+
+    fn contenders(&mut self) -> Result<Vec<wfp::Contender>, Problem> {
+        (**self).contenders()
     }
 }
 
@@ -121,6 +130,22 @@ impl Rules for Wfp {
     fn release(&mut self) -> Release {
         self.session.stop()
     }
+
+    fn contenders(&mut self) -> Result<Vec<wfp::Contender>, Problem> {
+        wfp::contenders().map_err(|e| Problem::from(&e))
+    }
+}
+
+/// Another program's rule, for the log: its provider, its name and what it
+/// names.
+fn describe_contender(c: &wfp::Contender) -> String {
+    let provider = c.provider.as_deref().unwrap_or("no provider");
+    let scope = match c.apps.len() {
+        0 => "any program".to_owned(),
+        1 => c.apps[0].clone(),
+        n => format!("{n} programs"),
+    };
+    format!("{provider}: \"{}\" ({:?}, {scope})", c.name, c.layer)
 }
 
 /// Hands `add` the rules that block the program file at `image`, a native
@@ -180,6 +205,11 @@ pub struct Blocker<R: Rules> {
     released: bool,
     /// What the plan blocks (ADR-041).
     scope: Scope,
+    /// Other programs' rules that let through what this block refuses, as
+    /// last found, described.
+    overriders: Vec<String>,
+    /// Callouts that might were logged: once a session.
+    callouts_logged: bool,
 }
 
 impl<R: Rules> Blocker<R> {
@@ -197,6 +227,8 @@ impl<R: Rules> Blocker<R> {
             look: Box::new(sys::snapshot),
             released: false,
             scope,
+            overriders: Vec::new(),
+            callouts_logged: false,
         }
     }
 
@@ -443,6 +475,63 @@ impl<R: Rules> Blocker<R> {
         }
     }
 
+    /// Whether another program's rule lets through connections this block
+    /// refuses (GO-047): a hard Permit that Windows weighs first and that
+    /// names no program or a program the block cuts off. Callouts that
+    /// could do so are logged once and not counted: what they do is decided
+    /// at run time, and a live block held with two such products running
+    /// (GO-047).
+    /// A change in what is found is logged. `Err` when Windows could not be
+    /// asked, which says nothing either way.
+    pub fn overridden(&mut self, session_id: u64) -> Result<bool, Problem> {
+        if self.released || self.blocked.is_empty() {
+            self.overriders.clear();
+            return Ok(false);
+        }
+        let contenders = self.rules.contenders()?;
+        if !self.callouts_logged {
+            self.callouts_logged = true;
+            let callouts: BTreeSet<String> = contenders
+                .iter()
+                .filter(|c| c.kind == wfp::ContenderKind::Callout)
+                .map(describe_contender)
+                .collect();
+            if !callouts.is_empty() {
+                log_info!(
+                    "session {session_id}: network: {} rule(s) of other programs decide at run \
+                     time and could let blocked programs through: {}",
+                    callouts.len(),
+                    callouts.into_iter().collect::<Vec<_>>().join("; ")
+                );
+            }
+        }
+        let found: Vec<String> = contenders
+            .iter()
+            .filter(|c| c.kind == wfp::ContenderKind::HardPermit)
+            .filter(|c| c.apps.is_empty() || c.apps.iter().any(|a| self.blocked.contains_key(a)))
+            .map(describe_contender)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if found != self.overriders {
+            if found.is_empty() {
+                log_info!(
+                    "session {session_id}: network: no rule of another program overrides the \
+                     block any more"
+                );
+            } else {
+                log_warn!(
+                    "session {session_id}: network: {} rule(s) of other programs let through \
+                     connections the block refuses: {}",
+                    found.len(),
+                    found.join("; ")
+                );
+            }
+            self.overriders = found;
+        }
+        Ok(!self.overriders.is_empty())
+    }
+
     /// Removes every rule now and blocks nothing more in this session
     /// (GO-046). `None` if it was already released.
     pub fn release(&mut self, session_id: u64) -> Option<Release> {
@@ -650,7 +739,6 @@ mod tests {
     const NOTEPAD: &str = r"\Device\HarddiskVolume3\Windows\System32\notepad.exe";
 
     /// What the fake rules were asked to do.
-    #[derive(Default)]
     struct Log {
         blocked: Vec<String>,
         lifted: Vec<u32>,
@@ -664,6 +752,24 @@ mod tests {
         gone: Vec<u32>,
         /// Listing fails with this.
         unlisted: Option<Problem>,
+        /// Other programs' rules.
+        contenders: Result<Vec<wfp::Contender>, Problem>,
+    }
+
+    impl Default for Log {
+        fn default() -> Self {
+            Self {
+                blocked: Vec::new(),
+                lifted: Vec::new(),
+                released: 0,
+                refuse: Vec::new(),
+                stuck: false,
+                next: 0,
+                gone: Vec::new(),
+                unlisted: None,
+                contenders: Ok(Vec::new()),
+            }
+        }
     }
 
     #[derive(Clone, Default)]
@@ -704,6 +810,10 @@ mod tests {
         fn release(&mut self) -> Release {
             self.0.borrow_mut().released += 1;
             Release::Released
+        }
+
+        fn contenders(&mut self) -> Result<Vec<wfp::Contender>, Problem> {
+            self.0.borrow().contenders.clone()
         }
     }
 
@@ -1020,6 +1130,55 @@ mod tests {
         // A released block has no rules to lose.
         b.release(1);
         assert_eq!(b.rules_lost(), Ok(false));
+    }
+
+    fn contender(kind: wfp::ContenderKind, apps: &[&str]) -> wfp::Contender {
+        wfp::Contender {
+            provider: Some("Other Firewall".into()),
+            name: "allow".into(),
+            layer: Layer::ConnectV4,
+            kind,
+            apps: apps.iter().map(|a| a.to_lowercase()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_hard_permit_for_any_or_a_blocked_program_overrides_the_block() {
+        use wfp::ContenderKind::{Callout, HardPermit};
+        let (mut b, fake) = blocker(&[]);
+        // Nothing blocked yet, so Windows is not asked.
+        fake.0.borrow_mut().contenders = Err(Problem::AccessDenied);
+        assert_eq!(b.overridden(1), Ok(false));
+        b.update(
+            1,
+            &tracker(&[app(10, BRAVE), app(11, CODE)]),
+            &profiles(),
+            ordinary,
+        );
+        assert!(!b.blocked.is_empty());
+        // Not being able to ask says nothing.
+        assert_eq!(b.overridden(1), Err(Problem::AccessDenied));
+        let set = |rules: Vec<wfp::Contender>| fake.0.borrow_mut().contenders = Ok(rules);
+        set(vec![]);
+        assert_eq!(b.overridden(1), Ok(false));
+        // A callout may or may not permit: not counted.
+        set(vec![contender(Callout, &[])]);
+        assert_eq!(b.overridden(1), Ok(false));
+        // A hard Permit for a program the block leaves alone changes nothing.
+        set(vec![contender(HardPermit, &[WIDGETS])]);
+        assert_eq!(b.overridden(1), Ok(false));
+        // For a blocked program, or for any, it lets through what is blocked.
+        set(vec![contender(HardPermit, &[CODE])]);
+        assert_eq!(b.overridden(1), Ok(true));
+        set(vec![contender(HardPermit, &[])]);
+        assert_eq!(b.overridden(1), Ok(true));
+        // Gone again.
+        set(vec![]);
+        assert_eq!(b.overridden(1), Ok(false));
+        // A released block blocks nothing to override.
+        set(vec![contender(HardPermit, &[])]);
+        b.release(1);
+        assert_eq!(b.overridden(1), Ok(false));
     }
 
     #[test]

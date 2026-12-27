@@ -759,6 +759,10 @@ impl Shared {
                 tracker.as_ref(),
             )
         });
+        let (network, overridden) = match network {
+            Some((shown, overridden)) => (Some(shown), overridden),
+            None => (None, false),
+        };
 
         let mut core = self.lock();
         core.background = throttle_background.then(background::Results::default);
@@ -780,6 +784,11 @@ impl Shared {
             .as_ref()
             .map(|sid| if sid.is_some() { (0, 0, 0) } else { (0, 1, 0) });
         core.network = network;
+        if overridden {
+            core.issues.insert(ServiceIssue::NetworkRulesOverridden);
+        } else {
+            core.issues.remove(&ServiceIssue::NetworkRulesOverridden);
+        }
         // A new session: the last restore is old news.
         core.restore = None;
         core.game = follower.game().map(session_game);
@@ -839,13 +848,13 @@ impl Shared {
         scope: Scope,
         hold_updates: bool,
         tracker: Option<&ProcessTracker>,
-    ) -> (ModuleReport, Option<NetworkStatus>) {
+    ) -> ((ModuleReport, Option<NetworkStatus>), bool) {
         let failed = || ModuleReport::from_counts(ModuleId::NetworkBlocklist, 0, 0, 1);
         let rules = match (self.open_network)() {
             Ok(rules) => rules,
             Err(problem) => {
                 log_warn!("session {session_id}: network: cannot block: {problem}");
-                return (failed(), None);
+                return ((failed(), None), false);
             }
         };
         let mut blocker = Blocker::new(rules, keep, user_session, scope);
@@ -865,12 +874,13 @@ impl Shared {
                 started.elapsed().as_millis()
             );
         }
+        let overridden = overridden(&mut blocker, session_id);
         let shown = (blocker.report(), Some(blocker.status()));
         *lock(&self.network) = Some(NetworkBlock {
             session_id,
             blocker,
         });
-        shown
+        (shown, overridden)
     }
 
     /// One machine-wide change at Start, with its journal mark saved at once.
@@ -936,7 +946,12 @@ impl Shared {
                 return;
             };
             match block.blocker.rules_lost() {
-                Ok(false) => return,
+                Ok(false) => {
+                    let found = overridden(&mut block.blocker, session_id);
+                    drop(network);
+                    self.note_overridden(session_id, found);
+                    return;
+                }
                 Ok(true) => {}
                 Err(problem) => {
                     log_warn!(
@@ -962,8 +977,25 @@ impl Shared {
         }
         let mut core = self.lock();
         if core.follows(session_id) {
+            core.issues.remove(&ServiceIssue::NetworkRulesOverridden);
             core.issues.insert(ServiceIssue::NetworkRulesLost);
             core.network = Some((report, Some(status)));
+            self.publish(&core);
+        }
+    }
+
+    /// Shows or clears that another program's rules override the block.
+    fn note_overridden(&self, session_id: u64, found: bool) {
+        let mut core = self.lock();
+        if !core.follows(session_id) {
+            return;
+        }
+        let changed = if found {
+            core.issues.insert(ServiceIssue::NetworkRulesOverridden)
+        } else {
+            core.issues.remove(&ServiceIssue::NetworkRulesOverridden)
+        };
+        if changed {
             self.publish(&core);
         }
     }
@@ -1210,6 +1242,7 @@ impl Shared {
         core.restore = after_retry(core.restore, restore_report(&summary));
         core.issues.remove(&ServiceIssue::DetectionUnavailable);
         core.issues.remove(&ServiceIssue::NetworkRulesLost);
+        core.issues.remove(&ServiceIssue::NetworkRulesOverridden);
         if only_unrestorable_left(&summary) {
             core.issues.insert(ServiceIssue::UnrestorableChanges);
         } else {
@@ -1902,6 +1935,16 @@ fn sweep_heirs(
 }
 
 /// A tracker filled from a fresh process list, when the session has none.
+/// Whether another program's rules override `blocker`'s block (GO-047).
+/// Not knowing is logged and shown as not overridden: the check is a
+/// warning, and a failed one says nothing either way.
+fn overridden<R: network::Rules>(blocker: &mut Blocker<R>, session_id: u64) -> bool {
+    blocker.overridden(session_id).unwrap_or_else(|problem| {
+        log_warn!("session {session_id}: network: could not read other programs' rules: {problem}");
+        false
+    })
+}
+
 fn snapshot_tracker(session_id: u64) -> Option<ProcessTracker> {
     match sys::snapshot() {
         Ok(snapshot) => {
@@ -2678,6 +2721,9 @@ mod tests {
         leave: bool,
         /// Windows no longer lists any rule, as after its engine restarted.
         gone: bool,
+        /// Another program has a hard Permit for every program, weighed
+        /// before the block.
+        overridden: bool,
     }
 
     struct FakeRules(Arc<Mutex<NetLog>>);
@@ -2716,6 +2762,22 @@ mod tests {
             } else {
                 Release::Released
             }
+        }
+
+        fn contenders(
+            &mut self,
+        ) -> Result<Vec<network_engine::wfp::Contender>, network_engine::session::Problem> {
+            let overridden = lock(&self.0).overridden;
+            Ok(overridden
+                .then(|| network_engine::wfp::Contender {
+                    provider: Some("Other Firewall".into()),
+                    name: "allow all".into(),
+                    layer: network_engine::wfp::Layer::ConnectV4,
+                    kind: network_engine::wfp::ContenderKind::HardPermit,
+                    apps: Vec::new(),
+                })
+                .into_iter()
+                .collect())
         }
     }
 
@@ -2872,6 +2934,41 @@ mod tests {
         s.handle_test(&request(start_blocking(&[])));
         assert_eq!(s.handle_test(&request(keep.clone())), Outcome::Accepted);
         assert_eq!(s.handle_test(&request(keep)), Outcome::NoChange);
+    }
+
+    #[test]
+    fn another_programs_rules_that_override_the_block_are_reported_until_gone() {
+        let (s, log) = shared_with_network();
+        // Only a block with something blocked can be overridden, so one
+        // program is blocked by hand.
+        lock(&log).overridden = true;
+        s.handle_test(&request(start_blocking(&[])));
+        let id = s.lock().machine.session_id().unwrap();
+        let updater = r"\Device\HarddiskVolume3\Tools\updater.exe".to_owned();
+        lock(&s.network)
+            .as_mut()
+            .unwrap()
+            .blocker
+            .block_images(id, std::slice::from_ref(&updater));
+        s.check_network(id);
+        let overridden = || {
+            s.status_tx
+                .borrow()
+                .issues
+                .contains(&ServiceIssue::NetworkRulesOverridden)
+        };
+        assert!(overridden());
+        // Gone when the other program's rule is.
+        lock(&log).overridden = false;
+        s.check_network(id);
+        assert!(!overridden());
+        lock(&log).overridden = true;
+        s.check_network(id);
+        assert!(overridden());
+        // Stop clears it, and the other program's rule is never touched:
+        // the fake has no way to remove it.
+        s.handle_test(&request(Command::StopSession));
+        assert!(!overridden());
     }
 
     #[test]

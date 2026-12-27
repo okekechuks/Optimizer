@@ -13,6 +13,9 @@
 //!   is checked again against the provider key.
 //! - Deleting reads the filter first, inside a transaction, and refuses one
 //!   that is not this product's.
+//! - [`contenders`] reads other programs' rules at the two connect layers,
+//!   to report one that can override this product's block (GO-047). It
+//!   changes and removes nothing.
 //!
 //! No function takes a raw handle or an arbitrary key to enumerate or delete.
 
@@ -30,17 +33,19 @@ use windows::Win32::Foundation::{
     FWP_E_SUBLAYER_NOT_FOUND, HANDLE,
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+    FWP_ACTION_BLOCK, FWP_ACTION_CALLOUT_TERMINATING, FWP_ACTION_CALLOUT_UNKNOWN,
+    FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
     FWP_MATCH_FLAGS_NONE_SET, FWP_UINT16, FWP_UINT32, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
     FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
-    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0,
-    FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
-    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0, FwpmFreeMemory0,
-    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderGetByKey0, FwpmSubLayerAdd0,
-    FwpmSubLayerGetByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+    FWPM_FILTER_FLAGS, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0,
+    FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFilterGetByKey0,
+    FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderGetByKey0,
+    FwpmSubLayerAdd0, FwpmSubLayerGetByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
+    FwpmTransactionCommit0,
 };
 use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_NT};
 use windows::Win32::System::Com::CoCreateGuid;
@@ -626,6 +631,222 @@ fn owned_filters_in(
     }
 }
 
+/// How another program's rule can let through a connection this product's
+/// block refuses (GO-047).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContenderKind {
+    /// A Permit that lower sublayers may not override, as
+    /// `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` makes it. A Block in this
+    /// product's sublayer does not stop the connections it matches.
+    HardPermit,
+    /// A callout that decides at run time. It may return a hard Permit, or
+    /// may never; its rule does not say.
+    Callout,
+}
+
+/// Another program's rule that Windows weighs before this product's and
+/// that can let through a connection this product blocks. Read only: it is
+/// never changed or removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contender {
+    /// The name of the program's WFP provider, if the rule has one.
+    pub provider: Option<String>,
+    pub name: String,
+    pub layer: Layer,
+    pub kind: ContenderKind,
+    /// The programs the rule names, as their app IDs (lower-case native
+    /// paths). Empty if it names none, so it may match any program.
+    pub apps: Vec<String>,
+}
+
+/// Whether a rule of another program can override this product's Block.
+/// Sublayers are weighed from the highest weight down, and a Block in a
+/// lower one stops anything but a hard Permit. Rules in a sublayer of the
+/// same weight are counted, as Windows does not say which comes first.
+fn contender_kind(
+    sublayer_weight: u16,
+    action: FWP_ACTION_TYPE,
+    flags: FWPM_FILTER_FLAGS,
+) -> Option<ContenderKind> {
+    if sublayer_weight < SUBLAYER_WEIGHT {
+        return None;
+    }
+    if action == FWP_ACTION_PERMIT && flags.0 & FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT.0 != 0 {
+        Some(ContenderKind::HardPermit)
+    } else if action == FWP_ACTION_CALLOUT_TERMINATING || action == FWP_ACTION_CALLOUT_UNKNOWN {
+        Some(ContenderKind::Callout)
+    } else {
+        None
+    }
+}
+
+/// Every rule of another program that can override this product's blocks
+/// (GO-047). Reads only: nothing is registered, changed or removed, so it
+/// works with or without a session of this product. Needs administrator
+/// rights, as all WFP listing does.
+pub fn contenders() -> Result<Vec<Contender>, WfpError> {
+    let engine = Engine::connect(0)?;
+    let mut weights = std::collections::HashMap::new();
+    let mut providers = std::collections::HashMap::new();
+    let mut found = Vec::new();
+    for layer in Layer::ALL {
+        contenders_in(
+            engine.handle,
+            layer,
+            &mut weights,
+            &mut providers,
+            &mut found,
+        )?;
+    }
+    Ok(found)
+}
+
+fn contenders_in(
+    engine: HANDLE,
+    layer: Layer,
+    weights: &mut std::collections::HashMap<u128, Option<u16>>,
+    providers: &mut std::collections::HashMap<u128, Option<String>>,
+    found: &mut Vec<Contender>,
+) -> Result<(), WfpError> {
+    // No provider and no conditions: every filter at the layer.
+    let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+        layerKey: layer.key(),
+        enumType: FWP_FILTER_ENUM_OVERLAPPING,
+        actionMask: u32::MAX,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    // SAFETY: the template outlives the call.
+    check("FwpmFilterCreateEnumHandle0", unsafe {
+        FwpmFilterCreateEnumHandle0(engine, Some(&template), &mut handle)
+    })?;
+    let enumeration = FilterEnum { engine, handle };
+
+    loop {
+        let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
+        let mut returned = 0u32;
+        // SAFETY: valid handles and out-pointers; `entries` is freed below.
+        check("FwpmFilterEnum0", unsafe {
+            FwpmFilterEnum0(
+                engine,
+                enumeration.handle,
+                BATCH,
+                &mut entries,
+                &mut returned,
+            )
+        })?;
+        for index in 0..returned as usize {
+            // SAFETY: Windows returned `returned` valid filter pointers.
+            let filter = unsafe { &**entries.add(index) };
+            // SAFETY: the provider key pointer is null or valid.
+            if unsafe { is_ours(filter) } {
+                continue;
+            }
+            let weight = *weights
+                .entry(filter.subLayerKey.to_u128())
+                .or_insert_with(|| sublayer_weight(engine, &filter.subLayerKey));
+            // A sublayer that cannot be read is counted: better a warning
+            // too many than a conflict missed.
+            let weight = weight.unwrap_or(u16::MAX);
+            let Some(kind) = contender_kind(weight, filter.action.r#type, filter.flags) else {
+                continue;
+            };
+            let provider = if filter.providerKey.is_null() {
+                None
+            } else {
+                // SAFETY: not null, and valid while the entries live.
+                let key = unsafe { *filter.providerKey };
+                providers
+                    .entry(key.to_u128())
+                    .or_insert_with(|| provider_name(engine, &key))
+                    .clone()
+            };
+            found.push(Contender {
+                provider,
+                name: read_name(filter.displayData.name),
+                layer,
+                kind,
+                // SAFETY: the filter is valid while the entries live.
+                apps: unsafe { app_ids_in(filter) },
+            });
+        }
+        if !entries.is_null() {
+            free(entries);
+        }
+        if returned < BATCH {
+            return Ok(());
+        }
+    }
+}
+
+/// A sublayer's weight, or `None` if it cannot be read.
+fn sublayer_weight(engine: HANDLE, key: &GUID) -> Option<u16> {
+    let mut sublayer: *mut FWPM_SUBLAYER0 = ptr::null_mut();
+    // SAFETY: valid key and out-pointer; the result is freed below.
+    let code = unsafe { FwpmSubLayerGetByKey0(engine, key, &mut sublayer) };
+    if code != 0 || sublayer.is_null() {
+        return None;
+    }
+    // SAFETY: Windows returned a sublayer, valid until freed.
+    let weight = unsafe { (*sublayer).weight };
+    free(sublayer);
+    Some(weight)
+}
+
+/// A provider's display name, or `None` if it cannot be read.
+fn provider_name(engine: HANDLE, key: &GUID) -> Option<String> {
+    let mut provider: *mut FWPM_PROVIDER0 = ptr::null_mut();
+    // SAFETY: valid key and out-pointer; the result is freed below.
+    let code = unsafe { FwpmProviderGetByKey0(engine, key, &mut provider) };
+    if code != 0 || provider.is_null() {
+        return None;
+    }
+    // SAFETY: Windows returned a provider, valid until freed.
+    let name = read_name(unsafe { (*provider).displayData.name });
+    free(provider);
+    Some(name).filter(|n| !n.is_empty())
+}
+
+/// The app IDs a filter's conditions name, as lower-case paths.
+///
+/// # Safety
+/// `filter` must be as Windows returned it: its condition array and the
+/// blobs it points to valid.
+unsafe fn app_ids_in(filter: &FWPM_FILTER0) -> Vec<String> {
+    if filter.filterCondition.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the caller guarantees the array and its length.
+    let conditions = unsafe {
+        std::slice::from_raw_parts(filter.filterCondition, filter.numFilterConditions as usize)
+    };
+    conditions
+        .iter()
+        .filter(|c| {
+            c.fieldKey == FWPM_CONDITION_ALE_APP_ID
+                && c.matchType == FWP_MATCH_EQUAL
+                && c.conditionValue.r#type == FWP_BYTE_BLOB_TYPE
+        })
+        .filter_map(|c| {
+            // SAFETY: the type says the union holds a blob pointer.
+            let blob = unsafe { c.conditionValue.Anonymous.byteBlob };
+            if blob.is_null() {
+                return None;
+            }
+            // SAFETY: Windows returned the blob with its size.
+            let bytes = unsafe { std::slice::from_raw_parts((*blob).data, (*blob).size as usize) };
+            let wide: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .take_while(|&unit| unit != 0)
+                .collect();
+            Some(String::from_utf16_lossy(&wide).to_lowercase())
+        })
+        .collect()
+}
+
 /// Verifies a committed set against what Windows lists
 /// (OPTIMIZATION_SAFETY §2.3). A failed read-back is a failed set: the caller
 /// gets no keys, so the set must not stay active and `remove` takes it out.
@@ -753,6 +974,9 @@ struct Prepared {
     name: Vec<u16>,
     layer: GUID,
     action: FWP_ACTION_TYPE,
+    /// Always empty in the product; a test sets one to stand in for
+    /// another program's rule.
+    flags: FWPM_FILTER_FLAGS,
     conditions: Vec<FWPM_FILTER_CONDITION0>,
     /// The app IDs the conditions point to, kept alive with them.
     _app_ids: Vec<AppId>,
@@ -808,6 +1032,7 @@ fn prepare(spec: &FilterSpec<'_>) -> Result<Prepared, WfpError> {
         name: wide(spec.name),
         layer: spec.layer.key(),
         action: spec.action.kind(),
+        flags: FWPM_FILTER_FLAGS(0),
         conditions,
         _app_ids: app_ids,
         _native_ids: native_ids,
@@ -843,6 +1068,7 @@ fn add_prepared(
             r#type: prepared.action,
             ..Default::default()
         },
+        flags: prepared.flags,
         ..Default::default()
     };
     // SAFETY: the filter and everything it points to outlive the call.
@@ -935,6 +1161,123 @@ mod tests {
         )
         .expect("adding a foreign filter");
         key
+    }
+
+    #[test]
+    fn only_a_hard_permit_or_a_callout_weighed_first_can_override_a_block() {
+        let hard = FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+        let none = FWPM_FILTER_FLAGS(0);
+        let above = SUBLAYER_WEIGHT + 1;
+        let below = SUBLAYER_WEIGHT - 1;
+        assert_eq!(
+            contender_kind(above, FWP_ACTION_PERMIT, hard),
+            Some(ContenderKind::HardPermit)
+        );
+        // Same weight: Windows does not say which sublayer comes first.
+        assert_eq!(
+            contender_kind(SUBLAYER_WEIGHT, FWP_ACTION_PERMIT, hard),
+            Some(ContenderKind::HardPermit)
+        );
+        // A soft Permit is overridden by the Block.
+        assert_eq!(contender_kind(above, FWP_ACTION_PERMIT, none), None);
+        // A Block only adds to ours.
+        assert_eq!(contender_kind(above, FWP_ACTION_BLOCK, hard), None);
+        for callout in [FWP_ACTION_CALLOUT_TERMINATING, FWP_ACTION_CALLOUT_UNKNOWN] {
+            assert_eq!(
+                contender_kind(above, callout, none),
+                Some(ContenderKind::Callout)
+            );
+            assert_eq!(contender_kind(below, callout, none), None);
+        }
+        // Weighed after ours, even a hard Permit comes too late.
+        assert_eq!(contender_kind(below, FWP_ACTION_PERMIT, hard), None);
+    }
+
+    /// A sublayer of no provider in `engine`'s dynamic session, gone when it
+    /// closes.
+    fn add_test_sublayer(engine: &Engine, weight: u16) -> GUID {
+        let key = new_key().unwrap();
+        let mut name = super::wide("Game Optimizer test sublayer");
+        let sublayer = FWPM_SUBLAYER0 {
+            subLayerKey: key,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(name.as_mut_ptr()),
+                description: PWSTR::null(),
+            },
+            weight,
+            ..Default::default()
+        };
+        // SAFETY: the sublayer and its name outlive the call.
+        check("FwpmSubLayerAdd0", unsafe {
+            FwpmSubLayerAdd0(engine.handle, &sublayer, None)
+        })
+        .unwrap();
+        key
+    }
+
+    #[test]
+    fn another_programs_hard_permit_weighed_first_is_reported() {
+        use std::io::Write;
+        let Some(_one) = start() else { return };
+        let engine = open();
+        let above = add_test_sublayer(&engine, SUBLAYER_WEIGHT + 0x1000);
+        let below = add_test_sublayer(&engine, SUBLAYER_WEIGHT - 0x1000);
+        // A program on a volume that does not exist, so the rules match no
+        // real connection, and only on one port.
+        let program = r"\Device\HarddiskVolume99\go-test\Contender.exe";
+        let conditions = [Condition::NativeApp(program), Condition::RemotePort(9)];
+        for (name, sublayer, flags) in [
+            ("Game Optimizer test contender: hard, first", above, true),
+            ("Game Optimizer test contender: soft, first", above, false),
+            ("Game Optimizer test contender: hard, after", below, true),
+        ] {
+            let mut filter = prepare(&spec(name, &conditions)).unwrap();
+            if flags {
+                filter.flags = FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT;
+            }
+            add_prepared(
+                engine.handle,
+                None,
+                sublayer,
+                new_key().unwrap(),
+                &mut filter,
+            )
+            .expect("adding a test contender");
+        }
+
+        let found = contenders().unwrap();
+        let (tests, others): (Vec<_>, Vec<_>) = found
+            .iter()
+            .partition(|c| c.name.starts_with("Game Optimizer test contender"));
+        assert_eq!(
+            tests,
+            [&Contender {
+                provider: None,
+                name: "Game Optimizer test contender: hard, first".to_owned(),
+                layer: Layer::ConnectV4,
+                kind: ContenderKind::HardPermit,
+                apps: vec![program.to_lowercase()],
+            }]
+        );
+        // What this PC has, for the record. Not `eprintln!`, which the test
+        // harness hides.
+        let mut err = std::io::stderr();
+        let _ = writeln!(
+            err,
+            "other programs' rules that can override: {}",
+            others.len()
+        );
+        for c in others {
+            let _ = writeln!(
+                err,
+                "  {:?} {:?} {:?} {:?} apps {}",
+                c.layer,
+                c.kind,
+                c.provider,
+                c.name,
+                c.apps.len()
+            );
+        }
     }
 
     fn exists(engine: &Engine, key: GUID) -> bool {
