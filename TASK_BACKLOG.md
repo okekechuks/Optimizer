@@ -252,6 +252,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
   - **IPv6 to a remote host: still not shown.** The elevated test ran and skipped itself, as this PC had no IPv6 route. It needs a network with IPv6.
   - **Short paths:** in the current source, a program started through a short 8.3 path is named by its long names (unit tested, not installed). An elevated test, `a_program_started_by_its_short_path_is_blocked`, records whether Windows would have missed the short-named rule. It returns early without administrator rights and ran on CI: a rule with the short names did not block the program, and the long-named one did. So the fault was real and is fixed.
   - Network shares, junctions and replaced programs are still not covered.
+- **27 December 2026:** not done. The four IPv6 tests ran as administrator on the current source. A rule naming one test program blocked it over IPv4 and IPv6 loopback, by its path and by its device path, while a copy at another path stayed online. The rule that spares loopback blocked a connection to 192.0.2.1. The remote IPv6 test skipped again: this PC still has no IPv6 route. So the product's rule, which spares loopback, is still not shown over IPv6. That needs a network with IPv6.
 - Build/test application-specific rules using supported identity data.
 - **Acceptance:** correct process identity is matched for IPv4/IPv6 connection scenarios in the supported matrix.
 
