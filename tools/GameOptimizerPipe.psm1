@@ -40,7 +40,7 @@ function Read-Frame($pipe, [datetime]$deadline) {
   Invoke-GoService @{ start_session = @{ throttle_background = $true; ... } }
 #>
 function Invoke-GoService {
-  param($Command, [int]$TimeoutMs = 15000, [int]$ProtocolVersion = 11)
+  param($Command, [int]$TimeoutMs = 15000, [int]$ProtocolVersion = 12)
   $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'GameOptimizer.Service.v1',
     [System.IO.Pipes.PipeDirection]::InOut, [System.IO.Pipes.PipeOptions]::Asynchronous)
   try {

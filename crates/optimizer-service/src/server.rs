@@ -34,7 +34,7 @@ use process_engine::{AudioSessions, AudioState, Context, Foreground};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{mpsc, oneshot, watch};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Pipes::GetNamedPipeClientSessionId;
+use windows::Win32::System::Pipes::{GetNamedPipeClientProcessId, GetNamedPipeClientSessionId};
 
 use crate::background;
 use crate::data_dir;
@@ -316,6 +316,9 @@ struct Client {
     /// The client's Windows session, read from the pipe by the kernel.
     /// `None` if it could not be read.
     session_id: Option<u32>,
+    /// The client's process ID, read from the pipe by the kernel. `None` if
+    /// it could not be read.
+    pid: Option<u32>,
 }
 
 /// Locks a mutex even if a panic poisoned it: a panic while holding a lock
@@ -499,7 +502,7 @@ impl Shared {
                     disks: *keep_disks_spinning,
                     // The preference is the user's own, in their hive.
                     gpu: gpu_high_performance
-                        .then(|| client.session_id.and_then(gpu_pref::user_of_session)),
+                        .then(|| client.pid.and_then(gpu_pref::user_of_process)),
                 };
                 let network = if *block_network {
                     match network_request(client, keep_online) {
@@ -2106,6 +2109,7 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
                         let client = Client {
                             id: next_client_id,
                             session_id: client_session(&pipe),
+                            pid: client_pid(&pipe),
                         };
                         next_client_id += 1;
                         tokio::spawn(handle_client(pipe, client, shared.clone(), shutdown.clone()));
@@ -2147,6 +2151,16 @@ async fn serve(config: Config, mut shutdown: watch::Receiver<bool>) -> io::Resul
         }
     }
     Ok(())
+}
+
+/// The process at the other end of the pipe.
+fn client_pid(pipe: &NamedPipeServer) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let mut pid = 0u32;
+    // SAFETY: a valid, connected pipe handle; writes one u32.
+    unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut pid) }
+        .ok()
+        .map(|()| pid)
 }
 
 /// The Windows session of the process at the other end of the pipe.
@@ -2284,6 +2298,7 @@ mod tests {
     const CLIENT: Client = Client {
         id: 1,
         session_id: Some(1),
+        pid: None,
     };
 
     impl Shared {
@@ -2308,6 +2323,7 @@ mod tests {
         let unknown = Client {
             id: 2,
             session_id: None,
+            pid: None,
         };
         assert_eq!(s.handle(&request(report), unknown), Outcome::NoChange);
         s.client_gone(unknown);
@@ -2835,6 +2851,7 @@ mod tests {
         let unknown = Client {
             id: 2,
             session_id: None,
+            pid: None,
         };
         assert!(matches!(
             s.handle(&request(start_blocking(&[])), unknown),
@@ -2902,7 +2919,11 @@ mod tests {
             .into_iter()
             .find(|p| p.key.pid == std::process::id())
             .and_then(|p| p.session_id);
-        Client { id: 1, session_id }
+        Client {
+            id: 1,
+            session_id,
+            pid: Some(std::process::id()),
+        }
     }
 
     #[test]

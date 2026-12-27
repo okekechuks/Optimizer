@@ -9,7 +9,9 @@
 //! hold other settings of that page, such as Auto HDR; those are kept.
 //!
 //! The session sets it for the followed game's own program files, in the
-//! hive of the user who pressed Start. A game reads it when it creates its
+//! hive of the user who pressed Start, read from the token of the app that
+//! sent Start (the service holds no privilege to ask Windows for a session's
+//! user token). A game reads it when it creates its
 //! graphics device, so a game already running when it is set uses it from
 //! its next start. The value as it was goes into the journal first, and
 //! `OperationRestorer` puts it back after Stop, a crash or a restart, only
@@ -21,8 +23,10 @@ use optimizer_core::protocol::ModuleId;
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
-use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
+use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::core::PWSTR;
 use winreg::RegKey;
 use winreg::enums::{HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE};
@@ -176,17 +180,20 @@ where
     }
 }
 
-/// The SID of the user signed in to Windows session `session`, as text.
-pub fn user_of_session(session: u32) -> Option<String> {
-    let mut token = HANDLE::default();
-    // SAFETY: one out-handle, closed below. Needs the service's rights.
-    unsafe { WTSQueryUserToken(session, &mut token) }.ok()?;
-    let sid = sid_of(token);
-    // SAFETY: the token was opened above.
+/// The SID of the user running process `pid`, as text: the app that sent
+/// Start, while it is connected. Reads its token only, with query rights.
+pub fn user_of_process(pid: u32) -> Option<String> {
+    // SAFETY: handles opened here are closed here.
     unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        let _ = CloseHandle(process);
+        opened.ok()?;
+        let sid = sid_of(token);
         let _ = CloseHandle(token);
+        sid
     }
-    sid
 }
 
 fn sid_of(token: HANDLE) -> Option<String> {
@@ -363,6 +370,13 @@ mod tests {
             windir.to_lowercase()
         );
         assert_eq!(dos_path(r"\Device\NoSuchDevice\x.exe"), None);
+    }
+
+    #[test]
+    fn this_processs_user_is_read_from_its_token() {
+        let sid = user_of_process(std::process::id()).unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+        assert_eq!(user_of_process(0), None);
     }
 
     #[test]
