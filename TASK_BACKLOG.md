@@ -316,6 +316,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **25 December 2026:** not done. Both outcomes were taken on the review's recommendations, and the owner has not confirmed them: Nagle no-go, and adapter power a conditional go that is not wired. In source, the Nagle switch is removed, and the adapter switch is renamed "Wi-Fi max performance while plugged in" and marked "Not available in this version". Neither is tested or seen on screen yet. No code path is enabled. No latency or throughput was measured. Wiring waits for a live link check and a benchmark on a PC where the value is not already 0.
 - **25 December 2026, later:** not done. Headless UI tests now cover the removed Nagle switch and the locked Wi-Fi switch, and the installed app of build d6e5b47 shows both so. What is left is the owner's confirmation of the two outcomes.
 - **27 December 2026:** the owner asked for every disabled switch to be re-enabled and to work; Nagle and Wi-Fi power switches built and turned on (ADR-026, ADR-040, ADR-042). Unit tests pass with temporary plans and test keys. Applied and put back live on build 7d18d17 with a stand-in game (ADR-042); no effect on a real game is measured.
+- **Done (27 December 2026).** The owner's request to re-enable the switches is the go for both, against the review's Nagle no-go. The decision and its limits are in ADR-042. Limits: the Nagle values may only be read after an adapter restart, which the product never does; the Wi-Fi value is already at maximum on this PC; no latency or throughput gain is measured.
 
 ## M5 — Monitoring and hardware
 
@@ -373,6 +374,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **Review written (25 December 2026):** ADR-040 now covers the Windows graphics preference, NVAPI and ADL, with mechanism, scope, restore path, licences, packaging and what was not verified. It comes from reading published pages only; nothing was run. Its recommendations are not confirmed by the owner.
 - **25 December 2026, later:** not marked done. The GPU preference switch reads "Not available in this version" on the installed app of build d6e5b47 and in a headless test. The owner's confirmation is still open.
 - **27 December 2026:** the owner asked for every disabled switch to be re-enabled and to work; GPU preference switch built and turned on (ADR-026, ADR-040, ADR-042). Unit tests pass with temporary plans and test keys. Applied and put back live on build 7d18d17 with a stand-in game (ADR-042); no effect on a real game is measured.
+- **Done (27 December 2026).** The decision: the Windows per-game GPU preference is in v1, by the owner's request; no vendor API (NVAPI, ADL) is used, as ADR-040 recommends. A source scan now fails on any GPU vendor library or clock or voltage name in the product code, the manifests or the lock file.
 
 ## M6 — UI integration and polish
 
@@ -471,9 +473,11 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
   - 25 December 2026: not passed in full. The block list is partly shown: unit tests, and one lobby run of the older build. The code that builds the real filters has no test, and no match was tried. Strict mode is not built; that rests on reading the code.
   - 25 December 2026, later: not passed in full. The code that builds the real filters now has tests (one needs administrator rights and runs on CI), Start and the follow task are tested with fake rules, and a test holds the service's block rules to naming a program. Live on build d6e5b47, with no game: a full block was gone after Stop and after a killed service, and a blocked UDP program got no reply over IPv4. No match has been tried, IPv6 to a remote host is not shown, and a new program is online until it is seen (GO-044).
   - 26 December 2026: not passed in full. A full Fortnite match ran with the block on, with no lag or disconnects reported (GO-044). Blocking IPv6 to a remote host is still not shown (GO-043).
+  - 27 December 2026: not passed in full. GO-049 is done. Open: GO-043 (IPv6 to a remote host, needs a network with IPv6) and GO-047 (other firewalls).
 - **M5:** telemetry is honest about unsupported sensors and has measured overhead.
   - 25 December 2026: not passed in full. Honesty about sensors is partly shown: "CPU temp" is not proven to be the CPU. Overhead was measured on an older build only.
   - 25 December 2026, later: not passed in full. "CPU temp" is still not proven to be the CPU. Overhead was measured on build d6e5b47: CPU was small, and the app's working set with its window open was 39.9 MB against the 30 MB budget (GO-056).
+  - 27 December 2026: not passed in full. GO-057 is done. Open: GO-052 (whether "CPU temp" is the CPU) and GO-056 (memory with the window open).
 - **M6:** approved UI controls map to service-reported state.
 - **M7:** compatibility, performance, recovery, signing, and release checks pass.
 

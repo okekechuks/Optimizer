@@ -1,8 +1,9 @@
-//! Reads the workspace's product code to hold two promises that no test of
-//! behaviour can: nothing ends or suspends a process (GO-035), and no Windows
-//! service is stopped or disabled outside the installer (GO-039, D7). A new
-//! use of one of the names below fails here, so it gets a review before it
-//! ships.
+//! Reads the workspace's product code to hold three promises that no test of
+//! behaviour can: nothing ends or suspends a process (GO-035), no Windows
+//! service is stopped or disabled outside the installer (GO-039, D7), and no
+//! GPU vendor library or clock or voltage control is used (GO-057, ADR-040).
+//! A new use of one of the names below fails here, so it gets a review before
+//! it ships.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,35 @@ const INSTALLER_ONLY: &[&str] = &[
 
 const INSTALLER: &str = "optimizer-service/src/install.rs";
 
+/// GPU vendor libraries and clock or voltage controls, lower case, as they
+/// are matched against a lower-cased line or manifest. ADR-040 keeps them
+/// out of v1, and overclocking out of the product.
+const GPU_VENDOR: &[&str] = &[
+    "nvapi",
+    "nvml",
+    "atiadl",
+    "adl2_",
+    "adlx",
+    "overdrive",
+    "igcl",
+    "ctlsetfreq",
+    "overclock",
+    "voltage",
+];
+
+/// Every GPU vendor or clock name in `text`, one line at a time.
+fn gpu_vendor_uses(file: &str, text: &str) -> Vec<String> {
+    text.lines()
+        .flat_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            GPU_VENDOR
+                .iter()
+                .filter(move |name| lower.contains(**name))
+                .map(move |name| format!("{file}: {name}: {}", line.trim()))
+        })
+        .collect()
+}
+
 /// Every forbidden use in `code`, the product code of `file`.
 fn violations(file: &str, code: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -83,6 +113,7 @@ fn violations(file: &str, code: &str) -> Vec<String> {
             flag("the services' registry keys, not to read");
         }
     }
+    found.extend(gpu_vendor_uses(file, code));
     found
 }
 
@@ -233,6 +264,36 @@ fn product_code_ends_nothing_and_leaves_services_alone() {
         .flat_map(|(name, code)| violations(name, code))
         .collect();
     assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn no_crate_depends_on_a_gpu_vendor_library() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut read = 0;
+    let mut found = Vec::new();
+    // The lock file names every crate pulled in, not only the direct ones.
+    let root = crates.parent().unwrap();
+    let mut manifests = vec![root.join("Cargo.toml"), root.join("Cargo.lock")];
+    for entry in fs::read_dir(crates).unwrap() {
+        manifests.push(entry.unwrap().path().join("Cargo.toml"));
+    }
+    for manifest in manifests {
+        if let Ok(text) = fs::read_to_string(&manifest) {
+            read += 1;
+            found.extend(gpu_vendor_uses(&manifest.to_string_lossy(), &text));
+        }
+    }
+    assert!(read >= 8, "{read} manifests read");
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_gpu_vendor_library_or_clock_control_is_flagged() {
+    let code = "let lib = LoadLibraryW(w!(\"nvapi64.dll\"));\nADL2_Overdrive8_Setting_Set(ctx);\nlet plan = power::Scheme::active();\n";
+    let found = violations("some/src/gpu.rs", code);
+    assert_eq!(found.len(), 3, "{found:#?}");
+    assert!(found[0].contains("nvapi"), "{found:#?}");
+    assert!(found.iter().all(|f| !f.contains("Scheme")), "{found:#?}");
 }
 
 #[test]
