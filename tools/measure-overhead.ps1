@@ -38,7 +38,7 @@ param(
   [switch]$RunSession,
   [string]$AppPath = "$env:LOCALAPPDATA\cargo-target\booster\release\game-optimizer.exe",
   [string]$OutDir = (Join-Path $env:TEMP 'game-optimizer-overhead'),
-  [int]$ProtocolVersion = 11
+  [int]$ProtocolVersion = 12
 )
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'GameOptimizerPipe.psm1') -Force
@@ -155,7 +155,7 @@ Measure-Phase 'B idle, window hidden' $app.Id
 
 if ($RunSession) {
   "Update pause before: $(Get-UpdatePause)"
-  $start = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true } } -TimeoutMs 20000 -ProtocolVersion $ProtocolVersion
+  $start = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true; disable_nagle = $false; wifi_max_performance = $false; gpu_high_performance = $false; keep_disks_spinning = $false } } -TimeoutMs 20000 -ProtocolVersion $ProtocolVersion
   "Start: $($start.response | ConvertTo-Json -Compress)"
   try {
     # Inside the try, so a session that is slow to start is still stopped.
