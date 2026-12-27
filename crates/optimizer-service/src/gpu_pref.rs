@@ -159,7 +159,9 @@ pub fn apply(journal: &mut Journal, session_id: u64, sid: &str, path: &str) -> A
         path: path.to_owned(),
     };
     let outcome = apply_with(journal, session_id, &GpuPreference, &target);
-    log_info!("gpu preference: {path}: {outcome:?}");
+    // The file name only: the path can hold the user's account name.
+    let file = path.rsplit('\\').next().unwrap_or_default();
+    log_info!("gpu preference: {file}: {outcome:?}");
     outcome
 }
 

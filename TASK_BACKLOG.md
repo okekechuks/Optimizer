@@ -42,44 +42,53 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-010 — Create Cargo workspace and crate boundaries
 - Create only the crates needed for the first vertical slice.
 - **Acceptance:** workspace builds on the selected Windows target; dependency direction is documented.
+- **Done (27 December 2026, review).** The workspace builds and tests on Windows 11 x64 (and on CI, windows-2025). The dependency direction is now written in ARCHITECTURE §3, and a source scan test fails on any workspace dependency it does not allow.
 
 ### GO-011 — Implement structured logging
 - Add bounded structured logs with session/operation correlation.
 - **Acceptance:** logs record errors and state transitions without high idle I/O or unnecessary personal data.
+- **Done (27 December 2026, review).** The service log is capped at 1 MB with one older file kept, lines carry the session id, Start, Stop and state changes are logged, and the idle service wrote nothing for 11 minutes after install. Three lines that could print a full path, and so the account name, now print the file name only (GPU preference, a failed block, another program's rule).
 
 ### GO-012 — Implement versioned configuration schema
 - Add defaults, validation, schema version, and migrations.
 - **Acceptance:** invalid settings are rejected safely; old schema migration is tested.
+- **Done (27 December 2026, review).** UI settings and the game list carry a schema version and are validated; an invalid file or an unknown version falls back to defaults (UI) or is refused and left untouched (game list), with tests. Only schema 1 exists, so the one migration tested is a file from before the keep-online list. Limit: an invalid UI settings file resets every UI setting, the keep-online list included.
 
 ### GO-013 — Build UI window shell
 - **Status:** Preview built (`crates/optimizer-ui`). All custom controls are keyboard-focusable, with a visible focus ring.
 - Implement main window, layout containers, controls, and theme plumbing.
 - **Acceptance:** UI opens, resizes as designed, and does not use Electron/WebView runtime.
+- **Done (27 December 2026, review).** The window is the fixed 760 × 480 of the approved design (UI_SPEC §1), built with Slint's software renderer: no Electron or WebView in the dependencies. Opened on every installed build.
 
 ### GO-014 — Implement notification-area icon and menu
 - **Status:** Implemented. Hide on X, single instance and zero CPU while hidden verified. Exit restores a preview session before quitting. Windows shutdown/sign-out behaviour is not yet tested, and final tray icon art is pending.
 - X hides the main window; tray Open restores it; tray Exit invokes deliberate shutdown.
 - **Acceptance:** repeated hide/restore works; tray icon is cleaned up on exit; hiding does not stop the service.
+- **Done (27 December 2026, review).** Hide on X and tray Open are verified, hiding leaves the service alone, and the tray icon is removed when the app ends, as it is dropped when `main` returns. Not tested: Windows sign-out and shutdown with the app open. The icon art is still a placeholder.
 
 ### GO-015 — Implement Windows Service skeleton
 - **Status:** Implemented (`crates/optimizer-service`, ADR-015): `install`, `uninstall` and `run` commands, plus SCM Stop and Pre-shutdown handling. Verified on 8 December 2026 under the real SCM: install, config (LocalSystem, only `SeChangeNotifyPrivilege`, service SID, delayed auto-start, crash restart), and Stop with an active session restoring it in about 0.3 s. Crash test passed: force-killing the service during an active session made the SCM restart it after about 6 s (event log: "terminated unexpectedly... Restart the service"), and it came back Idle. The service accepts Pre-shutdown with a 30 s timeout configured. Note: with no recovery journal yet (GO-030) the killed session is simply dropped; that is harmless today because no modules change the system. Not yet tested: a real Windows restart with an active session, and upgrade over a running install.
 - Add install/start/stop handling and service status reporting.
 - **Acceptance:** service starts/stops correctly and handles SCM shutdown callbacks.
+- **Done (27 December 2026, review).** Install, start, stop, Pre-shutdown and crash restart were verified under the real SCM (above), and the recovery matrix (ADR-045) ran on later builds.
 
 ### GO-016 — Implement secure Named Pipe IPC
 - **Status:** Implemented. Restrictive ACL, remote clients rejected, first-instance check, versioned typed messages (`optimizer-core::protocol`), 64 KiB frame limit and request IDs. Verified against the installed service: a standard user can read/write the pipe but cannot create a competing instance (access denied), and the release UI accepts the real service's process. With the service stopped and a fake pipe server reporting an ACTIVE session, the release UI showed Offline; this was not confirmed against a control case proving the fake server was accepting connections, so treat it as likely rather than proven.
 - Add ACLs, typed messages, protocol versioning, bounded frames, request IDs, and validation.
 - **Acceptance:** authorised UI can connect; unauthorised clients and malformed commands are rejected.
+- **Done (27 December 2026, review).** Pipe ACL, remote clients refused, frame limit, unknown commands, extra fields, a garbage body and a wrong protocol version refused, each with a test. The note above about the fake server stays a likely, not a proven, result.
 
 ### GO-017 — Implement service/UI reconnect and health state
 - **Status:** Implemented. The UI shows Offline with controls disabled, reconnects with backoff (up to 10 s), and shows only service-reported state. Tested: UI killed and restarted mid-session, and service stopped.
 - Handle service unavailable, restart, and UI reconnection.
 - **Acceptance:** UI reports disconnected/reconnected states and does not falsely display successful operations.
+- **Done (27 December 2026, review).** As above; the UI shows Offline and only what the service reports.
 
 ### GO-018 — Implement optimisation session state machine
 - **Status:** Implemented in `optimizer-core::session` and owned by the service. Duplicate Start and Stop are tested. No modules are applied yet.
 - Add Idle, Preparing, Active, Restoring, and Attention Required states.
 - **Acceptance:** duplicate Start/Restore requests are safe and state transitions are unit-tested.
+- **Done (27 December 2026, review).** Duplicate Start and Stop are safe and the transitions are unit tested. The note above that no modules are applied is out of date: the modules came with M3 to M5.
 
 ## M2 — Game and process awareness
 
@@ -87,16 +96,19 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 - **Status:** Implemented (`game-detection::sys::ProcessTrace`, ADR-016). Tested elevated: start and stop events carry (PID, creation time, parent, session, NT image path). Events arrive 1.0 to 2.7 s after the process starts or exits. A session left by a killed run is replaced. An external `logman stop` is reported as the trace ending. Without admin it fails cleanly with access denied and leaves no session. Also works in the installed service with only SeChangeNotifyPrivilege. There a listed game was seen about 2.9 s after it started, and its exit about 1.8 s after it ended. Tracing runs only during a session (ADR-017).
 - Subscribe to process start/stop events and handle session shutdown.
 - **Acceptance:** events include a validated process identity; ETW failure is reported cleanly.
+- **Done (27 December 2026, review).** As above. Limit seen live (26 December): Windows can refuse the trace at Start (access denied), and the session then reports that it cannot follow its game.
 
 ### GO-021 — Implement process snapshot/resynchronisation
 - **Status:** Implemented (`sys::snapshot`, `ProcessTracker::reconcile`). Resync triggers: RT_LostEvent records, and the session's lost counters polled every 5 s. Tested elevated: 287 processes tracked, all with readable creation times. ETW creation time equals `GetProcessTimes`, so snapshot entries match later stop events. Real event loss has not been forced in a test.
 - Enumerate existing processes at service startup and after ETW event loss.
 - **Acceptance:** tracking state reconciles with the current process list.
+- **Done (27 December 2026, review).** Reconcile against a snapshot is tested elevated. Real event loss has not been forced.
 
 ### GO-022 — Implement process identity and PID-reuse protection
 - **Status:** Implemented (`identity`, `tracker`). Unit tests: a stale stop is ignored, a reused PID reports the old process stopped and the new one started, an old key never resolves to the new process, and a reused parent PID is not a parent.
 - Track PID together with creation identity/time and executable identity.
 - **Acceptance:** a reused PID cannot inherit the previous process's optimisation state.
+- **Done (27 December 2026, review).** As above.
 
 ### GO-023 — Implement game profile model
 - **Status:** Implemented.
@@ -106,11 +118,13 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
   - Not yet: editing dependencies and renaming games in the UI.
 - Store game executable identity and optional launcher/anti-cheat/dependency associations.
 - **Acceptance:** profiles are versioned and validated; unknown dependencies are not automatically trusted.
+- **Done (27 December 2026, review).** The game list is versioned and validated. A launcher or anti-cheat is trusted only by the built-in lists or as a child of a known launcher (ADR-046), never because a profile names it. Not built: editing dependencies and renaming in the UI.
 
 ### GO-024 — Add foreground game context
 - **Status:** Implemented (ADR-018). The UI reports the foreground process through an event hook during sessions. The service checks it against its process list and the UI's Windows session, uses it to choose between several running games, and marks whether the followed game is in the foreground. It never ends a session. Tested on the installed service with the release UI on a real desktop.
 - Use foreground window/process information as a supporting detection signal.
 - **Acceptance:** foreground context does not replace ETW lifecycle tracking and handles access failures.
+- **Done (27 December 2026, review).** As above; the foreground only picks between running games and marks the followed one, and a report the service cannot match to its process list or to the app's Windows session is ignored (tested in the service and the follower).
 
 ### GO-025 — Implement manual Start Optimisation request flow
 - **Status:**
@@ -120,6 +134,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
   - With several listed games running, the session follows the one brought to the foreground (GO-024, ADR-018).
 - Connect home-page button to service session creation.
 - **Acceptance:** user action produces service-confirmed Preparing/Active/Failure states.
+- **Done (27 December 2026, review).** As above; Start shows the service's Preparing, Active or failure, never its own.
 
 ## M3 — Recovery and safe resource controls
 
@@ -383,31 +398,37 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - Wire CPU/GPU/RAM telemetry and sensor availability.
 - **Acceptance:** loading, unavailable, stale and error states are readable.
 - **Status:** Met in code and unit tests (18 December 2026); not yet looked at on screen. The 13 December review found six gaps; five are fixed. Loading shows "Measuring…". Unavailable shows "N/A" with "Not supported" (CPU temperature, ADR-040) or "No sensor" (a GPU with no temperature sensor). Error shows "Could not read" (CPU, RAM, GPU counter or GPU sensor) or "GPU unavailable" (DXGI failed), which no longer reads as "No GPU found". Stale is new: when a read fails, the last real figure stays for 6 seconds, dimmed, with "Last read Ns ago", then the tile shows the error. A gap of more than 5 seconds in sampling (a hidden window or a blocked UI) starts every rate over, so the first figure after Show no longer averages the hidden time. Seven new tests cover the GPU reasons, the sensor difference, the RAM failure, the CPU measuring, reading and failing steps, the stale timing and the gap reset. Clippy is clean and the workspace tests pass. Left as is on purpose: a missing GPU counter instance in an otherwise non-empty counter set still counts as 0% and Idle (rare, the stale-LUID case). Still to do: look at the stale dimming and the new texts on screen, and compare the GPU tile with Task Manager under load. The CPU temperature stays N/A; the owner wants it shown (see GO-052). **25 December 2026:** that is out of date. Since 19 December the CPU tile shows the thermal zone reading as "CPU temp" (GO-052), and no tile says "Not supported" now. A PC without that zone reads "No sensor" in source (unit tested, not yet seen on screen or tried on such a PC). **25 December 2026, later:** a headless UI test shows "No sensor" and a stale figure on the cards. Neither has been seen on a real screen.
+- **Done (27 December 2026, review).** The loading, unavailable, stale and error texts have unit tests and a headless window test ("No sensor", stale figures); the cards with live figures were seen on the installed builds. The stale dimming has not been looked at on a real screen.
 
 ### GO-061 — Implement category side navigation
 - Add Network, Background Processes, and Hardware pages/sections.
 - **Acceptance:** navigation is keyboard accessible and consistent with approved mock-up.
 - **Status:** Built as the approved draft lays it out (ADR-010, UI_SPEC §2.2): three category cards in the right rail, one open at a time, each opening its switches below it. Each card is a `Pressable`, so it can be reached with Tab and opened with Space or Enter, with a focus ring. Checked on 19 December 2026 through Windows UI Automation on the running app, with no clicks or key presses: every card and switch is listed with its name and type, opening each card through its accessible action shows its switches, and the locked switches report off and disabled. Fixed: the cards now tell a screen reader whether they are open (`accessible-expandable`, which Slint needs before it reports the expanded state), and the power plan switch no longer pushes its switch onto the card border ("(plugged in)" moved to a second line, "Only while plugged in"). Not yet tested: the Tab order and Space/Enter by keyboard, which need key presses in the owner's window; the expanded state on screen after the next rebuild.
+- **Done (27 December 2026, review).** Built as the approved draft lays it out. A headless test now drives it by keyboard alone: Tab reaches each card, Enter or Space opens it and the card reports itself expanded, and Space and Enter turn a switch on and off.
 
 ### GO-062 — Implement theme selector
 - **Status:** Implemented. Light/Dark/System are persisted to `%APPDATA%`. System mode re-reads the Windows setting each time the window is shown.
 - Add approved theme options and persistence.
 - **Acceptance:** theme applies without restarting service.
+- **Done (27 December 2026, review).** As above; the theme is the app's own and needs no service restart.
 
 ### GO-063 — Implement launch-on-startup checkbox
 - **Status:** Implemented using the per-user Run key with `--minimized`. Registry errors are shown under the checkbox.
 - Register/remove UI startup entry for current user.
 - **Acceptance:** setting accurately reflects Windows registration; startup does not begin optimisation.
+- **Done (27 December 2026, review).** As above. Starting with `--minimized` only shows the tray: Start is sent only by the button.
 
 ### GO-064 — Implement tray startup behaviour
 - **Status:** Implemented. `--minimized` starts in the tray, and a named mutex prevents duplicate instances. A second launch signals the running instance to show and focus its window, then exits.
 - Start visible or silently in tray according to recorded decision.
 - **Acceptance:** repeated login/start does not create duplicate UI instances.
+- **Done (27 December 2026, review).** As above.
 
 ### GO-065 — Implement user-facing optimisation report
 - Show applied, skipped, failed, and restored operations.
 - **Acceptance:** user can distinguish full success from partial success.
 - **Status:** Mostly met in code and unit tests (18 December 2026, ADR-043, protocol version 10), and run live against the installed service on 19 December 2026: one start and stop, the status carried `restore` and the app's text code rendered it correctly from the service's own frames. Not yet seen on screen. Fixed from the 13 December review: a per-session verdict (full, partial, failed) from the modules, shown in the title, the status pill and the card border, so a partial start is no longer green; counts for what was left alone (background apps, programs kept online) and for what failed, each failure saying the change was left as it was; Windows Update "left as it is" is no longer silent; the "nothing needed changing" opener is used only when nothing failed; and a restore report on the status, so that after Stop the app says how many changes were put back, how many were left because their setting had moved, and after a failed Stop how many are still to do. Tests: 5 in the UI, 3 in the service, 1 in the protocol. Not done: a per-module list. The text stays one compact paragraph because the home card is a fixed 220 px, so a list needs its own place on the screen and the owner's call. `ModuleOutcome::Restored` is still never produced. The network line cannot say that the cut programs are updaters, because the status does not carry the block's scope; that needs a new field and protocol version 11. Still to do: look at the three states on screen, and run a session with a game to read the verdict and counts with the background throttle actually acting.
+- **Done (27 December 2026, review).** The per-session verdict (full, partial, failed) shows in the title, the pill and the card border, so full and partial success are told apart; tests in the UI, service and protocol, and live on the installed service. Not built: a per-module list.
 
 ## M7 — Verification and release
 
@@ -464,7 +485,9 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 ## Milestone exit gates
 
 - **M1:** UI can hide/restore from tray; service starts; secured IPC and session states work.
+  - 27 December 2026: passed. All nine tasks done on review (GO-010 to GO-018).
 - **M2:** game/process context is reliable enough for user-triggered sessions.
+  - 27 December 2026: passed, with the limit that Windows can refuse the process trace at Start (seen once, with Apex Legends); the session then says it cannot follow its game. All six tasks done on review (GO-020 to GO-025).
 - **M3:** reversible operation framework and crash recovery pass before broad system changes are added.
   - 25 December 2026: not passed in full. The framework is shown by tests. Crash recovery is partly shown: through the service's own list of restorers only process changes are proven by test, the new startup sweep has not run live, and a Windows restart during a session is not tried.
   - 25 December 2026, later: not passed in full. Tests now show that each of the four journaled changes has one restorer in the service's own list, that the service puts a power plan back at Stop and when it starts, and that the Windows Update pause is put back (against a test registry key). The startup sweep ran live on build d6e5b47. Only a Windows restart or shutdown during a session is not tried.
@@ -480,6 +503,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
   - 25 December 2026, later: not passed in full. "CPU temp" is still not proven to be the CPU. Overhead was measured on build d6e5b47: CPU was small, and the app's working set with its window open was 39.9 MB against the 30 MB budget (GO-056).
   - 27 December 2026: not passed in full. GO-057 is done. Open: GO-052 (whether "CPU temp" is the CPU) and GO-056 (memory with the window open).
 - **M6:** approved UI controls map to service-reported state.
+  - 27 December 2026: passed. All six tasks done on review (GO-060 to GO-065); limits are in each task.
 - **M7:** compatibility, performance, recovery, signing, and release checks pass.
 
 ## Later features (not scheduled)

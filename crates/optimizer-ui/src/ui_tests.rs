@@ -196,6 +196,43 @@ fn the_home_screen_has_exactly_these_switches() {
     }
 }
 
+/// GO-061: the category cards and their switches work from the keyboard
+/// alone. Tab reaches each card, Enter or Space opens it, and Space or Enter
+/// turns a switch on and off.
+#[test]
+fn the_cards_and_switches_work_from_the_keyboard() {
+    let ui = main_window();
+    for (category, card, key) in [
+        (1, "Background Processes", Key::Return.into()),
+        (2, "Hardware Optimisation", SharedString::from(" ")),
+        (0, "Network Optimisation", Key::Return.into()),
+    ] {
+        let item = control(&ui, AccessibleRole::Button, card);
+        assert_eq!(property(&item, AccessibleStringProperty::Expanded), "false");
+        tab_to(&ui, &item);
+        press(&ui, key);
+        assert_eq!(ui.get_selected_category(), category, "{card}");
+        let item = control(&ui, AccessibleRole::Button, card);
+        assert_eq!(
+            property(&item, AccessibleStringProperty::Expanded),
+            "true",
+            "{card}"
+        );
+    }
+    let title = "Disable Nagle packet delay";
+    let checked = |ui: &MainWindow| {
+        property(
+            &control(ui, AccessibleRole::Checkbox, title),
+            AccessibleStringProperty::Checked,
+        )
+    };
+    tab_to(&ui, &control(&ui, AccessibleRole::Checkbox, title));
+    press(&ui, " ");
+    assert_eq!(checked(&ui), "true");
+    press(&ui, Key::Return);
+    assert_eq!(checked(&ui), "false");
+}
+
 /// ADR-026, ADR-040, ADR-042: each re-enabled switch turns on with a click
 /// and Start carries it to the service.
 #[test]

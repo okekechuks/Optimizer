@@ -57,6 +57,19 @@ The service should be demand-start or auto-start according to measured requireme
 
 ## 3. Module boundaries
 
+**Dependency direction** (GO-010). A crate may use only the crates listed after it; a test in `optimizer-service/src/source_scan.rs` fails on any other workspace dependency.
+
+| Crate | May depend on |
+|---|---|
+| `optimizer-core` | none |
+| `game-detection` | none |
+| `network-engine` | none |
+| `process-engine` | `game-detection` |
+| `optimizer-ui` | `optimizer-core`, `process-engine` |
+| `optimizer-service` | `optimizer-core`, `game-detection`, `process-engine`, `network-engine` |
+
+The UI never depends on `network-engine`: WFP changes belong to the service (§2.2). No library crate depends on the UI or the service.
+
 ### 3.1 `optimizer-core`
 
 Platform-independent or platform-light business logic:

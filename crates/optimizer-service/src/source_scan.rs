@@ -266,6 +266,50 @@ fn product_code_ends_nothing_and_leaves_services_alone() {
     assert!(found.is_empty(), "{found:#?}");
 }
 
+/// GO-010: each crate uses only the workspace crates ARCHITECTURE §3 allows.
+#[test]
+fn crates_depend_only_in_the_documented_direction() {
+    let allowed: &[(&str, &[&str])] = &[
+        ("optimizer-core", &[]),
+        ("game-detection", &[]),
+        ("network-engine", &[]),
+        ("process-engine", &["game-detection"]),
+        ("optimizer-ui", &["optimizer-core", "process-engine"]),
+        (
+            "optimizer-service",
+            &[
+                "game-detection",
+                "network-engine",
+                "optimizer-core",
+                "process-engine",
+            ],
+        ),
+    ];
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut seen = Vec::new();
+    for entry in fs::read_dir(crates).unwrap() {
+        let dir = entry.unwrap().path();
+        let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            continue;
+        };
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let mut used: Vec<String> = manifest
+            .lines()
+            .filter_map(|line| line.split(r#"path = "../"#).nth(1))
+            .map(|rest| rest.split('"').next().unwrap_or_default().to_owned())
+            .collect();
+        used.sort();
+        used.dedup();
+        let (_, wanted) = allowed
+            .iter()
+            .find(|(crate_name, _)| *crate_name == name)
+            .unwrap_or_else(|| panic!("{name} is not in ARCHITECTURE §3"));
+        assert_eq!(used, *wanted, "{name}");
+        seen.push(name);
+    }
+    assert_eq!(seen.len(), allowed.len(), "{seen:?}");
+}
+
 #[test]
 fn no_crate_depends_on_a_gpu_vendor_library() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();

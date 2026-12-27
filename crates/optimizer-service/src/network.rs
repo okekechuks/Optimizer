@@ -140,9 +140,10 @@ impl Rules for Wfp {
 /// names.
 fn describe_contender(c: &wfp::Contender) -> String {
     let provider = c.provider.as_deref().unwrap_or("no provider");
+    // The file name only: the path can hold the user's account name.
     let scope = match c.apps.len() {
         0 => "any program".to_owned(),
-        1 => c.apps[0].clone(),
+        1 => c.apps[0].rsplit('\\').next().unwrap_or_default().to_owned(),
         n => format!("{n} programs"),
     };
     format!("{provider}: \"{}\" ({:?}, {scope})", c.name, c.layer)
@@ -388,7 +389,7 @@ impl<R: Rules> Blocker<R> {
                     self.blocked.insert(key, Blocked { name, rules });
                 }
                 Err(why) => {
-                    log_warn!("session {session_id}: network: could not block {image}: {why}");
+                    log_warn!("session {session_id}: network: could not block {name}: {why}");
                     self.failed.insert(key, name);
                 }
             }
