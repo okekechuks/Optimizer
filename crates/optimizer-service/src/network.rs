@@ -296,10 +296,11 @@ impl<R: Rules> Blocker<R> {
                             );
                         }
                         Err(why) => {
+                            // The name only: the path can hold the user's
+                            // account name.
                             log_warn!(
-                                "session {session_id}: network: could not block {} ({}): {why}",
-                                file.name,
-                                file.image
+                                "session {session_id}: network: could not block {}: {why}",
+                                file.name
                             );
                             self.failed.insert(key, file.name.clone());
                         }

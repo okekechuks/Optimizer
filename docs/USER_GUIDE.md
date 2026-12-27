@@ -108,6 +108,9 @@ If that does not work:
    - **Windows Update pause:** Settings, Windows Update, **Resume updates**.
    - **Program priority and efficiency mode:** they end when the program is closed and started again.
    - **Internet for a program:** rules end when the service stops. In an administrator PowerShell window, run `Restart-Service GameOptimizerSvc`.
+   - **Nagle packet delay:** in Registry Editor, under `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces`, each network adapter's key may hold `TcpAckFrequency` and `TCPNoDelay`. If you did not add them yourself, delete both. This needs an administrator account.
+   - **Wi-Fi power and hard disk sleep:** Control Panel, Power Options, **Change plan settings** for your plan, **Change advanced power settings**. Under **Wireless Adapter Settings, Power Saving Mode** and **Hard disk, Turn off hard disk after**, set **Plugged in** back to what you use. The Windows default for the hard disk is 20 minutes.
+   - **High-performance GPU:** Settings, System, Display, **Graphics**. Select the game, **Options**, and choose **Let Windows decide**, or the choice you had.
 3. Collect diagnostics and ask for help, below.
 
 Uninstalling also stops the service, which ends its network rules. See [INSTALL.md](INSTALL.md).
@@ -119,12 +122,13 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 
 | What | Where | Who can read it |
 |---|---|---|
-| Service log: sessions, what was changed, program names, errors. Capped at 1 MB, with one older copy. | `C:\ProgramData\GameOptimizer\logs` | Any user on the PC |
+| Service log: sessions, what was changed, program file names (not their folders), errors. Capped at 1 MB, with one older copy. | `C:\ProgramData\GameOptimizer\logs` | Any user on the PC |
 | Game list | `C:\ProgramData\GameOptimizer\profiles.json` | Any user on the PC |
 | Recovery journal: settings as they were before a session | `C:\ProgramData\GameOptimizer\journal` | SYSTEM and administrators only |
 | App settings: theme, startup, programs kept online | `%APPDATA%\GameOptimizer\ui-settings.json` | You |
 
 - The app reads CPU, GPU, memory and temperature figures for the home page. They are shown, not stored.
+- With the internet block on, the service reads other programs' network rules, such as a firewall's or a VPN's, to warn you when one lets blocked programs online. It changes none of them and keeps none.
 - Uninstall keeps your data unless you ask it to remove it; see [INSTALL.md](INSTALL.md).
 
 ## Known issues

@@ -47,7 +47,7 @@ Each task has an ID, implementation intent, and acceptance criteria. Tasks may b
 ### GO-011 — Implement structured logging
 - Add bounded structured logs with session/operation correlation.
 - **Acceptance:** logs record errors and state transitions without high idle I/O or unnecessary personal data.
-- **Done (27 December 2026, review).** The service log is capped at 1 MB with one older file kept, lines carry the session id, Start, Stop and state changes are logged, and the idle service wrote nothing for 11 minutes after install. Three lines that could print a full path, and so the account name, now print the file name only (GPU preference, a failed block, another program's rule).
+- **Done (27 December 2026, review).** The service log is capped at 1 MB with one older file kept, lines carry the session id, Start, Stop and state changes are logged, and the idle service wrote nothing for 11 minutes after install. Four lines that could print a full path, and so the account name, now print the file name only (GPU preference, two for a failed block, another program's rule).
 
 ### GO-012 — Implement versioned configuration schema
 - Add defaults, validation, schema version, and migrations.
@@ -481,6 +481,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - User guide, known issues, recovery instructions, privacy notes, support/diagnostic instructions.
 - **Acceptance:** clean-machine install and first-session walkthrough succeeds.
 - **Status:** Documentation done, 25 December 2026; walkthrough pending. docs/USER_GUIDE.md covers the first session, each switch, the tray, how settings are put back, manual recovery, privacy, known issues and getting help. `Collect-Diagnostics.ps1` (tools/support) ships in the package and the install folder; it zips the log, game list, app settings, version and a system report without administrator rights, and was tried on the development PC. The clean-machine install and first-session walkthrough needs a second PC or a fresh Windows install, so it is an owner step.
+- **27 December 2026:** not done. USER_GUIDE brought up to date: "Fix it by hand" now covers the Nagle values, the Wi-Fi power and hard disk settings and the GPU preference, which it did not; the privacy notes say the log keeps file names, not folders, and that the block reads other programs' network rules without changing them. The clean-machine walkthrough is still the owner's step.
 
 ## Milestone exit gates
 
