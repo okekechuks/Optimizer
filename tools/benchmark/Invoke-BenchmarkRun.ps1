@@ -53,7 +53,11 @@ if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Inte
 $gameName = [IO.Path]::GetFileNameWithoutExtension($Game)
 $gameFile = "$gameName.exe"
 # Process names only: no handle is opened on the game.
-if (-not (Get-Process -Name $gameName -ErrorAction SilentlyContinue)) { throw "$gameFile is not running. Start the game first." }
+$procs = @(Get-Process -Name $gameName -ErrorAction SilentlyContinue)
+if ($procs.Count -eq 0) { throw "$gameFile is not running. Start the game first." }
+# By id when there is one process: without administrator rights PresentMon may
+# not be able to read the name of a game that anti-cheat protects.
+$target = if ($procs.Count -eq 1) { '--process_id', $procs[0].Id } else { '--process_name', $gameFile }
 
 # Game Optimizer's state must match the run's label.
 $go = Get-GoStatus
@@ -161,7 +165,7 @@ $tempJob = Start-Job -ArgumentList ($Seconds + $Delay), "$base.temps.csv" -Scrip
 }
 
 # --- capture
-$pmArgs = @('--process_name', $gameFile, '--timed', $Seconds, '--delay', $Delay, '--terminate_after_timed',
+$pmArgs = $target + @('--timed', $Seconds, '--delay', $Delay, '--terminate_after_timed',
   '--no_console_stats', '--session_name', 'GameOptimizerBench', '--stop_existing_session', '--output_file', "$base.csv")
 if ($TrackPcLatency) { $pmArgs += '--track_pc_latency' }
 "Recording $gameFile for $Seconds s after $Delay s. Play the scenario now."

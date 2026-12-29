@@ -75,6 +75,21 @@ Follow it exactly, or a difference may come from the conditions, not from the ap
 
    This prints one row per measure and writes `comparison.md` next to the runs. For each measure it gives the median, lowest and highest run on each side, and the difference of the medians. It calls a difference real only when the two sides' ranges do not overlap and each side has at least 3 runs. Anything else reads "within run-to-run spread". It also warns when the driver, power source, power plan or display mode changed between runs.
 
+### Without leaving the game
+
+`Start-BenchmarkSession.ps1` does steps 3 to 7 for you:
+
+```powershell
+.\tools\benchmark\Start-BenchmarkSession.ps1 -Scenario 'Firing range, route A'
+```
+
+Start it before the game. At the start of the route press **Ctrl+Alt+F9**. A voice counts you in and says when the run is done; go back to the start and press the keys again. It alternates off and on, three of each, and starts and stops the session itself with the app's default switches. It compares at the end and leaves the session stopped.
+
+- `-BlockInternet` also blocks the internet of other programs in the "on" runs.
+- `-AutoGap 20` uses no hotkey: each run starts 20 seconds after the last. Use it if the game swallows the keys.
+- It takes no ping, so ping and loss are not measured. Use single runs with `-PingTarget` for those.
+- In "on" runs Game Optimizer may throttle PresentMon like any background program. Check the lost events the comparison warns about.
+
 ## 4. Reporting
 
 - **Report what the comparison says,** including "within run-to-run spread". A null result is a result.
