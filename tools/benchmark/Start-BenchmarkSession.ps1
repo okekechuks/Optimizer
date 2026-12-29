@@ -80,7 +80,7 @@ function Set-Session([bool]$On) {
       $options = @{
         throttle_background = $true; hold_updates = $true; block_network = [bool]$BlockInternet; keep_online = $keep
         high_performance_power = $false; disable_nagle = $false; wifi_max_performance = $false
-        gpu_high_performance = $false; keep_disks_spinning = $false
+        gpu_high_performance = $false; keep_disks_spinning = $false; trim_background_memory = $false
       }
       $null = Invoke-GoService @{ start_session = $options } -TimeoutMs 30000
     }

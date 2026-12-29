@@ -1161,3 +1161,17 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **CI, 27 December 2026:** the elevated test also passed on the CI runner (windows-2025, administrator), and it listed no rule of another program that could override the block. So a clean Windows install does not raise the issue by itself.
 - **Not known yet:** what other PCs and other firewalls have. No third-party product has been set up to make a hard Permit, so the live path from such a rule to the card is shown by unit tests only.
 
+
+## ADR-049 — "Improve input delay": trimming background programs' memory (GO-080)
+
+- **Status:** Built on the product owner's decision, 29 December 2026. Off by default. Benefit not measured.
+- **Context:** On 13 and 29 December, during Apex Legends, the development PC had under 1 GB of memory free and Windows read pages back from disk while the game ran. The owner reported input delay. The owner chose a memory trim of background programs and named the switch "Improve input delay", under Background processes.
+- **Decision:** when the switch is on, each process the background policy may change has its working set trimmed once, with `SetProcessWorkingSetSize(-1, -1)`. That is Windows' documented "remove as many pages as possible".
+  - **Same targets as the throttle.** The trim runs behind the same gates as the background policy (ADR-024, ADR-032). It never reaches the game, anti-cheat, launchers, security software, Windows itself, this product, other users' programs or a program in use. It works with "Throttle idle apps" on or off.
+  - **Once per process per session,** when the policy first looks at it.
+  - **Nothing is journaled.** The trim sets no limit and changes no setting. Windows keeps the pages on its standby and modified lists and gives them back when the program touches them. So there is nothing to record or put back, and Stop does not touch it. This is the one step of the policy that is not a journaled `Action`. OPTIMIZATION_SAFETY §1 asks for a saved state and an inverse operation; here Windows' own paging is the inverse, and a test shows a trimmed program keeps running.
+  - **Not a standby purge.** OPTIMIZATION_SAFETY §5 forbids purging standby memory (ADR-026). The trim does the opposite: it adds pages to the standby list.
+  - **Measured as it runs.** The log gives each program's working set before and after, and the memory available before and after each pass.
+- **Risks:** a trimmed program is slow for a moment when it is used again, while its pages come back. Its dirty pages may be written to the page file, which is disk writes at Start. It may not help: Windows trims working sets itself when memory runs short.
+- **Tested:** a real program is trimmed and keeps running; one that ended is skipped; a reused process ID is not trimmed. With the trim alone nothing is journaled and the priority is unchanged; with both switches only the throttle is journaled. A protected program and one in use are not trimmed. The status reports the `memory_trim` module only when the switch is on (protocol 14).
+- **Not known yet:** whether it lowers input delay or page reads in a game. GO-080 needs a before and after.

@@ -17,6 +17,11 @@
 //! pauses a process, and none can be added without a new variant here, an
 //! operation with a restorer, and a review.
 //!
+//! With "Improve input delay" on, each process the policy may change also
+//! has its working set trimmed once ([`memory`], ADR-049). That changes no
+//! setting, so it has nothing to record or put back. It is the only step
+//! that is not an [`Action`], and it passes the same gates first.
+//!
 //! A process is looked at once it has run for [`MIN_AGE_SECS`], so the many
 //! short-lived helpers that tools start and end are left alone.
 //!
@@ -43,6 +48,7 @@ use process_engine::{AudioSessions, Context, Facts};
 use crate::ecoqos;
 use crate::journal::{Journal, RestoreSummary, Restorer};
 use crate::log::{log_info, log_warn};
+use crate::memory::{self, Trimmed};
 use crate::operation::ApplyOutcome;
 use crate::priority;
 use crate::process_target::{self, Approved, Refusal};
@@ -68,6 +74,29 @@ impl Action {
 }
 
 use Action::{EcoQos, LowerPriority};
+
+/// What a session's policy does to each process it may change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// EcoQoS and Below Normal ("Throttle idle apps").
+    pub throttle: bool,
+    /// Trim its working set once ("Improve input delay", ADR-049).
+    pub trim: bool,
+}
+
+impl Policy {
+    /// Throttle only, as before the trim existed.
+    #[cfg(test)]
+    pub const THROTTLE: Self = Self {
+        throttle: true,
+        trim: false,
+    };
+
+    /// Whether the policy does anything, so the session runs its passes.
+    pub fn any(self) -> bool {
+        self.throttle || self.trim
+    }
+}
 
 /// The most processes throttled at a time in one session. Each takes up to
 /// two journal records; this keeps a quarter of the journal free for the
@@ -420,6 +449,8 @@ pub struct Done {
     pub protected: Option<&'static str>,
     /// For a heir that was not to be lowered: what putting it back found.
     pub put_back: Option<PutBack>,
+    /// What trimming its working set did, if the policy trims.
+    pub trimmed: Option<Trimmed>,
 }
 
 /// What putting back a heir found (ADR-033).
@@ -435,11 +466,11 @@ pub enum PutBack {
     CannotSet,
 }
 
-/// Applies both actions to one candidate, if the classifier leaves it
-/// unprotected and it is not in use. Each action goes through its module,
-/// gates and journal record included. A heir has its inherited priority
-/// recorded rather than set; if it is protected or in use, that is put back
-/// at once.
+/// Applies the policy to one candidate, if the classifier leaves it
+/// unprotected and it is not in use: both actions when it throttles, each
+/// through its module, gates and journal record included, then the trim
+/// when it trims. A heir has its inherited priority recorded rather than
+/// set; if it is protected or in use, that is put back at once.
 pub fn apply(
     journal: &mut Journal,
     session_id: u64,
@@ -447,6 +478,7 @@ pub fn apply(
     facts: &Facts,
     ctx: &Context<'_>,
     restorers: &[&dyn Restorer],
+    policy: Policy,
 ) -> Done {
     let process = &candidate.process;
     let name = process.file_name();
@@ -458,14 +490,25 @@ pub fn apply(
         Err(Refusal::Protected(p)) => Some(p.category.label()),
         _ => None,
     };
-    if checked.is_err() || candidate.in_use {
-        let put_back = candidate
-            .heir
-            .then(|| put_back(journal, session_id, process, restorers));
+    let target = match checked {
+        Ok(target) if !candidate.in_use => target,
+        _ => {
+            let put_back = candidate
+                .heir
+                .then(|| put_back(journal, session_id, process, restorers));
+            return Done {
+                outcomes: Vec::new(),
+                protected,
+                put_back,
+                trimmed: None,
+            };
+        }
+    };
+    if !policy.throttle {
+        // Nothing was lowered, so there are no heirs to look after.
         return Done {
-            outcomes: Vec::new(),
-            protected,
-            put_back,
+            trimmed: Some(trim(name, &target)),
+            ..Done::default()
         };
     }
     if candidate.heir {
@@ -498,7 +541,23 @@ pub fn apply(
         outcomes,
         protected: None,
         put_back: left_as_set.then_some(PutBack::NothingToDo),
+        trimmed: policy.trim.then(|| trim(name, &target)),
     }
+}
+
+/// Trims one process the gates let through, and logs what it freed.
+fn trim(name: &str, target: &process_target::Target) -> Trimmed {
+    let trimmed = memory::trim(target);
+    let pid = target.pid;
+    match &trimmed {
+        Trimmed::Done { .. } => log_info!(
+            "memory trim: {name} ({pid}): {} MB out of its working set",
+            memory::mb(trimmed.freed())
+        ),
+        Trimmed::Skipped(why) => log_info!("memory trim: skipped {name} ({pid}): {why}"),
+        Trimmed::Failed(error) => log_warn!("memory trim: {name} ({pid}): {}", error.detail),
+    }
+    trimmed
 }
 
 /// A heir's priority: recorded as the session's if it inherited Below
@@ -745,11 +804,21 @@ pub fn to_release(
 /// What the policy did in one session, per module.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Results {
+    policy: Policy,
     /// changed, skipped, failed; in the order of `Action::ALL`.
     counts: [(u32, u32, u32); 2],
+    /// changed, skipped, failed, for the trim.
+    trims: (u32, u32, u32),
 }
 
 impl Results {
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
     pub fn record(&mut self, action: Action, outcome: &ApplyOutcome) {
         let index = Action::ALL.iter().position(|a| *a == action).unwrap_or(0);
         let (changed, skipped, failed) = &mut self.counts[index];
@@ -761,12 +830,29 @@ impl Results {
         *counter = counter.saturating_add(1);
     }
 
+    pub fn record_trim(&mut self, trimmed: &Trimmed) {
+        let (changed, skipped, failed) = &mut self.trims;
+        let counter = match trimmed {
+            Trimmed::Done { .. } => changed,
+            Trimmed::Skipped(_) => skipped,
+            Trimmed::Failed(_) => failed,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    /// A report for each module the policy uses.
     pub fn reports(&self) -> Vec<ModuleReport> {
-        Action::ALL
+        let throttle = Action::ALL
             .iter()
             .zip(self.counts)
-            .map(|(action, (c, s, f))| ModuleReport::from_counts(action.module(), c, s, f))
-            .collect()
+            .filter(|_| self.policy.throttle)
+            .map(|(action, (c, s, f))| ModuleReport::from_counts(action.module(), c, s, f));
+        let (c, s, f) = self.trims;
+        let trim = self
+            .policy
+            .trim
+            .then(|| ModuleReport::from_counts(ModuleId::MemoryTrim, c, s, f));
+        throttle.chain(trim).collect()
     }
 }
 
@@ -855,7 +941,30 @@ mod tests {
 
     #[test]
     fn results_count_per_module() {
-        let mut r = Results::default();
+        // Only the modules the policy uses are reported.
+        assert!(Results::default().reports().is_empty());
+        let trim_only = Results::new(Policy {
+            throttle: false,
+            trim: true,
+        });
+        let modules: Vec<ModuleId> = trim_only.reports().iter().map(|m| m.module).collect();
+        assert_eq!(modules, [ModuleId::MemoryTrim]);
+        let mut both = Results::new(Policy {
+            throttle: true,
+            trim: true,
+        });
+        both.record_trim(&Trimmed::Done {
+            before: None,
+            after: None,
+        });
+        both.record_trim(&Trimmed::Skipped("ended".into()));
+        let trim = both.reports()[2].clone();
+        assert_eq!(
+            (trim.module, trim.outcome, trim.changed, trim.skipped),
+            (ModuleId::MemoryTrim, ModuleOutcome::Applied, 1, 1)
+        );
+
+        let mut r = Results::new(Policy::THROTTLE);
         let reports = r.reports();
         assert_eq!(reports.len(), 2);
         assert!(reports.iter().all(|m| m.outcome == ModuleOutcome::Skipped));
@@ -929,7 +1038,17 @@ mod tests {
         let c = candidate(sleeper.info());
         let facts = process_engine::probe(&c.process);
         let started = filetime_now();
-        let done = with_context(|ctx| apply(&mut journal, 1, &c, &facts, ctx, &refs(&restorers)));
+        let done = with_context(|ctx| {
+            apply(
+                &mut journal,
+                1,
+                &c,
+                &facts,
+                ctx,
+                &refs(&restorers),
+                Policy::THROTTLE,
+            )
+        });
         assert_eq!(done.outcomes.len(), 2);
         for (action, outcome) in &done.outcomes {
             assert!(
@@ -963,7 +1082,15 @@ mod tests {
                 foreground: process_engine::Foreground::Process(c.process.key),
                 ..*ctx
             };
-            apply(&mut journal, 1, &c, &facts, &ctx, &refs(&restorers))
+            apply(
+                &mut journal,
+                1,
+                &c,
+                &facts,
+                &ctx,
+                &refs(&restorers),
+                Policy::THROTTLE,
+            )
         });
         assert!(done.outcomes.is_empty(), "{done:?}");
         assert!(done.protected.is_some() && done.put_back.is_none());
@@ -973,6 +1100,101 @@ mod tests {
         count.add("audio");
         count.add("Windows component");
         assert_eq!(count.to_string(), "Windows component 2, audio 1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_trim_alone_changes_nothing_it_would_have_to_put_back() {
+        let sleeper = Sleeper::start("bg-trim");
+        let dir = temp_dir("bg-trim");
+        let mut journal = Journal::open(Some(&dir));
+        let restorers = restorers();
+        let c = candidate(sleeper.info());
+        let facts = process_engine::probe(&c.process);
+        let trim_only = Policy {
+            throttle: false,
+            trim: true,
+        };
+        let done = with_context(|ctx| {
+            apply(
+                &mut journal,
+                1,
+                &c,
+                &facts,
+                ctx,
+                &refs(&restorers),
+                trim_only,
+            )
+        });
+        assert!(done.outcomes.is_empty(), "{done:?}");
+        assert!(
+            matches!(done.trimmed, Some(Trimmed::Done { .. })),
+            "{done:?}"
+        );
+        assert_eq!(journal.records().len(), 0);
+        assert!(Throttled::from_outcomes(&c, &done.outcomes, filetime_now()).is_none());
+        // Its priority is as it was.
+        assert_eq!(priority_of(&sleeper), NORMAL_PRIORITY_CLASS.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_both_the_throttle_is_recorded_and_the_trim_is_not() {
+        let sleeper = Sleeper::start("bg-trim-both");
+        let dir = temp_dir("bg-trim-both");
+        let mut journal = Journal::open(Some(&dir));
+        let restorers = restorers();
+        let c = candidate(sleeper.info());
+        let facts = process_engine::probe(&c.process);
+        let both = Policy {
+            throttle: true,
+            trim: true,
+        };
+        let done =
+            with_context(|ctx| apply(&mut journal, 1, &c, &facts, ctx, &refs(&restorers), both));
+        assert_eq!(done.outcomes.len(), 2);
+        assert!(
+            matches!(done.trimmed, Some(Trimmed::Done { .. })),
+            "{done:?}"
+        );
+        assert_eq!(journal.incomplete().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_protected_process_is_not_trimmed() {
+        let sleeper = Sleeper::start("bg-trim-foreground");
+        let dir = temp_dir("bg-trim-protected");
+        let mut journal = Journal::open(Some(&dir));
+        let restorers = restorers();
+        let c = candidate(sleeper.info());
+        let facts = process_engine::probe(&c.process);
+        let both = Policy {
+            throttle: true,
+            trim: true,
+        };
+        let done = with_context(|ctx| {
+            let ctx = Context {
+                foreground: process_engine::Foreground::Process(c.process.key),
+                ..*ctx
+            };
+            apply(&mut journal, 1, &c, &facts, &ctx, &refs(&restorers), both)
+        });
+        assert!(
+            done.protected.is_some() && done.trimmed.is_none(),
+            "{done:?}"
+        );
+        // Nor is a program in use.
+        let used = Candidate {
+            in_use: true,
+            ..candidate(sleeper.info())
+        };
+        let done =
+            with_context(|ctx| apply(&mut journal, 1, &used, &facts, ctx, &refs(&restorers), both));
+        assert!(
+            done.trimmed.is_none() && done.outcomes.is_empty(),
+            "{done:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1164,7 +1386,17 @@ mod tests {
             in_use: true,
         };
         let facts = process_engine::probe(&c.process);
-        let done = with_context(|ctx| apply(&mut journal, 1, &c, &facts, ctx, &refs(&restorers)));
+        let done = with_context(|ctx| {
+            apply(
+                &mut journal,
+                1,
+                &c,
+                &facts,
+                ctx,
+                &refs(&restorers),
+                Policy::THROTTLE,
+            )
+        });
         assert!(done.outcomes.is_empty(), "{done:?}");
         assert_eq!(done.put_back, Some(PutBack::Restored));
         assert_eq!(priority_of(&sleeper), NORMAL_PRIORITY_CLASS.0);
@@ -1251,7 +1483,17 @@ mod tests {
         };
         let facts = process_engine::probe(&c.process);
         let started = filetime_now();
-        let done = with_context(|ctx| apply(&mut journal, 1, &c, &facts, ctx, &refs(&restorers)));
+        let done = with_context(|ctx| {
+            apply(
+                &mut journal,
+                1,
+                &c,
+                &facts,
+                ctx,
+                &refs(&restorers),
+                Policy::THROTTLE,
+            )
+        });
         assert!(
             done.outcomes
                 .iter()
@@ -1281,7 +1523,17 @@ mod tests {
             in_use: false,
         };
         let facts = process_engine::probe(&c.process);
-        let done = with_context(|ctx| apply(&mut journal, 1, &c, &facts, ctx, &refs(&restorers)));
+        let done = with_context(|ctx| {
+            apply(
+                &mut journal,
+                1,
+                &c,
+                &facts,
+                ctx,
+                &refs(&restorers),
+                Policy::THROTTLE,
+            )
+        });
         assert_eq!(done.outcomes.len(), 2);
         assert_eq!(priority_of(&sleeper), BELOW_NORMAL_PRIORITY_CLASS.0);
         let summary = journal.restore_incomplete(&refs(&restorers));

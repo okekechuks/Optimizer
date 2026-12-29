@@ -399,6 +399,8 @@ export component MainWindow inherits Window {
 
     in-out property <bool> bg-pause-updates: true;
     in-out property <bool> bg-ecoqos-apps: true;
+    // Off by default; the owner asked for it on 29 December 2026 (ADR-049).
+    in-out property <bool> bg-trim-memory: false;
 
     // Off by default: a machine-wide change (ADR-025).
     in-out property <bool> hw-high-perf-power: false;
@@ -853,6 +855,14 @@ export component MainWindow inherits Window {
                         OptionToggle {
                             title: "Throttle idle apps (EcoQoS)";
                             checked <=> root.bg-ecoqos-apps;
+                            text-main: root.text-primary;
+                            accent: root.accent-primary;
+                            track-off: root.border-subtle;
+                            locked: root.options-locked;
+                        }
+                        OptionToggle {
+                            title: "Improve input delay";
+                            checked <=> root.bg-trim-memory;
                             text-main: root.text-primary;
                             accent: root.accent-primary;
                             track-off: root.border-subtle;

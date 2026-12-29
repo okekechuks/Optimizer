@@ -178,6 +178,7 @@ fn the_home_screen_has_exactly_these_switches() {
         &[
             ("Hold Windows & app updates", true, true),
             ("Throttle idle apps (EcoQoS)", true, true),
+            ("Improve input delay", true, false),
         ],
         &[
             ("High Performance power plan", true, false),
@@ -245,6 +246,7 @@ fn the_re_enabled_switches_are_sent_with_start() {
         (0, "Wi-Fi max performance while plugged in"),
         (2, "Force High-Performance GPU"),
         (2, "Keep hard disks spinning during play"),
+        (1, "Improve input delay"),
     ] {
         ui.set_selected_category(category);
         click(&ui, &control(&ui, AccessibleRole::Checkbox, title));
@@ -268,6 +270,7 @@ fn the_re_enabled_switches_are_sent_with_start() {
             wifi_max_performance: true,
             gpu_high_performance: true,
             keep_disks_spinning: true,
+            trim_background_memory: true,
         }]
     );
 }
@@ -304,6 +307,7 @@ fn without_isolation_start_is_sent_at_once() {
                 wifi_max_performance: false,
                 gpu_high_performance: false,
                 keep_disks_spinning: false,
+                trim_background_memory: false,
             }]
         );
         assert!(!ui.get_show_offline());
@@ -333,6 +337,7 @@ fn without_isolation_start_is_sent_at_once() {
             wifi_max_performance: false,
             gpu_high_performance: false,
             keep_disks_spinning: false,
+            trim_background_memory: false,
         }]
     );
 }

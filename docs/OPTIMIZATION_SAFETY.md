@@ -117,6 +117,7 @@ A protected process should be skipped and the reason recorded. A user override s
 - Do not globally disable core parking.
 - Do not change GPU clocks, voltage, or power limits in the initial product.
 - Do not change pagefile settings, purge standby memory, create a RAM disk, or alter NVMe APST globally.
+- Trimming the working set of a background program the policy may throttle is allowed, opt-in, once per process per session (ADR-049). It changes no setting, so it has no journal record.
 - Apply per-app GPU preference only if supported, reversible, and user-approved.
 - Vendor APIs are optional and must degrade gracefully when unavailable.
 

@@ -960,7 +960,7 @@ mod tests {
         assert_eq!(saved.incomplete().count(), 0);
 
         // The module's report counts it as skipped, not failed.
-        let mut results = crate::background::Results::default();
+        let mut results = crate::background::Results::new(crate::background::Policy::THROTTLE);
         results.record(crate::background::Action::EcoQos, &outcome);
         assert_eq!(
             results.reports()[0].outcome,

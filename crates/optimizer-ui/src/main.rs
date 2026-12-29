@@ -395,6 +395,7 @@ fn start_command(ui: &MainWindow, settings: &settings::UiSettings) -> Command {
         wifi_max_performance: ui.get_net_wifi_max_perf(),
         gpu_high_performance: ui.get_hw_force_gpu(),
         keep_disks_spinning: ui.get_hw_disks_spin(),
+        trim_background_memory: ui.get_bg_trim_memory(),
     }
 }
 

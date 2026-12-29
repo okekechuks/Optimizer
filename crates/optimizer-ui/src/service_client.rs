@@ -413,6 +413,7 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     let power = tally(modules, ModuleId::PowerScheme);
     let net = tally(modules, ModuleId::NetworkBlocklist);
     let updates = tally(modules, ModuleId::WindowsUpdate);
+    let trim = tally(modules, ModuleId::MemoryTrim);
     // The hardware switches (ADR-026, ADR-040, ADR-042): what each did when
     // it changed something, and its name when it did not.
     let hardware = [
@@ -466,7 +467,12 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     } else if priority.changed > 0 {
         done.push(format!("lower priority on {}", apps(priority.changed)));
     }
-    let background_on = eco.present || priority.present;
+    if trim.changed > 0 && eco.changed + priority.changed > 0 {
+        done.push(format!("memory trimmed on {}", trim.changed));
+    } else if trim.changed > 0 {
+        done.push(format!("memory trimmed on {}", apps(trim.changed)));
+    }
+    let background_on = eco.present || priority.present || trim.present;
     let mut text = match verdict {
         ReportVerdict::Partial => "Partly applied. ".to_owned(),
         ReportVerdict::Failed => "Nothing could be applied. ".to_owned(),
@@ -561,6 +567,12 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
             " Priority could not be lowered on {}; {}.",
             apps(priority.failed),
             left(priority.failed)
+        ));
+    }
+    if trim.failed > 0 {
+        text.push_str(&format!(
+            " Memory could not be trimmed on {}.",
+            apps(trim.failed)
         ));
     }
     // The verdict ends in a space and a sentence after it starts with one.
@@ -980,6 +992,31 @@ mod tests {
         // Without EcoQoS the priority count says what it counts.
         s.modules = vec![report(ModuleId::ProcessPriority, 3, 0, 0)];
         assert!(status_text(&s).contains("Lower priority on 3 background apps."));
+
+        // The memory trim (ADR-049), alone and with the throttle.
+        s.modules = vec![report(ModuleId::MemoryTrim, 4, 1, 0)];
+        let text = status_text(&s);
+        assert!(
+            text.contains("Memory trimmed on 4 background apps."),
+            "{text}"
+        );
+        s.modules = vec![
+            report(ModuleId::ProcessEcoqos, 2, 0, 0),
+            report(ModuleId::ProcessPriority, 2, 0, 0),
+            report(ModuleId::MemoryTrim, 2, 0, 1),
+        ];
+        let text = status_text(&s);
+        assert!(
+            text.contains("EcoQoS on 2 background apps, lower priority on 2, memory trimmed on 2."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Memory could not be trimmed on 1 background app."),
+            "{text}"
+        );
+        // Started with nothing to trim yet, it says later ones will be.
+        s.modules = vec![report(ModuleId::MemoryTrim, 0, 0, 0)];
+        assert!(status_text(&s).contains("No background apps needed"));
     }
 
     #[test]
@@ -1430,6 +1467,7 @@ mod tests {
             wifi_max_performance: false,
             gpu_high_performance: false,
             keep_disks_spinning: false,
+            trim_background_memory: false,
         };
         for (state, pill, button, command) in [
             (CoreState::Idle, "IDLE", "START OPTIMISATION", Some(start)),
@@ -1486,6 +1524,7 @@ mod tests {
                 wifi_max_performance: false,
                 gpu_high_performance: false,
                 keep_disks_spinning: false,
+                trim_background_memory: false,
             }]
         );
     }

@@ -52,7 +52,7 @@ $prBefore = Get-Priorities
 $logStart = (Get-Content $logPath).Count
 
 # 1. Session.
-$r = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true; disable_nagle = $false; wifi_max_performance = $false; gpu_high_performance = $false; keep_disks_spinning = $false } } -TimeoutMs 20000
+$r = Invoke-GoService @{ start_session = @{ throttle_background = $true; high_performance_power = $false; block_network = $false; keep_online = @(); hold_updates = $true; disable_nagle = $false; wifi_max_performance = $false; gpu_high_performance = $false; keep_disks_spinning = $false; trim_background_memory = $false } } -TimeoutMs 20000
 "start: $($r.response | ConvertTo-Json -Compress)"
 # Until step 3 hands the session to the crash, any error stops it, so a
 # failed run never leaves Windows Update paused or programs throttled.

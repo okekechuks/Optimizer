@@ -18,6 +18,7 @@ mod gpu_pref;
 mod install;
 mod journal;
 mod log;
+mod memory;
 mod nagle;
 mod network;
 mod operation;

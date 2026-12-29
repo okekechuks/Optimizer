@@ -43,6 +43,7 @@ use crate::games::GameStore;
 use crate::gpu_pref::{self, GpuPreference};
 use crate::journal::{self, Journal, JournalStats, RestoreSummary, Restorer};
 use crate::log::{log_error, log_info, log_warn};
+use crate::memory;
 use crate::nagle::{self, NagleOff};
 use crate::network::{self, Blocker, OpenRules, SessionRules};
 use crate::operation::ApplyOutcome;
@@ -245,6 +246,7 @@ struct BackgroundPass {
     room: usize,
     /// How long the pass rests after a program that wrote to the journal.
     pacing: background::Pacing,
+    policy: background::Policy,
 }
 
 impl BackgroundPass {
@@ -495,7 +497,12 @@ impl Shared {
                 wifi_max_performance,
                 gpu_high_performance,
                 keep_disks_spinning,
+                trim_background_memory,
             } => {
+                let policy = background::Policy {
+                    throttle: *throttle_background,
+                    trim: *trim_background_memory,
+                };
                 let hardware = Hardware {
                     nagle: *disable_nagle,
                     wifi: *wifi_max_performance,
@@ -522,7 +529,7 @@ impl Shared {
                     None
                 };
                 self.start(
-                    *throttle_background,
+                    policy,
                     *high_performance_power,
                     network,
                     *hold_updates,
@@ -639,7 +646,7 @@ impl Shared {
     /// Update (ADR-041).
     fn start(
         self: &Arc<Self>,
-        throttle_background: bool,
+        policy: background::Policy,
         high_performance_power: bool,
         network: Option<(KeepOnline, u32, Scope)>,
         hold_updates: bool,
@@ -686,7 +693,7 @@ impl Shared {
         // the gate here, while Preparing, is safe: Stop answers Busy until
         // the session is active, and no follow task runs yet.
         *lock(&self.lowered) = background::Lowered::default();
-        if throttle_background {
+        if policy.any() {
             *lock(&self.applying) = Some(session_id);
         }
         // The power plan is one machine-wide change, made once at Start.
@@ -765,7 +772,7 @@ impl Shared {
         };
 
         let mut core = self.lock();
-        core.background = throttle_background.then(background::Results::default);
+        core.background = policy.any().then(|| background::Results::new(policy));
         core.power = power.as_ref().map(power_report);
         core.updates = updates
             .as_ref()
@@ -824,7 +831,7 @@ impl Shared {
                 session_id,
                 follower,
                 follow,
-                throttle_background,
+                policy,
                 block_network,
                 gpu_user,
             ));
@@ -1358,6 +1365,9 @@ impl Shared {
         let refs: Vec<&dyn Restorer> = self.restorers.iter().map(|r| r.as_ref()).collect();
         let mut result = PassResult::default();
         let mut outcomes = Vec::new();
+        let mut trims = Vec::new();
+        // What the trims did to the memory Windows can give out (ADR-049).
+        let available_before = pass.policy.trim.then(memory::available).flatten();
         let mut protected = background::ProtectedCount::default();
         // What the pass's journal saves cost, and how long it rested to
         // leave the disk to the game (ADR-034).
@@ -1399,9 +1409,15 @@ impl Shared {
             let started = background::filetime_now();
             let before = journal.stats();
             let done = match &facts {
-                Some(facts) => {
-                    background::apply(&mut journal, session_id, candidate, facts, &ctx, &refs)
-                }
+                Some(facts) => background::apply(
+                    &mut journal,
+                    session_id,
+                    candidate,
+                    facts,
+                    &ctx,
+                    &refs,
+                    pass.policy,
+                ),
                 None => background::Done {
                     put_back: Some(background::put_back(
                         &mut journal,
@@ -1439,6 +1455,7 @@ impl Shared {
                 result.throttled.push((process.key, throttled));
             }
             outcomes.extend(done.outcomes);
+            trims.extend(done.trimmed);
         }
         // The marks of this pass are saved now, not left for a later save.
         // This takes the journal alone, after the gate was let go, so Stop
@@ -1470,12 +1487,32 @@ impl Shared {
                 "session {session_id}: background policy left protected programs alone: {protected}"
             );
         }
+        let trimmed = trims
+            .iter()
+            .filter(|t| matches!(t, memory::Trimmed::Done { .. }))
+            .count();
+        if trimmed > 0 {
+            let freed: u64 = trims.iter().map(memory::Trimmed::freed).sum();
+            let available = |bytes: Option<u64>| {
+                bytes.map_or_else(|| "unknown".to_owned(), |b| format!("{} MB", memory::mb(b)))
+            };
+            log_info!(
+                "session {session_id}: memory trim: {trimmed} program(s), {} MB out of their \
+                 working sets; memory available {} before, {} after",
+                memory::mb(freed),
+                available(available_before),
+                available(memory::available())
+            );
+        }
         let mut core = self.lock();
         if core.follows(session_id)
             && let Some(results) = core.background.as_mut()
         {
             for (action, outcome) in &outcomes {
                 results.record(*action, outcome);
+            }
+            for trimmed in &trims {
+                results.record_trim(trimmed);
             }
             // A change that failed and could not be put back waits in the
             // journal: the UI asks for Restore, as after a failed start.
@@ -1582,7 +1619,7 @@ async fn follow_game(
     session_id: u64,
     mut follower: GameFollower,
     follow: Follow,
-    throttle_background: bool,
+    policy: background::Policy,
     block_network: bool,
     gpu_user: Option<String>,
 ) {
@@ -1744,7 +1781,7 @@ async fn follow_game(
         }
         // The programs in use, from the latest reports whatever their age:
         // to put changes back, any sign of use is enough.
-        let used = if throttle_background && !update.restore_due {
+        let used = if policy.any() && !update.restore_due {
             let audio = audio.borrow();
             background::in_use(
                 &tracker,
@@ -1754,7 +1791,7 @@ async fn follow_game(
         } else {
             background::InUse::default()
         };
-        if throttle_background && !update.restore_due && !throttled.is_empty() {
+        if policy.throttle && !update.restore_due && !throttled.is_empty() {
             let release = background::to_release(&throttled, &tracker, &used);
             let mut records = Vec::new();
             let mut released = Vec::new();
@@ -1781,7 +1818,7 @@ async fn follow_game(
                 .await;
             }
         }
-        if throttle_background
+        if policy.any()
             && !update.restore_due
             && Instant::now() >= next_pass
             && let Some((_, report)) = report
@@ -1846,6 +1883,7 @@ async fn follow_game(
                     user_session: report.session_id,
                     room,
                     pacing: background::Pacing::DEFAULT,
+                    policy,
                 };
                 let worker = shared.clone();
                 // Journal writes and Windows calls block, so the pass runs
@@ -2692,6 +2730,7 @@ mod tests {
             wifi_max_performance: false,
             gpu_high_performance: false,
             keep_disks_spinning: false,
+            trim_background_memory: false,
         }
     }
 
@@ -2706,6 +2745,7 @@ mod tests {
             wifi_max_performance: false,
             gpu_high_performance: false,
             keep_disks_spinning: false,
+            trim_background_memory: false,
         }
     }
 
@@ -3071,6 +3111,7 @@ mod tests {
             wifi_max_performance: false,
             gpu_high_performance: false,
             keep_disks_spinning: false,
+            trim_background_memory: false,
         };
         assert_eq!(s.handle(&request(hold), client), Outcome::Accepted);
         let blocked = lock(&log).blocked.clone();
@@ -3611,6 +3652,7 @@ mod tests {
                     .unwrap_or(0),
                 room: background::MAX_THROTTLED,
                 pacing,
+                policy: background::Policy::THROTTLE,
             },
             foreground_tx,
             audio_tx,
