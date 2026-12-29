@@ -106,3 +106,5 @@ Start it before the game. At the start of the route press **Ctrl+Alt+F9**. A voi
 - **What it may still do:** it may ask Windows for a process's name.
 - **What the script does:** it reads only process names, and opens no handle on the game.
 - **Before release:** whether a given anti-cheat accepts a running PresentMon is checked per game in GO-074. Stop a run if the game warns about it.
+- **Apex Legends (EA Anticheat), 29 December 2026:** PresentMon could not be used. With Apex running, Windows refused its trace session twice ("access denied"). The same command had worked minutes earlier without Apex. The service, running as SYSTEM, was refused the same Windows call during an earlier Apex session, and no such refusal was logged in Fortnite sessions. EA Anticheat is the likely cause; this is not proven.
+- **Do not work around a refusal,** for example by starting the capture before the game. It could put the player's account at risk.

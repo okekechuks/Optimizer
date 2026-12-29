@@ -175,7 +175,12 @@ $ErrorActionPreference = 'Continue'
 $pmOut = & $PresentMon @pmArgs 2>&1 | ForEach-Object { "$_" }
 $ErrorActionPreference = 'Stop'
 $pmOut | Where-Object { $_ -cmatch '^(Started|Stopped)|error|lost' } | ForEach-Object { "  $_" }
-if (-not (Test-Path "$base.csv")) { throw "PresentMon wrote no frames for $gameFile. Was the game in front and drawing?" }
+if (-not (Test-Path "$base.csv")) {
+  if ($pmOut -match 'trace session: access denied') {
+    throw "Windows refused PresentMon's trace session. Some anti-cheat does this while its game runs; do not work around it. See docs/BENCHMARK.md."
+  }
+  throw "PresentMon wrote no frames for $gameFile. Was the game in front and drawing?"
+}
 
 $ping = $null
 if ($pingJob) {
