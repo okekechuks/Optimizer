@@ -356,6 +356,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **25 December 2026, later:** not marked done. A headless UI test now shows "No sensor" on the card, and the installed app of build d6e5b47 showed "CPU temp" with usage. That `THRM` is the CPU is still not shown: the OMEN comparison needs the owner, or the owner accepting the label as it is.
 - **26 December 2026:** the zone read 74 to 78 °C through an 18 minute recording with Fortnite running. No OMEN reading was taken, so the comparison is still open.
 - **29 December 2026:** not yet done. The owner's screenshot shows OMEN Gaming Hub's CPU temperature and the app's "CPU temp" both at 72 °C at the same moment, with the fans at maximum and a light load. That is one point; a reading under load is still open.
+- **Done (29 December 2026).** The owner declined the load test. The capability table and limits are documented, and a missing sensor reads "No sensor". Limit: "CPU temp" was compared with OMEN once, at light load, and matched; it is not shown to follow the CPU under load.
 
 ### GO-053 — Implement GPU adapter discovery and utilisation
 - Support integrated and discrete adapter identification.
@@ -508,6 +509,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
   - 25 December 2026, later: not passed in full. "CPU temp" is still not proven to be the CPU. Overhead was measured on build d6e5b47: CPU was small, and the app's working set with its window open was 39.9 MB against the 30 MB budget (GO-056).
   - 27 December 2026: not passed in full. GO-057 is done. Open: GO-052 (whether "CPU temp" is the CPU) and GO-056 (memory with the window open).
   - 29 December 2026: not passed in full. GO-056 is done. Open: GO-052 (whether "CPU temp" is the CPU).
+  - 29 December 2026, later: passed, with the limit that "CPU temp" matched OMEN Gaming Hub once, at light load (GO-052).
 - **M6:** approved UI controls map to service-reported state.
   - 27 December 2026: passed. All six tasks done on review (GO-060 to GO-065); limits are in each task.
 - **M7:** compatibility, performance, recovery, signing, and release checks pass.

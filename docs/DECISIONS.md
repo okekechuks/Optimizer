@@ -855,6 +855,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - CPU usage was roughly consistent. It was not read at the same instant.
   - From 13:54 to 14:14 `THRM` stayed between 85 and 93 °C (median 86). `TZ01` stayed fixed at 20.1 °C, so it is not a CPU sensor.
   - **Not shown:** that `THRM` is the CPU's temperature. A match with the counter shows only that the app reads the counter correctly. A load step test is still to run, and a comparison with OMEN Gaming Hub needs the owner.
+  - **29 December 2026:** OMEN Gaming Hub and the app both read 72 °C at the same moment, fans at maximum, light load. The owner declined a load test and the figure stays labelled "CPU temp" (GO-052 closed). That it follows the CPU under load is not shown.
   - The app's own CPU time in these runs includes the test's window captures, so it is not an overhead figure.
   - **What this supersedes:** the statements above that the CPU temperature is not shown and that the tile keeps "N/A", and any older record that says the same.
 - **Sensor support (GO-052 to GO-055), 25 December 2026.** Every source is read as the signed-in user, and the product installs no driver. A read that fails for a moment shows the last figure, dimmed, for up to 6 seconds (GO-060).
