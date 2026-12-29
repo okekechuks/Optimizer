@@ -1068,6 +1068,22 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **Not settled:** the hidden app during a session used 0.27%, as it did on 24 December (0.29%). The budget "App, hidden: under 0.05%" does not say whether it covers sessions.
 - **Update, 26 December 2026: a session with a game (build 3e32e2e).** Fortnite running, network block on, 18.5 minutes, read through WMI every 10 s while a recorder also asked the service for its status: service 0.14% of one core and 10.5 MB at most, app 0.66% of one core and 37.9 MB at most. Whether the app window was open was not recorded, so the app figures are not set against a budget.
 
+- **Update, 29 December 2026: build 4d96bf0 measured** with `tools/measure-overhead.ps1 -Seconds 60 -RunSession` on the installed app, with no input for the whole run, 5 GB of memory free before and after, whole-PC CPU 17 to 19% and no game. The session had the throttle and the update hold, no network block. Stop restored 21 changes with none remaining, the Windows Update pause values were back exactly, and the service log had no warning or error. The service figures are tick-based and may be low.
+
+    | State | Process | CPU, one core = 100% | Working set at most | Private |
+    |---|---|---|---|---|
+    | Idle, window open | service | 0 (tick) | 1.6 MB | 1.5 MB |
+    | Idle, window open | app | 0.10% (cycles) | 36.4 MB | 10.9 MB |
+    | Idle, app hidden | service | 0 (tick) | 1.5 MB | 1.5 MB |
+    | Idle, app hidden | app | 0.001% (cycles) | 2.3 MB | 10.7 MB |
+    | Session, app hidden | service | 0.18% (tick) | 5.1 MB | 2.8 MB |
+    | Session, app hidden | app | 0.32% (cycles) | 9.5 MB | 10.9 MB |
+
+  - **Within the budgets:** the service idle and in a session, and the app's CPU with its window open or hidden and idle.
+  - **Above a budget:** the app's working set with its window open, 36.4 MB against 30 MB. Earlier runs read 37.6 and 39.9 MB, so this is how the open window behaves and not an effect of low memory.
+  - **Not settled:** the hidden app during a session used 0.32%. The budget "App, hidden: under 0.05%" does not say whether it covers sessions.
+  - The service's working set is lower than on 25 December, probably because Windows had trimmed it while it sat idle. Its private memory is the steadier figure.
+
 ## ADR-045 — Recovery matrix results (GO-073)
 
 - **Status:** Run on 25 December 2026. Every row of the failure matrix in TESTING_RELEASE §4 has a result except a Windows restart and shutdown during a session, which need the owner's PC restarted and are left to the owner (steps below). A real ETW event loss has never been forced. *The restart was run that evening (update at the end).*
