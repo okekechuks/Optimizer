@@ -67,12 +67,11 @@ Note, 25 December 2026: ADR-031 replaced the blocklist mode with an allowlist, o
 
 ### Still open
 
-Updated 25 December 2026. The licence (ADR-014), the service memory and CPU budgets (ADR-044) and the unsigned private beta (ADR-047) are decided.
+Updated 29 December 2026. The licence (ADR-014), the memory and CPU budgets (ADR-044) and the unsigned private beta (ADR-047) are decided.
 
 - Final iconography.
 - Whether Store app updates stay a limit of the update hold, or the Delivery Optimization cap, which could at most slow their automatic downloads, is built (GO-039).
 - Checks that need the owner or other hardware: shutting down during a session, blocking IPv6 to a remote host (needs a network with IPv6), a real High performance plan switch, the "CPU temp" figure against OMEN Gaming Hub, whether switching to a throttled program feels immediate, and third-party firewalls.
-- The app's working set with its window open: 39.9 MB on build d6e5b47, above the 30 MB budget (GO-056, ADR-044).
 
 Do not silently resolve these questions in code. Record an agreed answer in `docs/DECISIONS.md` first.
 

@@ -382,6 +382,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **25 December 2026:** not marked Done. CPU overhead is shown by the 24 December measurement of an older build against the accepted budgets (ADR-044): 0.14% of one core with the window open, 0.013% hidden. Memory is only partly shown: 2.6 MB hidden, and 29.9 MB with the window open against the 30 MB budget. But the PC was short of memory in that run, an earlier run read 37.6 MB, and ADR-044 asks for another measurement before release. Added in source: no sampling while the window is minimised (no test, not yet seen on screen), and no second read within 1 s of the last (unit tested). The overhead of the new build has not been measured. A measurement with a game running belongs to GO-071.
 - **25 December 2026, later:** not marked Done. Build d6e5b47 was measured (ADR-044). CPU is small in every state. With the window open the app's working set was 39.9 MB, above the 30 MB budget. Hidden in a session the app used 0.27% of one core; the budget "App, hidden: under 0.05%" does not say whether it covers sessions. No sampling while minimised now has a headless test. It needs another reading on a PC with free memory, or the owner's word on the budget.
 - **29 December 2026:** not done. Measured again with 5 GB free and no input (ADR-044): every budget is met except the app's working set with its window open, 36.4 MB against 30 MB. Closing it needs the owner: accept 40 MB for the open window, or ask for the memory to be reduced.
+- **Done (29 December 2026).** The owner changed the budgets: under 40 MB with the window open, and the 0.05% CPU limit for the hidden app only while no session runs (ADR-044). Build 4d96bf0 meets them all. Limits: the service's CPU is tick-based, no game ran, and the hidden app has no CPU limit during a session.
 
 ### GO-057 — Evaluate optional GPU preference/vendor APIs
 - Review Windows graphics preference, NVAPI, ADL, license and packaging requirements.
@@ -505,6 +506,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
   - 25 December 2026: not passed in full. Honesty about sensors is partly shown: "CPU temp" is not proven to be the CPU. Overhead was measured on an older build only.
   - 25 December 2026, later: not passed in full. "CPU temp" is still not proven to be the CPU. Overhead was measured on build d6e5b47: CPU was small, and the app's working set with its window open was 39.9 MB against the 30 MB budget (GO-056).
   - 27 December 2026: not passed in full. GO-057 is done. Open: GO-052 (whether "CPU temp" is the CPU) and GO-056 (memory with the window open).
+  - 29 December 2026: not passed in full. GO-056 is done. Open: GO-052 (whether "CPU temp" is the CPU).
 - **M6:** approved UI controls map to service-reported state.
   - 27 December 2026: passed. All six tasks done on review (GO-060 to GO-065); limits are in each task.
 - **M7:** compatibility, performance, recovery, signing, and release checks pass.

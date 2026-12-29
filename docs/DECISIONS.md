@@ -1018,7 +1018,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 ## ADR-044 — Measured overhead and proposed budgets (GO-071)
 
-- **Status:** Measured on 24 December 2026. **Budgets accepted by the product owner on 24 December 2026, with the trim on hide.** The trim is built and measured (see the update at the end).
+- **Status:** Measured on 24 December 2026. **Budgets accepted by the product owner on 24 December 2026, with the trim on hide, and two of them changed on 29 December 2026.** The trim is built and measured (see the updates at the end).
 - **Date:** 24 December 2026
 - **Setup:** the development PC (12 logical cores, nominal 3294 MHz, Windows 11 build 26200), 1.5 hours after a restart, with the owner using Discord and other programs (whole-PC CPU 22 to 27%). No game running. The installed service of 19 December (protocol 10) and the release app at commit abff530. Each phase lasted 60 seconds, sampled every 2 seconds. The script is `tools/measure-overhead.ps1`. It reads only the counters of the product's own two processes and needs no administrator rights.
 - **Two clocks, and why they disagree.** "% Processor Time" charges a whole 15.6 ms clock tick to the thread running when the tick fires. Both programs mostly wake on a timer and finish within a few milliseconds, before the next tick, so this counter undercounts them; one 2 s sample reads either 0 or 0.78% of a core. The app's exact CPU cycle count shows it: in one hidden minute it used 3.4 million cycles, about 1.0 ms, while the tick clock showed 0.0 ms. The cycle count is not readable for the service, which runs as SYSTEM, without administrator rights. The service figures below are tick-based and may be low.
@@ -1083,6 +1083,11 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **Above a budget:** the app's working set with its window open, 36.4 MB against 30 MB. Earlier runs read 37.6 and 39.9 MB, so this is how the open window behaves and not an effect of low memory.
   - **Not settled:** the hidden app during a session used 0.32%. The budget "App, hidden: under 0.05%" does not say whether it covers sessions.
   - The service's working set is lower than on 25 December, probably because Windows had trimmed it while it sat idle. Its private memory is the steadier figure.
+
+- **Update, 29 December 2026: the owner changed two budgets.**
+  - **Working set with the window open: under 40 MB,** replacing 30 MB. The trim on hide stays.
+  - **App, hidden: under 0.05% of one core applies while no session runs.** No separate CPU limit is set for the hidden app during a session.
+  - With these, build 4d96bf0 meets every budget. The margin can be thin: build d6e5b47 read 39.9 MB with the window open.
 
 ## ADR-045 — Recovery matrix results (GO-073)
 
