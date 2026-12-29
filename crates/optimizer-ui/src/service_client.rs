@@ -364,9 +364,7 @@ fn was(n: u32) -> &'static str {
 /// What one module reported, or nothing when it is not in the report.
 #[derive(Clone, Copy, Default)]
 struct Tally {
-    present: bool,
     changed: u32,
-    skipped: u32,
     failed: u32,
 }
 
@@ -375,9 +373,7 @@ fn tally(modules: &[ModuleReport], id: ModuleId) -> Tally {
         .iter()
         .find(|m| m.module == id)
         .map_or_else(Tally::default, |m| Tally {
-            present: true,
             changed: m.changed,
-            skipped: m.skipped,
             failed: m.failed,
         })
 }
@@ -396,133 +392,27 @@ pub fn session_verdict(modules: &[ModuleReport]) -> ReportVerdict {
     }
 }
 
-/// What the service reports it changed, in words. Only what it reports:
-/// nothing is claimed that the service did not do (ADR-011). `watching` is
-/// whether the service still sees programs start, which background
-/// throttling of later programs needs.
-///
-/// A session that was not fully applied says so first, then what was done,
-/// what was left alone, and what failed, with counts (GO-065).
-fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
-    if modules.is_empty() {
-        // Some toggles are shown but not yet applied by the service.
-        return "None of the optimisations this version can apply are turned on, so nothing on the system was changed.".into();
-    }
+/// What failed, in words, for a session that was not fully applied (GO-065).
+/// A session where nothing failed shows no list of what was changed: the
+/// owner asked for none on 30 December 2026. Only what the service reports.
+fn modules_text(modules: &[ModuleReport]) -> String {
     let eco = tally(modules, ModuleId::ProcessEcoqos);
     let priority = tally(modules, ModuleId::ProcessPriority);
     let power = tally(modules, ModuleId::PowerScheme);
     let net = tally(modules, ModuleId::NetworkBlocklist);
     let updates = tally(modules, ModuleId::WindowsUpdate);
     let trim = tally(modules, ModuleId::MemoryTrim);
-    // The hardware switches (ADR-026, ADR-040, ADR-042): what each did when
-    // it changed something, and its name when it did not.
     let hardware = [
-        (
-            tally(modules, ModuleId::Nagle),
-            "Nagle delay off",
-            "Nagle setting",
-        ),
-        (
-            tally(modules, ModuleId::WifiPower),
-            "Wi-Fi at maximum performance",
-            "Wi-Fi power setting",
-        ),
-        (
-            tally(modules, ModuleId::GpuPreference),
-            "high-performance GPU set for the game",
-            "GPU preference",
-        ),
-        (
-            tally(modules, ModuleId::DiskSleep),
-            "hard disks kept spinning",
-            "Hard disk setting",
-        ),
+        (tally(modules, ModuleId::Nagle), "Nagle setting"),
+        (tally(modules, ModuleId::WifiPower), "Wi-Fi power setting"),
+        (tally(modules, ModuleId::GpuPreference), "GPU preference"),
+        (tally(modules, ModuleId::DiskSleep), "Hard disk setting"),
     ];
-    let verdict = session_verdict(modules);
-    let failures = verdict != ReportVerdict::Full;
-
-    let mut done = Vec::new();
-    if power.changed > 0 {
-        done.push("High Performance power plan on".to_owned());
-    }
-    if updates.changed > 0 {
-        done.push("Windows Update paused".to_owned());
-    }
-    if net.changed > 0 {
-        done.push(format!("internet cut for {}", programs(net.changed)));
-    }
-    for (count, did, _) in &hardware {
-        if count.changed > 0 {
-            done.push((*did).to_owned());
-        }
-    }
-    if eco.changed > 0 {
-        done.push(format!("EcoQoS on {}", apps(eco.changed)));
-    }
-    // The home card has room for about five lines, so the second count
-    // leans on the first: "EcoQoS on 82 background apps, lower priority
-    // on 73".
-    if priority.changed > 0 && eco.changed > 0 {
-        done.push(format!("lower priority on {}", priority.changed));
-    } else if priority.changed > 0 {
-        done.push(format!("lower priority on {}", apps(priority.changed)));
-    }
-    if trim.changed > 0 && eco.changed + priority.changed > 0 {
-        done.push(format!("memory trimmed on {}", trim.changed));
-    } else if trim.changed > 0 {
-        done.push(format!("memory trimmed on {}", apps(trim.changed)));
-    }
-    let background_on = eco.present || priority.present || trim.present;
-    let mut text = match verdict {
+    let mut text = match session_verdict(modules) {
+        ReportVerdict::Full => return String::new(),
         ReportVerdict::Partial => "Partly applied. ".to_owned(),
         ReportVerdict::Failed => "Nothing could be applied. ".to_owned(),
-        ReportVerdict::Full => String::new(),
     };
-    if !done.is_empty() {
-        let joined = done.join(", ");
-        let mut chars = joined.chars();
-        let first = chars
-            .next()
-            .map(|c| c.to_uppercase().collect::<String>())
-            .unwrap_or_default();
-        text.push_str(&format!("{first}{}.", chars.as_str()));
-    } else if !failures && background_on && watching {
-        text.push_str(
-            "No background apps needed throttling so far; any that start are throttled then.",
-        );
-    } else if !failures && background_on {
-        text.push_str("No background apps were throttled.");
-    } else if !failures {
-        text.push_str("Nothing on the system needed changing.");
-    }
-    // What was left alone, so a count that looks small is not a surprise.
-    let left_alone = eco.skipped.max(priority.skipped);
-    if eco.changed + priority.changed > 0 && left_alone > 0 {
-        text.push_str(&format!(
-            " {} {} left alone.",
-            apps(left_alone),
-            was(left_alone)
-        ));
-    }
-    // True whatever the block's scope: a session that cuts only the app
-    // updaters leaves every other program online too.
-    if net.changed > 0 && net.skipped > 0 {
-        text.push_str(&format!(
-            " {} other {} the internet.",
-            net.skipped,
-            if net.skipped == 1 {
-                "program keeps"
-            } else {
-                "programs keep"
-            }
-        ));
-    }
-    if power.present && power.changed == 0 && power.failed == 0 {
-        text.push_str(" Power plan unchanged (see the service log).");
-    }
-    if updates.present && updates.changed == 0 && updates.failed == 0 {
-        text.push_str(" Windows Update unchanged (see the service log).");
-    }
     // What failed, and that a failed change was left as it was.
     if net.failed > 0 && net.changed == 0 {
         text.push_str(
@@ -538,7 +428,7 @@ fn modules_text(modules: &[ModuleReport], watching: bool) -> String {
     if updates.failed > 0 {
         text.push_str(" Windows Update could not be paused (see the service log).");
     }
-    for (count, _, name) in &hardware {
+    for (count, name) in &hardware {
         if count.failed > 0 {
             text.push_str(&format!(
                 " {name} could not be changed and was left as it was."
@@ -631,14 +521,14 @@ const BLOCK_OVERRIDDEN: &str = "Another firewall may let blocked programs online
 /// the network module's counts no longer say what is so. Empty when they
 /// changed nothing and nothing failed, as "nothing needed changing" would not
 /// be true of such a session.
-fn without_network(modules: &[ModuleReport], watching: bool) -> String {
+fn without_network(modules: &[ModuleReport]) -> String {
     let others: Vec<ModuleReport> = modules
         .iter()
         .filter(|m| m.module != ModuleId::NetworkBlocklist)
         .cloned()
         .collect();
     if others.iter().any(|m| m.changed > 0 || m.failed > 0) {
-        modules_text(&others, watching)
+        modules_text(&others)
     } else {
         String::new()
     }
@@ -660,12 +550,11 @@ fn shown_verdict(status: &ServiceStatus) -> ReportVerdict {
 }
 
 pub fn status_text(status: &ServiceStatus) -> String {
-    let watching = !status.issues.contains(&ServiceIssue::DetectionUnavailable);
     let block_ended = status.issues.contains(&ServiceIssue::NetworkRulesLost);
     let applied = if block_ended {
-        without_network(&status.modules, watching)
+        without_network(&status.modules)
     } else {
-        modules_text(&status.modules, watching)
+        modules_text(&status.modules)
     };
     // After a Stop the modules are gone, so what was put back comes from the
     // restore report (GO-065).
@@ -754,7 +643,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         // First, for the same reason.
         text = format!("{BLOCK_OVERRIDDEN} {}", text.trim_end()).replace("  ", " ");
     }
-    text
+    text.replace("  ", " ").trim().to_owned()
 }
 
 fn rejection_text(reason: &RejectReason) -> String {
@@ -922,131 +811,76 @@ mod tests {
     }
 
     #[test]
-    fn active_without_modules_says_nothing_changed() {
-        let text = status_text(&status(CoreState::Active, true));
-        assert!(text.starts_with("Session active."));
-        assert!(text.contains("nothing on the system was changed"));
-    }
-
-    #[test]
-    fn active_text_says_what_the_background_policy_did() {
+    fn a_session_where_nothing_failed_lists_nothing() {
+        // The owner asked on 30 December 2026 for no list of what was done.
         let mut s = status(CoreState::Active, true);
+        assert_eq!(status_text(&s), "Session active.");
         let report = ModuleReport::from_counts;
         s.modules = vec![
-            report(ModuleId::ProcessEcoqos, 0, 2, 0),
-            report(ModuleId::ProcessPriority, 0, 2, 0),
+            report(ModuleId::PowerScheme, 0, 1, 0),
+            report(ModuleId::WindowsUpdate, 1, 0, 0),
+            report(ModuleId::NetworkBlocklist, 4, 119, 0),
+            report(ModuleId::ProcessEcoqos, 35, 7, 0),
+            report(ModuleId::ProcessPriority, 29, 7, 0),
+            report(ModuleId::MemoryTrim, 36, 0, 0),
+            report(ModuleId::Nagle, 1, 0, 0),
         ];
-        assert!(status_text(&s).contains("any that start are throttled then"));
-        // Without game detection nothing is throttled later, so it is not
-        // promised.
+        assert_eq!(status_text(&s), "Session active.");
+        s.game = game(true);
+        assert_eq!(status_text(&s), "Following Racer.");
+        // Without game detection, what that means is still said.
         s.issues = vec![ServiceIssue::DetectionUnavailable];
-        let text = status_text(&s);
-        assert!(text.contains("No background apps were throttled."));
-        assert!(!text.contains("throttled then"), "{text}");
-        assert!(!text.contains("No further programs"), "{text}");
-        let throttle_only = s.modules.clone();
-        s.modules = vec![ModuleReport::from_counts(
-            ModuleId::NetworkBlocklist,
-            3,
-            0,
-            0,
-        )];
         let text = status_text(&s);
         assert!(
             text.contains("No further programs will be cut off."),
             "{text}"
         );
-        s.modules = throttle_only;
-        s.issues.clear();
-        s.modules = vec![
-            report(ModuleId::ProcessEcoqos, 2, 0, 0),
-            report(ModuleId::ProcessPriority, 1, 1, 0),
-        ];
-        let text = status_text(&s);
-        assert!(
-            text.contains("EcoQoS on 2 background apps, lower priority on 1."),
-            "{text}"
-        );
-        assert!(!text.contains("could not"));
-        s.modules[1] = report(ModuleId::ProcessPriority, 1, 0, 1);
-        let text = status_text(&s);
-        assert!(
-            text.contains(
-                "Priority could not be lowered on 1 background app; it was left as it was."
-            ),
-            "{text}"
-        );
-
-        s.modules = vec![report(ModuleId::PowerScheme, 1, 0, 0)];
-        assert!(status_text(&s).contains("High Performance power plan on."));
-        s.modules = vec![report(ModuleId::PowerScheme, 0, 1, 0)];
-        let text = status_text(&s);
-        assert!(
-            text.contains("Nothing on the system needed changing."),
-            "{text}"
-        );
-        assert!(
-            text.contains("Power plan unchanged (see the service log)."),
-            "{text}"
-        );
-        // Without EcoQoS the priority count says what it counts.
-        s.modules = vec![report(ModuleId::ProcessPriority, 3, 0, 0)];
-        assert!(status_text(&s).contains("Lower priority on 3 background apps."));
-
-        // The memory trim (ADR-049), alone and with the throttle.
-        s.modules = vec![report(ModuleId::MemoryTrim, 4, 1, 0)];
-        let text = status_text(&s);
-        assert!(
-            text.contains("Memory trimmed on 4 background apps."),
-            "{text}"
-        );
-        s.modules = vec![
-            report(ModuleId::ProcessEcoqos, 2, 0, 0),
-            report(ModuleId::ProcessPriority, 2, 0, 0),
-            report(ModuleId::MemoryTrim, 2, 0, 1),
-        ];
-        let text = status_text(&s);
-        assert!(
-            text.contains("EcoQoS on 2 background apps, lower priority on 2, memory trimmed on 2."),
-            "{text}"
-        );
-        assert!(
-            text.contains("Memory could not be trimmed on 1 background app."),
-            "{text}"
-        );
-        // Started with nothing to trim yet, it says later ones will be.
-        s.modules = vec![report(ModuleId::MemoryTrim, 0, 0, 0)];
-        assert!(status_text(&s).contains("No background apps needed"));
+        assert!(text.contains("Game detection is unavailable"), "{text}");
     }
 
     #[test]
-    fn active_text_says_what_the_network_block_did() {
+    fn each_failure_is_said() {
         let mut s = status(CoreState::Active, true);
         let report = ModuleReport::from_counts;
-        s.modules = vec![report(ModuleId::NetworkBlocklist, 12, 140, 0)];
-        let text = status_text(&s);
-        assert!(text.contains("Internet cut for 12 programs."), "{text}");
-        assert!(!text.contains("background apps"), "{text}");
-        s.modules = vec![report(ModuleId::NetworkBlocklist, 0, 0, 1)];
-        assert!(status_text(&s).contains("Internet isolation could not start"));
-        s.modules = vec![report(ModuleId::NetworkBlocklist, 3, 0, 1)];
-        assert!(status_text(&s).contains("1 program could not be cut off and keeps the internet."));
-        s.modules = vec![
-            report(ModuleId::Nagle, 1, 0, 0),
-            report(ModuleId::WifiPower, 0, 1, 0),
-            report(ModuleId::DiskSleep, 0, 0, 1),
+        let cases = [
+            (
+                report(ModuleId::ProcessPriority, 1, 0, 1),
+                "Priority could not be lowered on 1 background app; it was left as it was.",
+            ),
+            (
+                report(ModuleId::ProcessEcoqos, 5, 0, 2),
+                "EcoQoS could not be set on 2 background apps; they were left as they were.",
+            ),
+            (
+                report(ModuleId::MemoryTrim, 2, 0, 1),
+                "Memory could not be trimmed on 1 background app.",
+            ),
+            (
+                report(ModuleId::NetworkBlocklist, 0, 0, 1),
+                "Internet isolation could not start",
+            ),
+            (
+                report(ModuleId::NetworkBlocklist, 3, 0, 1),
+                "1 program could not be cut off and keeps the internet.",
+            ),
+            (
+                report(ModuleId::DiskSleep, 0, 0, 1),
+                "Hard disk setting could not be changed",
+            ),
+            (
+                report(ModuleId::WindowsUpdate, 0, 0, 1),
+                "Windows Update could not be paused",
+            ),
+            (
+                report(ModuleId::PowerScheme, 0, 0, 1),
+                "The power plan could not be changed",
+            ),
         ];
-        let text = status_text(&s);
-        assert!(text.contains("Nagle delay off"), "{text}");
-        assert!(!text.contains("Wi-Fi"), "{text}");
-        assert!(
-            text.contains("Hard disk setting could not be changed"),
-            "{text}"
-        );
-        s.modules = vec![report(ModuleId::WindowsUpdate, 1, 0, 0)];
-        assert!(status_text(&s).contains("Windows Update paused."));
-        s.modules = vec![report(ModuleId::WindowsUpdate, 0, 0, 1)];
-        assert!(status_text(&s).contains("could not be paused"));
+        for (module, said) in cases {
+            s.modules = vec![module];
+            let text = status_text(&s);
+            assert!(text.contains(said), "{text}");
+        }
         // Rules left behind are mentioned whatever the state.
         let mut idle = status(CoreState::Idle, true);
         idle.issues = vec![ServiceIssue::NetworkRulesLeft];
@@ -1058,22 +892,17 @@ mod tests {
         let mut s = status(CoreState::Active, true);
         let report = ModuleReport::from_counts;
         // As the service reports it: nothing is blocked any more.
-        s.modules = vec![report(ModuleId::NetworkBlocklist, 0, 140, 0)];
+        s.modules = vec![
+            report(ModuleId::NetworkBlocklist, 0, 140, 0),
+            report(ModuleId::WindowsUpdate, 1, 0, 0),
+        ];
         s.issues = vec![ServiceIssue::NetworkRulesLost];
         assert_eq!(
             status_text(&s),
             "The network block ended: Windows no longer holds its rules. Stop and Start again to block. Session active."
         );
         assert_eq!(shown_verdict(&s), ReportVerdict::Partial);
-        // What else the session did is still said, and nothing of the block.
-        s.modules.push(report(ModuleId::WindowsUpdate, 1, 0, 0));
-        let text = status_text(&s);
-        assert!(
-            text.ends_with("Session active. Windows Update paused."),
-            "{text}"
-        );
         // With a rule left behind, it is not said that Windows holds none.
-        s.modules.pop();
         s.issues.push(ServiceIssue::NetworkRulesLeft);
         let text = status_text(&s);
         assert!(
@@ -1147,7 +976,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_not_fully_applied_says_so_first_with_counts() {
+    fn a_session_not_fully_applied_says_so_first() {
         let mut s = status(CoreState::Active, true);
         let report = ModuleReport::from_counts;
         s.modules = vec![
@@ -1156,62 +985,21 @@ mod tests {
             report(ModuleId::ProcessEcoqos, 5, 0, 2),
         ];
         let text = status_text(&s);
-        assert!(
-            text.starts_with("Session active. Partly applied. "),
-            "{text}"
+        assert_eq!(
+            text,
+            "Session active. Partly applied. Windows Update could not be paused (see the service log). EcoQoS could not be set on 2 background apps; they were left as they were."
         );
-        assert!(text.contains("High Performance power plan on, EcoQoS on 5 background apps."));
-        assert!(
-            text.contains("Windows Update could not be paused"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "EcoQoS could not be set on 2 background apps; they were left as they were."
-            ),
-            "{text}"
-        );
-
-        // Nothing changed and something failed: no claim that nothing needed
-        // changing, even with a module that only left things alone first.
         s.modules = vec![
             report(ModuleId::PowerScheme, 0, 1, 0),
             report(ModuleId::NetworkBlocklist, 0, 0, 1),
         ];
         let text = status_text(&s);
-        assert!(text.contains("Nothing could be applied."), "{text}");
-        assert!(!text.contains("needed changing"), "{text}");
-        assert!(text.contains("Power plan unchanged"), "{text}");
         assert!(
-            text.contains("Internet isolation could not start"),
+            text.starts_with(
+                "Session active. Nothing could be applied. Internet isolation could not start"
+            ),
             "{text}"
         );
-    }
-
-    #[test]
-    fn what_was_left_alone_is_counted() {
-        let mut s = status(CoreState::Active, true);
-        let report = ModuleReport::from_counts;
-        s.modules = vec![
-            report(ModuleId::ProcessEcoqos, 2, 3, 0),
-            report(ModuleId::ProcessPriority, 2, 3, 0),
-            report(ModuleId::NetworkBlocklist, 12, 140, 0),
-            report(ModuleId::WindowsUpdate, 0, 1, 0),
-        ];
-        let text = status_text(&s);
-        assert!(
-            text.contains("3 background apps were left alone."),
-            "{text}"
-        );
-        assert!(
-            text.contains("140 other programs keep the internet."),
-            "{text}"
-        );
-        assert!(text.contains("Windows Update unchanged"), "{text}");
-        // All of it is a full success: nothing failed.
-        assert!(!text.contains("Partly applied"), "{text}");
-        s.modules = vec![report(ModuleId::ProcessEcoqos, 1, 1, 0)];
-        assert!(status_text(&s).contains("1 background app was left alone."));
     }
 
     #[test]
@@ -1279,34 +1067,6 @@ mod tests {
             status_text(&s),
             "3 changes could not be put back yet. Select Restore settings to try again."
         );
-    }
-
-    /// The counts of the 19 December Apex Legends session, whose text ran
-    /// into the Stop button. The home card has room for about five lines of
-    /// about 60 characters.
-    #[test]
-    fn a_busy_session_fits_the_home_card() {
-        let mut s = status(CoreState::Active, true);
-        s.game = Some(SessionGame {
-            id: "apex".into(),
-            display_name: "r5apex_dx12".into(),
-            running: true,
-            foreground: true,
-        });
-        let report = ModuleReport::from_counts;
-        s.modules = vec![
-            report(ModuleId::PowerScheme, 0, 1, 0),
-            report(ModuleId::WindowsUpdate, 1, 0, 0),
-            report(ModuleId::NetworkBlocklist, 4, 134, 0),
-            report(ModuleId::ProcessEcoqos, 82, 16, 0),
-            report(ModuleId::ProcessPriority, 73, 16, 0),
-        ];
-        let text = status_text(&s);
-        assert_eq!(
-            text,
-            "Following r5apex_dx12. Windows Update paused, internet cut for 4 programs, EcoQoS on 82 background apps, lower priority on 73. 16 background apps were left alone. 134 other programs keep the internet. Power plan unchanged (see the service log)."
-        );
-        assert!(text.chars().count() <= 260, "{}", text.chars().count());
     }
 
     #[test]

@@ -28,10 +28,10 @@ Game Optimizer is proprietary software. Please do not pass the package on.
 1. **Add your games.** Open Settings, then **Games**, then **Add game…**, and pick the game's `.exe` file. The list starts empty. A session follows a game from this list.
 2. **Pick your switches.** On the home page, open a category and turn switches on or off. They are locked while a session runs.
 3. **Select START OPTIMISATION.** If **Game-only internet isolation** is on, your other programs lose the internet as the session starts. To let an app keep it, add it first under Settings, [Ignore network isolation](#apps-that-keep-their-internet).
-4. **Play.** The card at the top says **Console Mode Active** and lists what was changed, for example "EcoQoS on 12 background apps".
+4. **Play.** The card at the top says **Console Mode Active**. It lists nothing more unless something failed. The service log records each change.
 5. **Stop.** Select **STOP OPTIMISATION**, or just close the game. Your settings are put back 30 seconds after the game closes.
 
-The card says **Console Mode Partly Active** when some changes could not be made. The reason is in the service log; see [Getting help](#getting-help).
+The card says **Console Mode Partly Active** when some changes could not be made, and says which. The details are in the service log; see [Getting help](#getting-help).
 
 ## What each switch does
 
