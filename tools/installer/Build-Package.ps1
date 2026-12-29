@@ -50,6 +50,10 @@ New-Item -ItemType Directory -Force $pkg | Out-Null
 foreach ($f in 'game-optimizer.exe', 'game-optimizer-service.exe') {
   $from = Join-Path $release $f
   if (-not (Test-Path $from)) { throw "$from is missing. Build first, or drop -NoBuild." }
+  # A clean Windows has no Visual C++ runtime, so neither program may ask for
+  # it (.cargo\config.toml builds it in).
+  $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($from))
+  if ($text -match '(?i)(vcruntime|msvcp)\d+\w*\.dll') { throw "$f needs $($Matches[0]), which a clean Windows does not have." }
   Copy-Item $from $pkg
 }
 Copy-Item (Join-Path $PSScriptRoot 'Install.ps1'), (Join-Path $PSScriptRoot 'Uninstall.ps1'), (Join-Path $PSScriptRoot '..\support\Collect-Diagnostics.ps1') $pkg

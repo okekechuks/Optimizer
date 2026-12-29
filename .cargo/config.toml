@@ -1,0 +1,6 @@
+# The Microsoft C runtime is built into the programs, so they start on a PC
+# without the Visual C++ redistributable (GO-077). Build-Package.ps1 refuses
+# a program that still asks for it. A RUSTFLAGS environment variable would
+# replace these flags.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
