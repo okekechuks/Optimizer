@@ -2409,6 +2409,70 @@ mod tests {
     // never during it. For a rule that spares loopback only another machine
     // can show that, and the tests reach none.
 
+    /// An address on the local link that nothing should hold, on the first
+    /// interface with a link-local address of its own. Such a target is off
+    /// this PC and needs no IPv6 route. `None` when no interface has one.
+    fn unused_link_local() -> Option<std::net::SocketAddr> {
+        use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+        let nobody = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x5afe, 0x5afe, 0x5afe, 0x5afe);
+        (1..=64).find_map(|interface| {
+            let target = SocketAddr::V6(SocketAddrV6::new(nobody, 9, 0, interface));
+            // A UDP connect only picks the address to send from.
+            let socket = UdpSocket::bind("[::]:0").ok()?;
+            socket.connect(target).ok()?;
+            match socket.local_addr().ok()? {
+                SocketAddr::V6(local) if local.ip().is_unicast_link_local() => Some(target),
+                _ => None,
+            }
+        })
+    }
+
+    #[test]
+    fn a_rule_refuses_ipv6_to_another_address_on_the_local_link() {
+        use std::io::Write;
+        let Some(_one) = start() else { return };
+        // Not `eprintln!`, which the test harness hides: a plain run must
+        // show whether this was tested.
+        let Some(offsite) = unused_link_local() else {
+            let _ = writeln!(std::io::stderr(), "skipped: no IPv6 link-local address");
+            return;
+        };
+        let scratch = Scratch::new("link-local");
+        let exe = std::env::current_exe().unwrap();
+        let named = scratch.0.join("link-helper.exe");
+        let other = scratch.0.join("link-other-helper.exe");
+        std::fs::copy(&exe, &named).unwrap();
+        std::fs::copy(&exe, &other).unwrap();
+        let native = native_path_of(&named);
+        let targets = [offsite];
+        let before = outcomes(&named, &targets).remove(0);
+        assert_ne!(before, BLOCKED, "nothing blocks it yet");
+
+        let mut engine = open();
+        let conditions = [Condition::NativeApp(&native), Condition::NotLoopback];
+        let keys = engine
+            .add_filters(&[FilterSpec {
+                name: "Game Optimizer test: block the local link over IPv6",
+                layer: Layer::ConnectV6,
+                action: Action::Block,
+                conditions: &conditions,
+            }])
+            .unwrap();
+        let during = outcomes(&named, &targets).remove(0);
+        // A copy of the same file elsewhere is not refused.
+        let beside = outcomes(&other, &targets).remove(0);
+        engine.delete_filters(&keys).unwrap();
+        assert!(engine.owned_filters().unwrap().is_empty());
+        let after = outcomes(&named, &targets).remove(0);
+        let _ = writeln!(
+            std::io::stderr(),
+            "IPv6 link-local: before {before}, blocked {during}, copy {beside}, after {after}"
+        );
+        assert_eq!(during, BLOCKED);
+        assert_ne!(beside, BLOCKED);
+        assert_ne!(after, BLOCKED);
+    }
+
     #[test]
     fn a_rule_refuses_ipv6_that_leaves_the_pc() {
         use std::io::{ErrorKind, Write};
