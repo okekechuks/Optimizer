@@ -90,7 +90,7 @@ Build d6e5b47 (protocol 11) was installed later that day. No game was running, s
 - **Kernel anti-cheats** other than those above (Riot Vanguard, FACEIT, ESEA, nProtect GameGuard, Ricochet, ACE): protected by name and folder, but no session has been run with them. Expect them to work the same way, because Game Optimizer touches neither the game nor its anti-cheat. They are not tested.
 - **Games that run in another Windows session or as administrator:** the service leaves other sessions alone, and an elevated game is not something it changes.
 - **The internet block during a match:** run through one full Fortnite match and about an hour of Apex Legends on 26 December 2026, with no lag or disconnects reported. Other games have not been tried with it.
-- **Third-party firewalls and VPNs:** not tested. Conflicts with them are not detected or reported.
+- **Third-party firewalls and VPNs:** the block held in one live run with NetLimiter and Windscribe running, their settings not examined. A rule of another program that would override the block is reported (ADR-048), but none has been set up to try that live.
 - **A vendor's own updater** being cut off while it downloads: only the stand-in above was tried.
 - **PresentMon during a benchmark** (docs/BENCHMARK.md) reads the game's frame events through event tracing, which is the method of common overlays. It has not been run beside these anti-cheats yet. Stop if a game warns about it.
 

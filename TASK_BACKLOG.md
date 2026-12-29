@@ -461,11 +461,13 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - Kill UI, crash service, interrupt apply/restore, reboot mid-session.
 - **Acceptance:** WFP and non-WFP restoration behave according to the recovery design.
 - **Status:** Run on 25 December 2026 (ADR-045, `tools/recovery/Test-CrashRecovery.ps1`). Live, mid-session with the background throttle and update hold: the app killed (the session went on, the app reconnected), then the service killed. Its WFP filters went from 9 references to 0 at once, the service came back after 5.9 s, and startup recovery restored 23 changes in 9 ms. Windows Update values and every process priority were back as before. Every other row of the failure matrix has a test or an earlier live run, listed in ADR-045. Not run: a Windows restart or shutdown during a session (owner steps in ADR-045), and a forced ETW event loss. **25 December 2026, later:** on build d6e5b47 the service was killed mid-session with the full network block on. No filter of the product was left, 71 changes were restored, and the startup sweep put back a program that had inherited Below Normal.
+- **Done (29 December 2026).** A restart during a session was run on 25 December (build 3e32e2e), which this entry had not recorded, and again on build 4d96bf0 with the Nagle and hard disk switches on: everything was put back (ADR-045). Limits: Shut down during a session is not tested, with or without Fast Startup, and a real process-event loss has never been forced.
 
 ### GO-074 — Test game and anti-cheat compatibility
 - Test representative games/launchers/anti-cheat combinations.
 - **Acceptance:** known issues and unsupported combinations are documented; no injection or bypass is used.
 - **Status:** Documented in `docs/COMPATIBILITY.md` (25 December 2026) from the service log and live runs: Apex Legends under Easy Anti-Cheat (two sessions, followed and restored; the owner mentioned no anti-cheat message after playing), Fortnite under Easy Anti-Cheat and BattlEye (followed once listed), and the test games. Known issue found and fixed (ADR-046): a game not in the list could be throttled when not in front, as Fortnite was on 10 December, where Easy Anti-Cheat refused the priority change. Programs started by a game launcher are now protected. Not tested: kernel anti-cheats other than Easy Anti-Cheat and BattlEye, and PresentMon beside an anti-cheat.
+- **Done (29 December 2026).** docs/COMPATIBILITY.md lists the games and anti-cheats run, the known issues and what is not tested, and the product injects nothing. Since the note above, Apex's anti-cheat was corrected to EA Anticheat, and Fortnite and Apex were run with the internet block on (26 December). Limit: only those two games' anti-cheats have been run.
 
 ### GO-075 — Installer and upgrade/uninstall
 - Package UI, service, assets, config migration and uninstall cleanup.
@@ -513,6 +515,7 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **M6:** approved UI controls map to service-reported state.
   - 27 December 2026: passed. All six tasks done on review (GO-060 to GO-065); limits are in each task.
 - **M7:** compatibility, performance, recovery, signing, and release checks pass.
+  - 29 December 2026: not passed. GO-071, GO-073 and GO-074 are done. Open: GO-072 (game runs) and GO-077 (clean install). Signing waits for a public release (ADR-047).
 
 ## Later features (not scheduled)
 

@@ -89,7 +89,7 @@ Your settings are put back when any of these happens:
 
 - You select **STOP OPTIMISATION** or tray **Exit**.
 - The game has been closed for 30 seconds.
-- Windows shuts down or restarts.
+- Windows restarts or shuts down. Shut down during a session has not been tested, especially with Windows Fast Startup on, so select **STOP OPTIMISATION** before you shut down.
 - The service crashes. Windows restarts it after 5 seconds, and it puts back everything in its journal before doing anything else. Windows does this for two crashes. After a third within a day the service stays stopped until the PC restarts or someone starts it. Network rules end at once, because they live only as long as the service process.
 
 When it is done, the card says, for example, "Settings restored: 23 changes put back." After a restart of Windows you normally see no such line, because the settings are put back before Windows closes.
