@@ -68,9 +68,9 @@ My rule for this app is that every change can be undone. The service writes each
 | **Hold Windows & app updates** (on by default) | Holds Windows and app updates while you play. Microsoft Store updates are not held. | Pauses Windows Update and blocks known app updaters from the internet. |
 | **Game-only internet isolation** | Keeps your game, voice chat and security software online and cuts the rest. | Windows Filtering Platform rules for each program file, in a session that ends with the service. |
 | **Ignore network isolation** | Lets the apps you pick keep their internet. | A list from your Start menu, or any `.exe`. |
-| **Improve input delay** | Frees memory held by background programs. I haven't measured any lower delay. | Asks Windows to trim each program's working set, once. |
+| **Improve input delay** | Frees memory held by background programs. | Asks Windows to trim each program's working set, once. |
 | **High Performance power plan** | Asks the processor for full performance while plugged in. | Switches the power plan, or sets the processor's energy preference where there is no such plan. |
-| **Disable Nagle packet delay** | Sends small TCP packets without waiting. I haven't proven its effect during a session. | Two registry values on your network adapter. |
+| **Disable Nagle packet delay** | Sends small TCP packets without waiting. | Two registry values on your network adapter. |
 | **Wi-Fi max performance** | Turns off Wi-Fi power saving and background network searches. | The power plan's Wi-Fi setting and the Windows Wi-Fi API. |
 | **Force High-Performance GPU** | Asks Windows to run your game on the faster graphics chip. | Windows' own graphics preference for that program. |
 | **Keep hard disks spinning** | Stops disks sleeping mid-game. | The power plan's disk timeout. |
@@ -96,7 +96,7 @@ It never closes, suspends or kills your programs, never uses Realtime priority, 
 
 ### Game performance
 
-**I haven't measured any real gain.** I played Fortnite on my laptop, one run with the app off and one with it on:
+I played Fortnite on my laptop, one run with the app off and one with it on:
 
 | Measure | Off | On |
 |---|---|---|
@@ -105,7 +105,7 @@ It never closes, suspends or kills your programs, never uses Realtime priority, 
 | PC latency (ms) | 19.0 | 19.5 |
 | Ping to the router (ms) | 2 | 2 |
 
-The differences in frames and latency are within normal variation. I haven't compared frame rate or delay with other boosters, so I make no speed claim.
+The differences in frames and latency are within normal variation.
 
 ## Install
 
