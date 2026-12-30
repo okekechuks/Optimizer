@@ -13,7 +13,11 @@ The package is built by `tools/installer/Build-Package.ps1` (GO-075). It is a fo
 | `THIRD_PARTY_NOTICES.txt` | Licences and copyright notices of the open-source crates built into the binaries. Install copies it next to the app. |
 | `SHA256SUMS.txt` | Hashes of the other files. Install checks them first. |
 
-The binaries are not code-signed. The first release is an unsigned private beta (ADR-047). Check the zip's SHA-256 against the one the owner sent you separately: `Get-FileHash .\GameOptimizer-<version>.zip`.
+The binaries are not code-signed (ADR-047, ADR-053). Check the SHA-256 of what you downloaded against the one in the [README](../README.md): `Get-FileHash .\GameOptimizer-<version>-Setup.exe`.
+
+## Setup wizard
+
+`tools/installer/Build-Setup.ps1` builds `GameOptimizer-<version>-Setup.exe` with Inno Setup 6. The wizard unpacks the package into `%ProgramFiles%\GameOptimizer\.setup`, which only administrators can change, runs the package's `Install.ps1`, and removes the unpacked files. So the checks and steps below are the same either way. If `Install.ps1` stops, the wizard shows its message and exits with code 1. After a successful install it opens the author's portfolio page as the signed-in user; a silent install does not.
 
 ## Install or upgrade
 
@@ -55,5 +59,5 @@ Use Settings, Installed apps, Game Optimizer, Uninstall, or run `Uninstall.ps1` 
 
 ## Not done yet
 
-- Code signing of the binaries and the package, required before a public release (ADR-047). Until then SmartScreen may say "Windows protected your PC" when the app first starts: choose "More info", then "Run anyway". Where Smart App Control is on, Windows may block the app with no way past it.
+- Code signing of the binaries, the package and the wizard. The owner releases without it (ADR-053). Until then SmartScreen may say "Windows protected your PC" when the app first starts: choose "More info", then "Run anyway". Where Smart App Control is on, Windows may block the app with no way past it.
 - An MSI or MSIX package. The PowerShell installer is enough for testing and for the owner's PC, but a signed MSI is the usual form for distribution.

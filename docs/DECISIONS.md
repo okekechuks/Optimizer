@@ -1217,3 +1217,15 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Decision:** the service keeps the paths games have run from in `game-paths.json` in its data folder (at most 32). At Start, with the switch on, it sets the preference for each remembered path whose program is still on the game list and on disk. It is journaled and restored as before. A game not seen before is handled as before.
 - **Limit:** the path is learnt in a session with the switch on, so a game's first such session still races.
 - **On the development PC:** Fortnite already has the preference, so nothing changes.
+
+## ADR-053 — Public repository and public beta download
+
+- **Status:** Decided by the product owner, 30 December 2026. Amends ADR-014 and ADR-047.
+- **Date:** 30 December 2026
+- **Context:** the owner is showing the project in a portfolio and wants people to install it.
+- **Decision:**
+  - The repository will be made public. The product stays proprietary, all rights reserved, with no LICENSE file.
+  - An unsigned setup wizard is offered for download from a Google Drive link in the README. This replaces "there is no public download page" and "a certificate is required before any public release" (ADR-047).
+  - The wizard runs the package's own `Install.ps1` and opens the owner's portfolio page after a successful install.
+  - The hand-run test files (`crates/process-engine/tests`, `Test-Benchmark.ps1`, `tools/recovery`) were removed at the owner's request. They are in the git history. The automated tests stay.
+- **Consequences:** people who download it meet SmartScreen warnings, and PCs with Smart App Control may block it. The product has been installed on one PC only (GO-077 is open). No written terms of use exist for people who download it. Slint's attribution is met by the About page, so ADR-014's Slint choice stands.

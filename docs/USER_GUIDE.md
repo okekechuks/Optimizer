@@ -17,11 +17,11 @@ Game Optimizer makes temporary changes to Windows while you play, then puts ever
 
 ## Install
 
-See [INSTALL.md](INSTALL.md). In short: unzip the package, right-click `Install.ps1`, choose **Run with PowerShell**, and accept the administrator prompt. Install puts a Windows service called Game Optimizer Service in `C:\Program Files\GameOptimizer`, and adds the app to the Start menu.
+See [INSTALL.md](INSTALL.md). In short: run `GameOptimizer-0.1.0-Setup.exe` and accept the administrator prompt. Or unzip the package, right-click `Install.ps1` and choose **Run with PowerShell**. Install puts a Windows service called Game Optimizer Service in `C:\Program Files\GameOptimizer`, and adds the app to the Start menu.
 
-This is a private beta and the app is not code-signed. When it first starts, SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**. If Smart App Control is on, Windows may block the app entirely; tell the person who sent it to you. Before installing, you can check the zip against the SHA-256 they sent you separately: `Get-FileHash .\GameOptimizer-0.1.0.zip`.
+This is a beta and it is not code-signed. SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**. If Smart App Control is on, Windows may block it entirely. Before installing, you can check the file against the SHA-256 in the [README](../README.md): `Get-FileHash .\GameOptimizer-0.1.0-Setup.exe`.
 
-Game Optimizer is proprietary software. Please do not pass the package on.
+Game Optimizer is proprietary software, all rights reserved.
 
 ## Your first session
 
@@ -143,7 +143,7 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 - **A program that starts during a session** can connect for a few seconds, until the app notices it. One that runs only briefly may not be blocked at all. This applies to the internet block and to the updaters the update hold cuts off.
 - **Keyboard.** While the list of offline programs or the list of apps to add is open, Tab can still reach the controls behind it.
 - **Microsoft Store updates** are not held by **Hold Windows & app updates**, and it does not promise to stop Edge and Microsoft 365 updates that Delivery Optimization downloads.
-- **Measured gains.** The benchmark tools exist (see [BENCHMARK.md](BENCHMARK.md)), but there are no measured game results yet. No speed-up is claimed.
+- **Measured gains.** In Fortnite on one PC, no significant gain in frame rate, input delay or ping was measured (30 December 2026). No speed-up is claimed.
 - **Not yet tested:** shutting down during a session (a restart was tested), a restart of the Windows filtering service during a session, blocking connections to the internet over IPv6, a clean install on a second PC, a desktop PC, and a laptop on battery.
 - **Newest changes.** The latest fixes of 25 December 2026 have not been tried live: a greyed-out button now ignores the keyboard and screen readers, a program started through a short (8.3) file path is matched by its full name, and the app no longer misses one of its checks for newly started programs. An app added under **Ignore network isolation** has not yet been checked live for keeping its internet.
 - **Several users on one PC.** Any signed-in user can start or stop a session.
@@ -158,6 +158,6 @@ Uninstalling also stops the service, which ends its network rules. See [INSTALL.
 
    It saves `GameOptimizer-diagnostics-<date>.zip` on your desktop. It needs no administrator rights and sends nothing anywhere. It holds the service log, your game list, your app settings, the installed version and a short system report. Read it before you share it: it names programs you run.
 2. Note what you did, what you expected and what happened, and the time.
-3. Send both through the support channel you got the package from.
+3. Open an issue on the project's GitHub page and describe it. The page is public: attach the zip only if you are happy for anyone to read it.
 
 To read the log yourself, open `C:\ProgramData\GameOptimizer\logs\service.log` in Notepad. Each line starts with a Unix time stamp. A session starts with a line such as `session 24: preparing`. The changes it made follow, then `session 24: restoring` with the reason, and what was put back.

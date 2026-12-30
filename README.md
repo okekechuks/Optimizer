@@ -1,138 +1,166 @@
-# Game Optimizer — Project Documentation
+# Game Optimizer
 
-**Documentation version:** 0.1.0  
-**Status:** M0 done; M1 implemented (UI, tray, service, IPC, session state); M2 implemented: sessions follow a game from the user's game list (the one in the foreground when several run) and restore 30 s after it closes. M3 done, with accepted limits: a recovery journal records every change before it is made and restores unfinished changes after a crash or restart (network rules need no record: they end with the service). A session can lower the priority of and set EcoQoS on every program the classifier does not protect, except the one in use ("Throttle idle apps", on by default, ADR-032), hold Windows and app updates (on by default, ADR-041; Microsoft Store app updates are not held, and Edge and Microsoft 365 updates that Delivery Optimization downloads are not promised to be stopped), switch to the High performance power plan while plugged in (off by default), and trim background programs' memory once ("Improve input delay", off by default, ADR-049; benefit not measured). Stop restores these. It also restores programs that inherited the lower priority, within the limits in ADR-033 (shown live on build d6e5b47). M4 step 1 implemented, with open checks: "Game-only internet isolation" (off by default) cuts the internet of the program files that the allowlist does not keep online (ADR-031). A rule of another firewall that overrides the block is reported in source (ADR-048); not yet run against one. M5 implemented, with open checks: CPU, GPU and RAM tiles; the "CPU temp" figure is not proven to be the CPU's own sensor; it matched OMEN Gaming Hub once, at light load. The Nagle, Wi-Fi power, GPU preference and hard disk switches were re-enabled at the owner's request on 27 December 2026; each was applied and put back live on build 7d18d17 with a stand-in game; no effect on a real game is measured. The throttle, the update hold and the internet block ran live on 25 December with Fortnite in the lobby, on the installed build of commit dcfac37; on 26 December the block ran through a full Fortnite match on build 3e32e2e and about an hour of Apex Legends on build a7c69d6, with no lag or disconnects reported. Later on 25 December build d6e5b47 was installed and run live with no game: after Stop, and after the service was killed with the block on, no network rule of the product was left, and a blocked program got no UDP reply over IPv4. The fixes made after that build were installed at the end of that day (build 3e32e2e) and have not been run live. Current source: 436 tests pass, none fail and 4 hand-run read-only ones are ignored; without administrator rights the elevated network tests and one service test return early. M6 and M7 work is tracked in [`TASK_BACKLOG.md`](TASK_BACKLOG.md).  
-**Last updated:** 25 December 2026  
-**Working product name:** Game Optimizer (name may change)
+A small Windows app that gets your PC ready for a game, then puts everything back.
 
-This documentation pack is the working source of truth for the Game Optimizer project. It records the product goals, interface requirements, selected technical direction, optimisation policies, safety rules, development workflow, task backlog, and release expectations discussed so far.
+Press **Start** and it quiets background programs, holds updates and applies the switches you chose. Press **Stop**, or close the game, and your settings return to what they were.
 
-## Start here
+**Version 0.1.0, beta.** Windows 11 24H2 or later, x64. Not code-signed. Tested on one PC.
 
-1. Read [`PROJECT_GUIDELINE.md`](PROJECT_GUIDELINE.md) for the overall product and engineering specification.
-2. Read [`docs/UI_SPEC.md`](docs/UI_SPEC.md) for the home page, category navigation, tray behaviour, and settings.
-3. Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before creating the Rust workspace or Windows service.
-4. Read [`docs/OPTIMIZATION_SAFETY.md`](docs/OPTIMIZATION_SAFETY.md) before implementing any system changes.
-5. Use [`TASK_BACKLOG.md`](TASK_BACKLOG.md) as the ordered implementation plan.
-6. Use [`docs/TESTING_RELEASE.md`](docs/TESTING_RELEASE.md) for verification and packaging requirements.
-7. Check [`docs/DECISIONS.md`](docs/DECISIONS.md) before treating an open design question as settled.
-8. Read [`CONTRIBUTING.md`](CONTRIBUTING.md) before writing code, and [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) for supported Windows versions.
-9. For users: [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) and [`docs/INSTALL.md`](docs/INSTALL.md). Before a release: [`docs/RELEASE_SECURITY_REVIEW.md`](docs/RELEASE_SECURITY_REVIEW.md).
+## Download
 
-## Product in one paragraph
+**Setup wizard:** the Google Drive link will be added here.
 
-Game Optimizer is a lightweight Windows utility intended to prepare a PC for gaming by reducing avoidable background activity, limiting unnecessary network use during a gaming session, and applying carefully selected power and resource policies. It provides a simple home page with a main optimisation action, category controls, and live CPU/GPU/RAM indicators. Closing the main window hides it in the Windows notification area; only an explicit tray **Exit** command or process termination ends the UI host. A privileged Windows service performs system-level operations and owns the recovery process.
-
-## Current technical direction
-
-- **Core language:** Rust 2024 edition.
-- **Windows integration:** `windows` crate / Windows APIs.
-- **Interface:** Slint UI (software renderer, no WebView) with a notification-area icon via `tray-icon` (ADR-009).
-- **Background engine:** Windows Service.
-- **UI-to-service communication:** secured Windows Named Pipes.
-- **Game/process awareness:** ETW-based process events with process enumeration and foreground-window context as supporting signals.
-- **Network controls:** Windows Filtering Platform (WFP). The network mode is an opt-in allowlist (ADR-031): step 1 blocks, per program file, what nothing keeps online. Strict default-deny (step 2) comes only after more testing.
-- **Background scheduling:** selective QoS / EcoQoS and carefully scoped priority changes.
-- **Performance measurement:** PresentMon and repeatable before/after benchmarks.
-- **No kernel driver, game DLL injection, or Electron-based UI is planned.**
-
-This is the selected engineering direction from the prior design discussion. Individual Windows APIs and crate choices still need prototype validation before they are considered implementation-locked.
-
-## Confirmed versus pending
-
-### Confirmed product requirements
-
-- A home page with a prominent **Start Optimisation** action.
-- Side navigation/buttons for individual optimisation categories.
-- CPU and GPU temperature/performance indicators and RAM performance/usage indicators.
-- The window's **X** action hides the app to the notification area; it does not exit the program.
-- The app can be restored from its notification-area icon.
-- The app can be fully exited from the notification-area menu or by ending its process in Task Manager.
-- Settings contain a theme selector and a checkbox for opening the app on Windows startup.
-- The app should remain lightweight and avoid consuming the resources it is meant to free.
-
-### Selected architecture direction
-
-- Rust 2024, Slint interface, Windows Service, Named Pipes, ETW, WFP, QoS/EcoQoS, and PresentMon-based measurement.
-- Reversible system changes, a durable recovery journal, and WFP dynamic sessions.
-- Conservative defaults; never use Realtime process priority or broad undocumented Windows tweaks.
-
-### Decided on 8 December 2026
-
-- Windows 11 24H2 or later, x64 only (ADR-012, docs/SUPPORT_MATRIX.md).
-- Manual start only. Blocklist network mode by default. RAM temperature only from a reliable sensor. Vendor GPU APIs decided by evaluation (ADR-013).
-- All nine draft toggles stay. Six of them are reopened for safety review and stay inactive until approved (ADR-011). A tenth, "High Performance power plan (plugged in)", was added on 9 December 2026 (ADR-025).
-
-Note, 25 December 2026: ADR-031 replaced the blocklist mode with an allowlist, off by default. Three of the ten toggles have since been removed and seven remain on screen (ADR-026, ADR-042). That is in the current source, which is not yet installed or seen on screen. Later on 25 December build d6e5b47, which has these changes, was installed and the switches were seen on screen.
-
-### Still open
-
-Updated 29 December 2026. The licence (ADR-014), the memory and CPU budgets (ADR-044) and the unsigned private beta (ADR-047) are decided.
-
-- Final iconography.
-- Whether Store app updates stay a limit of the update hold, or the Delivery Optimization cap, which could at most slow their automatic downloads, is built (GO-039).
-- Checks that need the owner or other hardware: shutting down during a session, blocking IPv6 to a remote host (needs a network with IPv6), a real High performance plan switch, whether switching to a throttled program feels immediate, and third-party firewalls.
-
-Do not silently resolve these questions in code. Record an agreed answer in `docs/DECISIONS.md` first.
-
-## Building
-
-Requirements: Windows 10/11 x64, Visual Studio Build Tools (MSVC + Windows SDK) and rustup. The toolchain is pinned in `rust-toolchain.toml`.
+To check the file you downloaded, compare its hash:
 
 ```powershell
-cargo build --release      # target\release\game-optimizer.exe
+Get-FileHash .\GameOptimizer-0.1.0-Setup.exe
+```
+
+SHA-256: added with the link.
+
+## Features
+
+Every change the service makes is written to a recovery journal first, so it can be undone, even after a crash or a restart. Network rules need no record, because Windows removes them when the service stops.
+
+| Feature | What it does during a session | How it does it |
+|---|---|---|
+| **Follows your game** | Ends the session 30 seconds after the game closes. | Windows process events (ETW), process snapshots and the foreground window. |
+| **Throttle idle apps** (on by default) | Slows background programs so the game gets the processor first. | Efficiency mode (EcoQoS) and Below Normal priority. |
+| **Hold Windows & app updates** (on by default) | Holds Windows and app updates while you play. Microsoft Store updates are not held. | Pauses Windows Update and blocks known app updaters from the internet. |
+| **Game-only internet isolation** | Keeps your game, voice chat and security software online and cuts the rest. | Windows Filtering Platform rules for each program file, in a session that ends with the service. |
+| **Ignore network isolation** | Lets the apps you pick keep their internet. | A list from your Start menu, or any `.exe`. |
+| **Improve input delay** | Frees memory held by background programs. No lower delay has been measured. | Asks Windows to trim each program's working set, once. |
+| **High Performance power plan** | Asks the processor for full performance while plugged in. | Switches the power plan, or sets the processor's energy preference where there is no such plan. |
+| **Disable Nagle packet delay** | Sends small TCP packets without waiting. Its effect during a session is not proven. | Two registry values on your network adapter. |
+| **Wi-Fi max performance** | Turns off Wi-Fi power saving and background network searches. | The power plan's Wi-Fi setting and the Windows Wi-Fi API. |
+| **Force High-Performance GPU** | Asks Windows to run your game on the faster graphics chip. | Windows' own graphics preference for that program. |
+| **Keep hard disks spinning** | Stops disks sleeping mid-game. | The power plan's disk timeout. |
+| **Live readings** | Shows CPU, GPU and RAM use, and temperatures where the PC reports them. | Windows performance counters and sensor interfaces. |
+
+It never closes, suspends or kills your programs, never uses Realtime priority, installs no driver and injects nothing into games. More detail is in the [user guide](docs/USER_GUIDE.md).
+
+## How it compares
+
+### Resource use
+
+| Tool | Memory | Processor |
+|---|---|---|
+| **Game Optimizer**, app and service | about 13 MB | 0.05 to 0.1% |
+| OMEN Gaming Hub, background process only | 75 to 79 MB | 0.75 to 1% |
+| OMEN Gaming Hub, window open | 215 MB | 2.9% |
+| Alienware Command Center | 270 MB | 0.2% |
+
+- Figures are private memory and share of the whole processor, as Task Manager shows them.
+- The first two rows are two one-minute readings on an HP Victus 15 (Ryzen 5 7535HS), with a session running and no game, on 30 December 2026.
+- The last two rows are single Task Manager readings. The Alienware one is from a different PC.
+- This is not like for like: OMEN and Alienware also control fans, lighting and performance modes, which Game Optimizer does not.
+
+### Game performance
+
+**No significant gain has been measured.** In Fortnite on the PC above, one run with the app off and one with it on:
+
+| Measure | Off | On |
+|---|---|---|
+| Frames a second | 116.5 | 118.1 |
+| 1% low, frames a second | 59.9 | 64.2 |
+| PC latency (ms) | 19.0 | 19.5 |
+| Ping to the router (ms) | 2 | 2 |
+
+The differences in frames and latency are within normal variation. Frame rate and delay have not been compared with other boosters. This project makes no speed claim.
+
+## Install
+
+### With the setup wizard
+
+1. Download `GameOptimizer-0.1.0-Setup.exe` from the link above.
+2. Close your games and run it. Windows may say "Windows protected your PC" because the beta is not code-signed: choose **More info**, then **Run anyway**. Where Smart App Control is on, Windows may block it completely.
+3. Accept the administrator prompt and follow the pages. When it finishes, the [author's portfolio](https://mycmsportfolio.vercel.app/) opens in your browser.
+
+### From GitHub
+
+You need [Git](https://git-scm.com/), [Rust](https://rustup.rs/) and Visual Studio Build Tools with the C++ workload and a Windows SDK.
+
+```powershell
+git clone https://github.com/okekechuks/OverDrive.git
+cd OverDrive
+powershell -ExecutionPolicy Bypass -File .\tools\installer\Build-Package.ps1
+powershell -ExecutionPolicy Bypass -File .\dist\GameOptimizer-0.1.0\Install.ps1
+```
+
+The first command builds the programs, and the second installs them after an administrator prompt. To build the setup wizard yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `tools\installer\Build-Setup.ps1`.
+
+### First use
+
+Open **Settings**, then **Games**, then **Add game…**, and pick your game's `.exe`. Choose your switches and press **Start**.
+
+### Remove
+
+Windows Settings, **Apps**, **Installed apps**, **Game Optimizer**, **Uninstall**. See [INSTALL.md](docs/INSTALL.md).
+
+## Tech stack
+
+| Part | Built with |
+|---|---|
+| Language | Rust, 2024 edition |
+| App window and tray | Slint with its software renderer, and `tray-icon`. No web view. |
+| Background work | A Windows service, using `windows-service` |
+| App and service talk | A secured named pipe carrying JSON, with Tokio |
+| Windows features | The `windows` crate: Filtering Platform, event tracing, power, Wi-Fi, registry |
+| Install | PowerShell scripts and an Inno Setup 6 wizard |
+| Measurement | PresentMon |
+| Checks | `cargo test`, Clippy and GitHub Actions on Windows |
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    App["App: window and tray<br/>runs as you"] -- named pipe --> Service["Service<br/>runs with system rights"]
+    Service --> Journal[("Recovery journal")]
+    Service --> Windows["Windows: network rules, priorities,<br/>power, registry, Wi-Fi"]
+    Game["Your game"] -. watched by .-> Service
+```
+
+The app only asks. The service makes every change and undoes it, so closing the app does not end a session.
+
+## Project structure
+
+```text
+crates/
+  optimizer-ui/        the app: window, tray and live readings
+  optimizer-service/   the service: sessions, changes and the recovery journal
+  optimizer-core/      the messages and session states both share
+  game-detection/      follows games: process events and the game list
+  process-engine/      decides which programs must never be touched
+  network-engine/      the Windows Filtering Platform wrapper
+tools/
+  installer/           package, setup wizard, install and uninstall
+  benchmark/           before and after game measurements
+  release/             licences and bill of materials
+  support/             diagnostics collector
+docs/                  design, safety rules, decisions and user guide
+```
+
+## Developing
+
+```powershell
+cargo build
 cargo test
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-This folder syncs with OneDrive. To keep the large `target` folder out of sync, build with `CARGO_TARGET_DIR` set to a folder outside OneDrive, for example `$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\cargo-target\booster"`.
+A debug build of the app connects to a service run in a console with `game-optimizer-service.exe run`. A release build connects only to the installed service. If your clone is in a synced folder, set `CARGO_TARGET_DIR` to a folder outside it. Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing code.
 
-Run `game-optimizer.exe --minimized` to start in the tray only, as the startup entry does.
+## Limits
 
-The service:
+- Tested on one laptop. Desktop PCs and a clean install on a second PC are not tested.
+- Not tested: shutting down during a session, blocking internet over IPv6, third-party firewalls, and anti-cheats other than Easy Anti-Cheat, BattlEye and EA Anticheat.
+- Add your games to the game list. A game the app does not recognise can be treated as a background program.
 
-```powershell
-# Development: run in a console as your own user (no admin needed). Debug UI builds connect to it.
-target\debug\game-optimizer-service.exe run
+## Documentation
 
-# Install as a real Windows service (administrator terminal). Copies the binary to Program Files.
-target\release\game-optimizer-service.exe install
-target\release\game-optimizer-service.exe uninstall   # refused while the recovery journal lists unrestored changes; --force overrides
+[User guide](docs/USER_GUIDE.md) · [Install and remove](docs/INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Safety rules](docs/OPTIMIZATION_SAFETY.md) · [Decisions](docs/DECISIONS.md) · [Supported Windows](docs/SUPPORT_MATRIX.md) · [Compatibility](docs/COMPATIBILITY.md) · [Benchmarking](docs/BENCHMARK.md) · [Backlog](TASK_BACKLOG.md)
 
-# Development: print process starts/stops and running profiled games (administrator terminal).
-target\debug\game-optimizer-service.exe watch [profiles.json]
-```
+## Licence
 
-Release UI builds only connect to the installed service, not to a console instance (ADR-015).
-
-The installed service keeps the game list (`profiles.json`) and its log in `%ProgramData%\GameOptimizer`. Only SYSTEM and Administrators can write there (ADR-017). The recovery journal lives in its `journal` subfolder, which standard users cannot read (ADR-019). The console instance uses `%LOCALAPPDATA%\GameOptimizer\service-dev` instead. A console instance needs an administrator terminal for game detection; without one, sessions still run, just without game context.
-
-## Repository layout
-
-```text
-crates/game-detection/     Process tracking (ETW + snapshot), PID-reuse-safe identity, game profiles
-crates/network-engine/     Windows Filtering Platform wrapper that changes and removes only the product's own rules, and reads others' to report a conflict (used by the service for the network block)
-crates/optimizer-core/     Shared logic: IPC protocol, framing, session state machine
-crates/process-engine/     Protected-process classification: which processes may never be touched, and why
-crates/optimizer-service/  Windows Service: pipe server, session owner, recovery journal, the
-                           priority, EcoQoS, background, power plan, update pause and network
-                           modules, install/uninstall
-crates/optimizer-ui/       UI and tray host (Slint)
-  ui/app.slint             Main window layout from the approved draft
-  src/main.rs              Wiring: settings, telemetry, service client, tray
-  src/service_client.rs    Pipe client; shows only service-reported state
-  src/file_dialog.rs       Windows file picker for Settings → Add game
-  src/foreground.rs        Foreground-window reports to the service during a session
-  src/telemetry.rs         The CPU, GPU and RAM tiles
-  src/thermal.rs           CPU temperature from a Windows thermal zone
-  src/gpu.rs               GPU usage and temperature
-  src/tray.rs              Notification-area icon and Open/Exit menu
-  src/startup.rs           Per-user Run key (--minimized)
-  src/settings.rs          %APPDATA%\GameOptimizer\ui-settings.json (theme, keep-online list)
-docs/                      Specification, architecture, safety, decisions
-```
-
-## Project workflow
-
-Work in small milestones. For each feature: agree on the behaviour, implement the smallest vertical slice, add tests, verify system restoration, measure idle overhead, and update the relevant documentation. System-changing features must not be merged until failure and rollback paths have been tested.
+Proprietary, all rights reserved. The app is built with [Slint](https://slint.dev/), used under its Royalty-free licence. Third-party notices are installed with the app.
