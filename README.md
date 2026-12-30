@@ -120,8 +120,8 @@ The differences in frames and latency are within normal variation.
 If you'd rather build it yourself, you need [Git](https://git-scm.com/), [Rust](https://rustup.rs/) and Visual Studio Build Tools with the C++ workload and a Windows SDK.
 
 ```powershell
-git clone https://github.com/okekechuks/OverDrive.git
-cd OverDrive
+git clone https://github.com/okekechuks/Optimizer.git
+cd Optimizer
 powershell -ExecutionPolicy Bypass -File .\tools\installer\Build-Package.ps1
 powershell -ExecutionPolicy Bypass -File .\dist\GameOptimizer-0.1.0\Install.ps1
 ```
