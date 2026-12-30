@@ -186,12 +186,6 @@ cargo fmt --all --check
 
 A debug build of the app connects to a service run in a console with `game-optimizer-service.exe run`. A release build connects only to the installed service. If your clone is in a synced folder, set `CARGO_TARGET_DIR` to a folder outside it. Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing code.
 
-## Limits
-
-- Tested on one laptop. Desktop PCs and a clean install on a second PC are not tested.
-- Not tested: shutting down during a session, blocking internet over IPv6, third-party firewalls, and anti-cheats other than Easy Anti-Cheat, BattlEye and EA Anticheat.
-- Add your games to the game list. A game the app does not recognise can be treated as a background program.
-
 ## Documentation
 
 [User guide](docs/USER_GUIDE.md) · [Install and remove](docs/INSTALL.md) · [Architecture](docs/ARCHITECTURE.md) · [Safety rules](docs/OPTIMIZATION_SAFETY.md) · [Decisions](docs/DECISIONS.md) · [Supported Windows](docs/SUPPORT_MATRIX.md) · [Compatibility](docs/COMPATIBILITY.md) · [Benchmarking](docs/BENCHMARK.md) · [Backlog](TASK_BACKLOG.md)
