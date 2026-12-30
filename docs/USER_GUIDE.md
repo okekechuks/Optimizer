@@ -26,7 +26,7 @@ Game Optimizer is proprietary software, all rights reserved.
 ## Your first session
 
 1. **Add your games.** Open Settings, then **Games**, then **Add game…**, and pick the game's `.exe` file. The list starts empty. A session follows a game from this list.
-2. **Pick your switches.** On the home page, open a category and turn switches on or off. They are locked while a session runs.
+2. **Pick your switches.** On the home page, open a category and turn switches on or off. They are locked while a session runs. The app does not remember them after it is closed.
 3. **Select START OPTIMISATION.** If **Game-only internet isolation** is on, your other programs lose the internet as the session starts. To let an app keep it, add it first under Settings, [Ignore network isolation](#apps-that-keep-their-internet).
 4. **Play.** The card at the top says **Console Mode Active**. It lists nothing more unless something failed. The service log records each change.
 5. **Stop.** Select **STOP OPTIMISATION**, or just close the game. Your settings are put back 30 seconds after the game closes.

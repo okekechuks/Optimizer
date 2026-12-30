@@ -20,15 +20,19 @@ SHA-256 of the current wizard: `0283d1c3fd70e393dc3e810e66a3d077c91264cf64d63745
 
 ## Using the app
 
-![The home screen while a session is running](docs/images/home-active.png)
+**Not active**
 
-*A session running.*
+![The home screen before a session, with the Start button](docs/images/home-idle.png)
+
+**Active**
+
+![The home screen while a session is running, with the Stop button](docs/images/home-active.png)
 
 ### The home screen
 
 - **Top left card:** says whether a session is on. Its button is **START OPTIMISATION**, then **STOP OPTIMISATION**. If something could not be put back, it becomes **RESTORE SETTINGS**.
 - **System performance:** live CPU, GPU and RAM readings.
-- **Optimisation controls:** three groups of switches. Select a group to open it. Switches are locked while a session runs.
+- **Optimisation controls:** three groups of switches. Select a group to open it. Switches are locked while a session runs. They go back to their defaults when the app is closed with **Exit** or the PC restarts.
 
 | Group | Switches |
 |---|---|
