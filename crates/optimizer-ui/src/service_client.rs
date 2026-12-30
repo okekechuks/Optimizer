@@ -469,18 +469,11 @@ fn modules_text(modules: &[ModuleReport]) -> String {
     text.replace("  ", " ").trim().to_owned()
 }
 
-/// What a Stop, or the recovery at service start, put back, in words
-/// (GO-065). Only what the service counted.
+/// What a Stop, or the recovery at service start, could not put back, in
+/// words (GO-065). Only what the service counted. Empty when all of it was
+/// put back: the owner asked on 30 December 2026 for no line saying so.
 fn restore_text(restore: &RestoreReport) -> String {
     let mut parts = Vec::new();
-    if restore.restored > 0 {
-        parts.push(format!(
-            "Settings restored: {} put back.",
-            changes(restore.restored)
-        ));
-    } else if restore.remaining == 0 {
-        parts.push("Nothing was put back.".to_owned());
-    }
     if restore.not_restorable > 0 {
         let n = restore.not_restorable;
         parts.push(format!(
@@ -556,15 +549,15 @@ pub fn status_text(status: &ServiceStatus) -> String {
     } else {
         modules_text(&status.modules)
     };
-    // After a Stop the modules are gone, so what was put back comes from the
+    // After a Stop the modules are gone, so what was left comes from the
     // restore report (GO-065).
-    let restore = status.restore.as_ref().map(restore_text);
-    let ready = match &restore {
-        Some(done) => format!("{done} Your system is ready for optimisation."),
-        None => "Your system is ready for optimisation.".to_owned(),
-    };
+    let restore = status
+        .restore
+        .as_ref()
+        .map(restore_text)
+        .filter(|left| !left.is_empty());
     let needs_restore = match &restore {
-        Some(done) => format!("{done} Select Restore settings to try again."),
+        Some(left) => format!("{left} Select Restore settings to try again."),
         None => {
             "Some changes could not be applied or restored. Select Restore settings to try again."
                 .to_owned()
@@ -582,7 +575,8 @@ pub fn status_text(status: &ServiceStatus) -> String {
         CoreState::Idle if status.issues.contains(&ServiceIssue::JournalUnavailable) => {
             journal_problem()
         }
-        CoreState::Idle => ready.as_str(),
+        // The title says it is ready; only what was left is added.
+        CoreState::Idle => restore.as_deref().unwrap_or_default(),
         CoreState::Preparing => "Checking which optimisations can be applied.",
         CoreState::Active => applied.as_str(),
         CoreState::Restoring => "Returning settings to their previous values.",
@@ -605,7 +599,7 @@ pub fn status_text(status: &ServiceStatus) -> String {
         return format!("{ended} {base}{rules_left}");
     }
     if status.state != CoreState::Active {
-        return format!("{base}{rules_left}");
+        return format!("{base}{rules_left}").trim_start().to_owned();
     }
     let mut text = match &status.game {
         Some(game) if game.running => format!("Following {}. {base}", game.display_name),
@@ -884,6 +878,7 @@ mod tests {
         // Rules left behind are mentioned whatever the state.
         let mut idle = status(CoreState::Idle, true);
         idle.issues = vec![ServiceIssue::NetworkRulesLeft];
+        assert!(status_text(&idle).starts_with("Windows may still hold"));
         assert!(status_text(&idle).contains("Restarting the PC removes it."));
     }
 
@@ -1003,19 +998,16 @@ mod tests {
     }
 
     #[test]
-    fn what_a_stop_put_back_is_said_after_it() {
+    fn only_what_a_stop_could_not_put_back_is_said() {
         let restored = RestoreReport {
             restored: 14,
             not_restorable: 0,
             remaining: 0,
         };
         let mut s = status(CoreState::Idle, true);
-        assert_eq!(status_text(&s), "Your system is ready for optimisation.");
+        assert_eq!(status_text(&s), "");
         s.restore = Some(restored);
-        assert_eq!(
-            status_text(&s),
-            "Settings restored: 14 changes put back. Your system is ready for optimisation."
-        );
+        assert_eq!(status_text(&s), "");
         s.restore = Some(RestoreReport {
             restored: 1,
             not_restorable: 2,
@@ -1023,23 +1015,18 @@ mod tests {
         });
         let text = status_text(&s);
         assert!(
-            text.starts_with(
-                "Settings restored: 1 change put back. 2 changes were left as they are"
-            ),
+            text.starts_with("2 changes were left as they are"),
             "{text}"
         );
         assert!(text.contains("(see the service log)"), "{text}");
-        // Nothing put back at all is not called a restore.
+        // Nothing put back at all still says what was left.
         s.restore = Some(RestoreReport {
             restored: 0,
             not_restorable: 1,
             remaining: 0,
         });
         let text = status_text(&s);
-        assert!(
-            text.starts_with("Nothing was put back. 1 change was left as it is"),
-            "{text}"
-        );
+        assert!(text.starts_with("1 change was left as it is"), "{text}");
     }
 
     #[test]
@@ -1055,7 +1042,7 @@ mod tests {
         let text = status_text(&s);
         assert_eq!(
             text,
-            "Settings restored: 12 changes put back. 2 changes could not be put back yet. Select Restore settings to try again."
+            "2 changes could not be put back yet. Select Restore settings to try again."
         );
         // Nothing was put back and everything is still to do.
         s.restore = Some(RestoreReport {
@@ -1126,10 +1113,7 @@ mod tests {
     #[test]
     fn unsupported_os_is_explained_when_idle() {
         assert!(status_text(&status(CoreState::Idle, false)).contains("not supported"));
-        assert_eq!(
-            status_text(&status(CoreState::Idle, true)),
-            "Your system is ready for optimisation."
-        );
+        assert_eq!(status_text(&status(CoreState::Idle, true)), "");
     }
 
     #[test]

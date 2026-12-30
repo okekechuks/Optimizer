@@ -93,7 +93,7 @@ Your settings are put back when any of these happens:
 - Windows restarts or shuts down. Shut down during a session has not been tested, especially with Windows Fast Startup on, so select **STOP OPTIMISATION** before you shut down.
 - The service crashes. Windows restarts it after 5 seconds, and it puts back everything in its journal before doing anything else. Windows does this for two crashes. After a third within a day the service stays stopped until the PC restarts or someone starts it. Network rules end at once, because they live only as long as the service process.
 
-When it is done, the card says, for example, "Settings restored: 23 changes put back." After a restart of Windows you normally see no such line, because the settings are put back before Windows closes.
+When it is done, the card shows **Ready to game?** again. It adds a line only if something could not be put back.
 
 One limit concerns lower priority. A program started by a throttled program takes on its lower priority. Stop looks for these and puts them back, but it can miss one, for example when a program in between has already closed, or after a crash of the service. Such a program keeps the lower priority until you close it.
 
