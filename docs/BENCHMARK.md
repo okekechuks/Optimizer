@@ -96,11 +96,7 @@ Start it before the game. At the start of the route press **Ctrl+Alt+F9**. A voi
 - **No percentage gain from a single run,** or from a difference within the spread (TESTING_RELEASE §5).
 - **Keep the CSV files.** The summaries can be recomputed from them with `Get-FrameSummary.ps1`.
 
-## 5. Checking the scripts
-
-`tools/benchmark/Test-Benchmark.ps1` runs the summary and the comparison on made-up captures whose answers are known, and exits non-zero if any answer is wrong. It needs no game, no PresentMon and no service.
-
-## 6. Anti-cheat
+## 5. Anti-cheat
 
 - **What PresentMon does:** it reads the frame events Windows already publishes through event tracing. It does not inject into the game or change it. The same method is used by widely available overlays.
 - **What it may still do:** it may ask Windows for a process's name.
