@@ -56,7 +56,7 @@ Four more switches are off until you turn them on. Each change is recorded first
 | Switch | What it does during a session |
 |---|---|
 | **Disable Nagle packet delay** | Sets `TcpAckFrequency` and `TCPNoDelay` to 1 on each network adapter with a default gateway. Windows may only read these when the adapter restarts, which the app never does, so the effect during a session is not proven. |
-| **Wi-Fi max performance while plugged in** | Sets Wi-Fi power saving to Maximum Performance in your active power plan, only while plugged in. It also stops Windows looking for other Wi-Fi networks and turns on streaming mode while the session runs. That is meant to remove short ping spikes; it is not yet measured. |
+| **Wi-Fi max performance while plugged in** | Sets Wi-Fi power saving to Maximum Performance in your active power plan, only while plugged in. It also stops Windows looking for other Wi-Fi networks and turns on streaming mode while the session runs. That is meant to remove short ping spikes. In one test on one PC it stopped the searches, but the spikes stayed. |
 | **Force High-Performance GPU** | Sets Windows' graphics preference for your game to High performance, as Settings, System, Display, Graphics does. A game reads it when it starts, so press Start before opening the game. For a game you have played with this switch on, it is set the moment you press Start. |
 | **Keep hard disks spinning during play** | Sets "Turn off hard disk after" to Never in your active power plan. Only while plugged in. |
 

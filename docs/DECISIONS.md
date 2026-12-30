@@ -1178,7 +1178,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 ## ADR-050 — Wi-Fi background scan off and streaming mode on for a session
 
-- **Status:** Installed 30 December 2026. A live session set and restored both values. Its effect on ping is not measured.
+- **Status:** Installed 30 December 2026. A live session set and restored both values. Measured in Fortnite: no gain in ping or frames.
 - **Date:** 30 December 2026
 - **Context:** In the Fortnite test of 30 December the Wi-Fi switch changed nothing on the development PC: the plan value was already Maximum Performance. The owner asked to improve the switches that showed no gain. In the same test the router answered in 2 ms at the median, with 15 jumps to 8 to 35 ms in about 17 minutes. A Wi-Fi background scan takes the radio off its channel and is a known cause of such spikes. That is a likely cause here, not a proven one.
 - **Decision:** when "Disable Wi-Fi power saving" is on, the session also sets two Native Wi-Fi settings on each connected interface: `wlan_intf_opcode_background_scan_enabled` to false and `wlan_intf_opcode_media_streaming_mode` to true.
@@ -1189,7 +1189,12 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
   - **Not on the protocol.** The switch and its module name are unchanged.
 - **Risks:** while the scan is off, Windows may not look for a better access point until the session ends or the link drops. If the service is killed, Windows may keep the settings until the next disconnect; recovery writes the old values when the service starts.
 - **Seen live:** on the development PC, build 4cde2bd, the SYSTEM service set both values, read them back and restored them.
-- **Not known yet:** whether the settings revert when the handle closes, and whether the ping spikes go away. A before and after ping log is needed.
+- **Measured, 30 December 2026:** Fortnite on the development PC, 20 minutes in 2-minute blocks, off and on in the order off on on off. Medians of 5 blocks each:
+  - Finished Wi-Fi scans a block: 2 off, 0 on. The change does stop the scans.
+  - Router ping every 100 ms: median 2 ms both; spikes of 10 ms or more 2.7 a minute off and 3.3 on; worst ping in a block 35 ms off and 39 on; nothing lost.
+  - Frames: 88.8 and 89.7 a second; PC latency 23.8 and 23.9 ms.
+  - So the background scans do not cause this PC's spikes. Their cause is not known.
+- **Not known yet:** whether the settings revert when the handle closes.
 
 ## ADR-051 — Energy preference where there is no High performance plan
 
