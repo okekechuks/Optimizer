@@ -18,7 +18,7 @@ If you want to check the file, compare its hash with mine:
 Get-FileHash .\GameOptimizer-0.1.0-Setup.exe
 ```
 
-SHA-256 of my current wizard: `0283d1c3fd70e393dc3e810e66a3d077c91264cf64d63745147970a6fb9fea4f`
+SHA-256 of my current wizard: `2c16a31966a76e31b830c0d1b691cd98214b92327f64569d313794c7017a450a`
 
 ## Using the app
 
