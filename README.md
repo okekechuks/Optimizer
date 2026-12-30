@@ -18,6 +18,39 @@ Get-FileHash .\GameOptimizer-0.1.0-Setup.exe
 
 SHA-256 of the current wizard: `0283d1c3fd70e393dc3e810e66a3d077c91264cf64d63745147970a6fb9fea4f`
 
+## Using the app
+
+![The home screen while a session is running](docs/images/home-active.png)
+
+*A session running.*
+
+### The home screen
+
+- **Top left card:** says whether a session is on. Its button is **START OPTIMISATION**, then **STOP OPTIMISATION**. If something could not be put back, it becomes **RESTORE SETTINGS**.
+- **System performance:** live CPU, GPU and RAM readings.
+- **Optimisation controls:** three groups of switches. Select a group to open it. Switches are locked while a session runs.
+
+| Group | Switches |
+|---|---|
+| **Network Optimisation** | Game-only internet isolation, Disable Nagle packet delay, Wi-Fi max performance while plugged in |
+| **Background Processes** | Hold Windows & app updates, Throttle idle apps (EcoQoS), Improve input delay |
+| **Hardware Optimisation** | High Performance power plan, Force High-Performance GPU, Keep hard disks spinning during play |
+
+While programs are offline, the Network group also shows **Show**, which lists them so you can keep one online, and **Restore network**.
+
+### Other places
+
+- **Settings** (top right): theme, launch on startup, apps that keep their internet, and your games. **Back** returns to the home screen.
+- **About** (top right): the version and a short summary.
+- **Tray:** closing the window hides the app next to the clock, and a session keeps running. The tray menu has **Open** and **Exit**. Exit stops a running session first.
+
+### Your first session
+
+1. Open **Settings**, then **Games**, then **Add game…**, and pick your game's `.exe`.
+2. Go back, open each group and set the switches you want.
+3. Select **START OPTIMISATION**, then play.
+4. Select **STOP OPTIMISATION**, or close the game. Your settings return 30 seconds after it closes.
+
 ## Features
 
 Every change the service makes is written to a recovery journal first, so it can be undone, even after a crash or a restart. Network rules need no record, because Windows removes them when the service stops.
@@ -88,10 +121,6 @@ powershell -ExecutionPolicy Bypass -File .\dist\GameOptimizer-0.1.0\Install.ps1
 ```
 
 The first command builds the programs, and the second installs them after an administrator prompt. To build the setup wizard yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `tools\installer\Build-Setup.ps1`.
-
-### First use
-
-Open **Settings**, then **Games**, then **Add game…**, and pick your game's `.exe`. Choose your switches and press **Start**.
 
 ### Remove
 
