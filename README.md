@@ -8,7 +8,7 @@ Press **Start** and it quiets background programs, holds updates and applies the
 
 ## Download
 
-**Setup wizard:** the Google Drive link will be added here.
+**Setup wizard:** [download from Google Drive](https://drive.google.com/file/d/1zd76Q0eMQN8ud4RgZodLYKjUVavAmyd3/view?usp=drive_link)
 
 To check the file you downloaded, compare its hash:
 
