@@ -14,11 +14,18 @@ use optimizer_core::protocol::{GameSummary, RejectReason, ServiceIssue};
 use crate::log::log_error;
 
 pub const FILE_NAME: &str = "profiles.json";
+/// The program paths games have run from, written by the service (ADR-040).
+pub const PATHS_FILE_NAME: &str = "game-paths.json";
+/// More than any list of games needs; the oldest go first.
+const MAX_PATHS: usize = 32;
 
 pub struct GameStore {
     /// `None` when there is no usable data folder or the file is unreadable.
     file: Option<PathBuf>,
     profiles: ProfileSet,
+    /// Where `paths` is saved; `None` keeps it in memory.
+    paths_file: Option<PathBuf>,
+    paths: Vec<String>,
 }
 
 impl GameStore {
@@ -30,13 +37,23 @@ impl GameStore {
         };
         let file = dir.join(FILE_NAME);
         match ProfileSet::load(&file) {
-            Ok(profiles) => (
-                Self {
-                    file: Some(file),
-                    profiles,
-                },
-                None,
-            ),
+            Ok(profiles) => {
+                let paths_file = dir.join(PATHS_FILE_NAME);
+                // Only a memory: one that cannot be read starts empty.
+                let paths = std::fs::read_to_string(&paths_file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or_default();
+                (
+                    Self {
+                        file: Some(file),
+                        profiles,
+                        paths_file: Some(paths_file),
+                        paths,
+                    },
+                    None,
+                )
+            }
             Err(err) => {
                 log_error!("game list {} not loaded: {err}", file.display());
                 (Self::unavailable(), Some(ServiceIssue::GameListUnreadable))
@@ -48,6 +65,50 @@ impl GameStore {
         Self {
             file: None,
             profiles: ProfileSet::default(),
+            paths_file: None,
+            paths: Vec::new(),
+        }
+    }
+
+    /// The remembered paths whose program is still on the list and on disk,
+    /// so that its graphics preference can be set before it next starts.
+    pub fn known_paths(&self) -> Vec<String> {
+        let listed = |name: &str| {
+            self.profiles
+                .profiles()
+                .iter()
+                .any(|g| g.executables.iter().any(|e| e.eq_ignore_ascii_case(name)))
+        };
+        self.paths
+            .iter()
+            .filter(|path| {
+                let path = Path::new(path);
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(listed)
+                    && path.is_file()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Keeps the paths a game was seen running from.
+    pub fn remember_paths(&mut self, paths: &[String]) {
+        let before = self.paths.len();
+        for path in paths {
+            if !self.paths.iter().any(|k| k.eq_ignore_ascii_case(path)) {
+                self.paths.push(path.clone());
+            }
+        }
+        if self.paths.len() == before {
+            return;
+        }
+        let over = self.paths.len().saturating_sub(MAX_PATHS);
+        self.paths.drain(..over);
+        if let Some(file) = &self.paths_file
+            && let Err(err) = save_paths(file, &self.paths)
+        {
+            log_error!("cannot save the game paths {}: {err}", file.display());
         }
     }
 
@@ -102,6 +163,12 @@ impl GameStore {
     }
 }
 
+fn save_paths(file: &Path, paths: &[String]) -> io::Result<()> {
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(paths)?)?;
+    std::fs::rename(&tmp, file)
+}
+
 /// Writes a temporary file and renames it over the old one, so a crash
 /// never leaves a half-written list.
 fn save(file: &Path, profiles: &ProfileSet) -> io::Result<()> {
@@ -140,6 +207,31 @@ mod tests {
         assert_eq!(store.remove("racer"), Ok(true));
         assert_eq!(store.remove("racer"), Ok(false));
         assert!(GameStore::open(Some(&dir)).0.summaries().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_games_path_is_remembered_while_it_is_listed_and_present() {
+        let dir = temp_dir("paths");
+        let program = dir.join("racer.exe");
+        std::fs::write(&program, "").unwrap();
+        let path = program.to_string_lossy().into_owned();
+        let (mut store, _) = GameStore::open(Some(&dir));
+        store.add("Racer", "racer.exe").unwrap();
+        store.remember_paths(&[path.clone(), path.to_uppercase()]);
+        assert_eq!(store.known_paths(), std::slice::from_ref(&path));
+
+        let (mut store, _) = GameStore::open(Some(&dir));
+        assert_eq!(
+            store.known_paths(),
+            std::slice::from_ref(&path),
+            "kept on disk"
+        );
+        store.remove("racer").unwrap();
+        assert!(store.known_paths().is_empty(), "no longer listed");
+        store.add("Racer", "racer.exe").unwrap();
+        std::fs::remove_file(&program).unwrap();
+        assert!(store.known_paths().is_empty(), "no longer on disk");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

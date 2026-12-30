@@ -34,6 +34,7 @@ mod service_host;
 mod source_scan;
 mod updates;
 mod watch;
+mod wifi_scan;
 
 use std::path::Path;
 use std::process::ExitCode;

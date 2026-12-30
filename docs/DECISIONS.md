@@ -1175,3 +1175,39 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 - **Risks:** a trimmed program is slow for a moment when it is used again, while its pages come back. Its dirty pages may be written to the page file, which is disk writes at Start. It may not help: Windows trims working sets itself when memory runs short.
 - **Tested:** a real program is trimmed and keeps running; one that ended is skipped; a reused process ID is not trimmed. With the trim alone nothing is journaled and the priority is unchanged; with both switches only the throttle is journaled. A protected program and one in use are not trimmed. The status reports the `memory_trim` module only when the switch is on (protocol 14).
 - **Not known yet:** whether it lowers input delay or page reads in a game. GO-080 needs a before and after.
+
+## ADR-050 — Wi-Fi background scan off and streaming mode on for a session
+
+- **Status:** Built in source, 30 December 2026. Not yet installed or measured.
+- **Date:** 30 December 2026
+- **Context:** In the Fortnite test of 30 December the Wi-Fi switch changed nothing on the development PC: the plan value was already Maximum Performance. The owner asked to improve the switches that showed no gain. In the same test the router answered in 2 ms at the median, with 15 jumps to 8 to 35 ms in about 17 minutes. A Wi-Fi background scan takes the radio off its channel and is a known cause of such spikes. That is a likely cause here, not a proven one.
+- **Decision:** when "Disable Wi-Fi power saving" is on, the session also sets two Native Wi-Fi settings on each connected interface: `wlan_intf_opcode_background_scan_enabled` to false and `wlan_intf_opcode_media_streaming_mode` to true.
+  - **Journaled and restored** like any other change (`set_wifi_scan`, module `wifi_power`). Restore writes back the values read before, only while they are still the session's.
+  - **One client handle** is held from Start until the restore. Windows applies these settings while any client asks for them.
+  - **Reconnects.** Windows resets both when the interface disconnects. The service checks every 30 s and sets them again. A restore while disconnected writes nothing and closes the record, since Windows has already reset the values.
+  - **No link drop, no adapter restart, no driver.** `wlanapi.dll` is loaded only when needed, so the service starts on a PC without the wireless service.
+  - **Not on the protocol.** The switch and its module name are unchanged.
+- **Risks:** while the scan is off, Windows may not look for a better access point until the session ends or the link drops. If the service is killed, Windows may keep the settings until the next disconnect; recovery writes the old values when the service starts.
+- **Not known yet:** whether the SYSTEM account may set both values on this PC, whether the settings revert when the handle closes, and whether the ping spikes go away. A before and after ping log in a game is needed.
+
+## ADR-051 — Energy preference where there is no High performance plan
+
+- **Status:** Built in source, 30 December 2026. Not yet installed or measured. Amends ADR-025.
+- **Date:** 30 December 2026
+- **Context:** Windows hides the High performance plan on PCs with modern standby, so the "High Performance power plan" switch did nothing on the development PC. The owner asked to improve the switches that showed no gain.
+- **Decision:** when the High performance plan is absent, the session sets the active plan's plugged-in processor energy performance preference to 0 (favour performance), through `PlanValue` like the other plan values (`set_energy_preference_ac`, module `power_scheme`). It touches neither the minimum processor state nor core parking.
+  - **The Windows power mode wins.** A power mode such as Best performance lies over the plan. When the active mode holds its own preference, nothing is written: the log says it already asks for full performance, or that the mode decides.
+  - **Where the plan exists** the switch still changes to it, as in ADR-025.
+  - **Reading the mode** means reading one registry value under `Control\Power`. The source scan that keeps the product away from service keys has a narrow exception for that line.
+- **On the development PC:** the active plugged-in mode is Best performance, whose preference is already 0. The switch therefore still changes nothing here.
+- **Not known yet:** any measured gain on a PC in the Balanced mode.
+- **Open for the owner:** Windows' High performance plan ships a 100% minimum processor state, which OPTIMIZATION_SAFETY §5 says not to force (noted in ADR-025).
+
+## ADR-052 — Graphics preference of known games set at Start
+
+- **Status:** Built in source, 30 December 2026. Not yet installed or run with a game. Amends ADR-040.
+- **Date:** 30 December 2026
+- **Context:** a game reads its graphics preference when it creates its graphics device. The session wrote it only once the game was running, so the write raced the game's start, and a game already running needed a restart.
+- **Decision:** the service keeps the paths games have run from in `game-paths.json` in its data folder (at most 32). At Start, with the switch on, it sets the preference for each remembered path whose program is still on the game list and on disk. It is journaled and restored as before. A game not seen before is handled as before.
+- **Limit:** the path is learnt in a session with the switch on, so a game's first such session still races.
+- **On the development PC:** Fortnite already has the preference, so nothing changes.

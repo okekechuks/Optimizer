@@ -30,10 +30,13 @@ use windows::Win32::System::Power::{
     PowerReadACValueIndex, PowerSetActiveScheme, SYSTEM_POWER_STATUS,
 };
 use windows::core::GUID;
+use winreg::RegKey;
+use winreg::enums::HKEY_LOCAL_MACHINE;
 
 use crate::journal::{ErrorInfo, Journal};
 use crate::log::log_info;
 use crate::operation::{self, ApplyOutcome, OpError, Operation, Recorded};
+use crate::plan_setting::{self, Setting};
 
 /// Windows' built-in High performance plan (`SCHEME_MIN`).
 pub const HIGH_PERFORMANCE: Scheme = Scheme(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
@@ -48,6 +51,14 @@ const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294
 /// The personality of High performance, Ultimate Performance and their
 /// copies (Power saver is 0, Balanced 2).
 const PERSONALITY_HIGH_PERFORMANCE: u32 = 1;
+
+/// The processor settings subgroup, and in it the energy performance
+/// preference (ADR-051).
+pub(crate) const PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
+pub(crate) const ENERGY_PREFERENCE: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
+
+/// Where Windows notes the power mode that lies over the active plan.
+const POWER_SCHEMES: &str = r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
 
 /// A power scheme, by GUID. Recorded as the usual lowercase text form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,7 +157,9 @@ fn source_from(ac_line: u8, battery_flag: u8) -> PowerSource {
 
 /// Switches to High performance for `session_id`, if policy allows: on AC,
 /// the plan exists, and the user is not already on a performance plan.
-/// Skips, with the reason, anything else.
+/// Without that plan, as on PCs with modern standby, the processor's energy
+/// preference is set to full performance instead (ADR-051). Skips, with the
+/// reason, anything else.
 pub fn use_high_performance(journal: &mut Journal, session_id: u64) -> ApplyOutcome {
     use_high_performance_on(journal, session_id, power_source())
 }
@@ -157,9 +170,57 @@ fn use_high_performance_on(
     session_id: u64,
     source: PowerSource,
 ) -> ApplyOutcome {
-    let outcome = switch_if_allowed(journal, session_id, source, &schemes(), HIGH_PERFORMANCE);
+    let available = schemes();
+    let outcome = if available.contains(&HIGH_PERFORMANCE) {
+        switch_if_allowed(journal, session_id, source, &available, HIGH_PERFORMANCE)
+    } else {
+        raise_energy_preference(journal, session_id, source, power_mode_preference())
+    };
     log_info!("power scheme: {outcome:?}");
     outcome
+}
+
+/// Sets the plan's energy preference to full performance, unless the Windows
+/// power mode (`mode`, its own value) decides it.
+fn raise_energy_preference(
+    journal: &mut Journal,
+    session_id: u64,
+    source: PowerSource,
+    mode: Option<u32>,
+) -> ApplyOutcome {
+    match mode {
+        Some(0) if source == PowerSource::Ac => {
+            ApplyOutcome::Skipped("the Windows power mode already asks for full performance".into())
+        }
+        Some(_) if source == PowerSource::Ac => {
+            ApplyOutcome::Skipped("the Windows power mode sets the energy preference itself".into())
+        }
+        _ => plan_setting::apply_on(journal, session_id, Setting::EnergyPreference, source),
+    }
+}
+
+/// The energy preference the active Windows power mode holds. The mode lies
+/// over the active plan, so it wins. `None` without a mode, or when the mode
+/// leaves the setting to the plan.
+fn power_mode_preference() -> Option<u32> {
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(POWER_SCHEMES)
+        .ok()?;
+    let text: String = key.get_value("ActiveOverlayAcPowerScheme").ok()?;
+    // All zeros is no mode.
+    let mode = Scheme::parse(&text).filter(|m| m.0 != 0)?.guid();
+    let mut value = 0u32;
+    // SAFETY: valid GUID pointers and one out-value, all outliving the call.
+    let result = unsafe {
+        PowerReadACValueIndex(
+            None,
+            Some(&mode as *const GUID),
+            Some(&PROCESSOR as *const GUID),
+            Some(&ENERGY_PREFERENCE as *const GUID),
+            &mut value,
+        )
+    };
+    (result == ERROR_SUCCESS).then_some(value)
 }
 
 /// Switches to `target` for `session_id`, if policy allows it on `source`
@@ -517,6 +578,26 @@ mod tests {
         assert_eq!(source_from(0, 0), PowerSource::Battery);
         assert_eq!(source_from(255, 128), PowerSource::Ac, "no battery");
         assert_eq!(source_from(255, 1), PowerSource::Unknown);
+    }
+
+    #[test]
+    fn a_power_mode_that_decides_the_preference_leaves_the_plan_alone() {
+        let dir = temp_dir("power-mode");
+        let mut journal = Journal::open(Some(&dir));
+        for (mode, expected) in [(0, "already asks"), (50, "sets the energy preference")] {
+            let outcome = raise_energy_preference(&mut journal, 1, PowerSource::Ac, Some(mode));
+            assert!(
+                matches!(&outcome, ApplyOutcome::Skipped(why) if why.contains(expected)),
+                "{mode}: {outcome:?}"
+            );
+        }
+        let outcome = raise_energy_preference(&mut journal, 1, PowerSource::Battery, Some(0));
+        assert!(
+            matches!(&outcome, ApplyOutcome::Skipped(why) if why.contains("battery")),
+            "{outcome:?}"
+        );
+        assert!(journal.records().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

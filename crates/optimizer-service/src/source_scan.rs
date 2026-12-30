@@ -103,13 +103,17 @@ fn violations(file: &str, code: &str) -> Vec<String> {
                 flag("a right over a service");
             }
         }
-        // A service is also disabled by writing its registry key. The one
+        // A service is also disabled by writing its registry key. One
         // exception is the TCP/IP interface values the Nagle switch sets
         // (ADR-042), which lie under the TCP/IP service's key but are not
-        // how a service starts.
+        // how a service starts. The other is the note of the active power
+        // mode, which is no service's key and is only read (ADR-051).
         let nagle = file == "optimizer-service/src/nagle.rs"
             && line.ends_with(r#"\Services\Tcpip\Parameters\Interfaces";"#);
-        if line.contains("CurrentControlSet") && !line.contains("KEY_READ") && !nagle {
+        let power_mode = file == "optimizer-service/src/power.rs"
+            && line.ends_with(r#"\Control\Power\User\PowerSchemes";"#);
+        if line.contains("CurrentControlSet") && !line.contains("KEY_READ") && !nagle && !power_mode
+        {
             flag("the services' registry keys, not to read");
         }
     }

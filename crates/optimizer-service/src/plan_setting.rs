@@ -1,6 +1,7 @@
 //! One plugged-in value of the active power plan, for the session: Wi-Fi
-//! power saving at maximum performance, and hard disks that do not turn off
-//! (ADR-042 §2, ADR-026 §3, re-enabled by the owner on 27 December 2026).
+//! power saving at maximum performance, hard disks that do not turn off
+//! (ADR-042 §2, ADR-026 §3, re-enabled by the owner on 27 December 2026),
+//! and the processor's energy preference at full performance (ADR-051).
 //!
 //! Only the AC value of the plan that is active at Start is written, and
 //! only on AC power. The battery value is never touched. The change goes
@@ -30,6 +31,9 @@ pub enum Setting {
     WifiPower,
     /// Hard disk, Turn off hard disk after, in seconds: 0 is never.
     DiskTimeout,
+    /// Processor, energy performance preference, 0 to 100: 0 favours
+    /// performance.
+    EnergyPreference,
 }
 
 impl Setting {
@@ -37,6 +41,7 @@ impl Setting {
         match self {
             Self::WifiPower => GUID::from_u128(0x19cbb8fa_5279_450e_9fac_8a3d5fedd0c1),
             Self::DiskTimeout => GUID::from_u128(0x0012ee47_9041_4b5d_9b77_535fba8b1442),
+            Self::EnergyPreference => power::PROCESSOR,
         }
     }
 
@@ -44,10 +49,12 @@ impl Setting {
         match self {
             Self::WifiPower => GUID::from_u128(0x12bbebe6_58d6_4636_95bb_3217ef867c1a),
             Self::DiskTimeout => GUID::from_u128(0x6738e2c4_e8a5_4a42_b16a_e040e769756e),
+            Self::EnergyPreference => power::ENERGY_PREFERENCE,
         }
     }
 
     /// What the session sets: maximum performance, or never turn off.
+    /// Each setting's value for that is 0.
     pub const fn desired(self) -> u32 {
         0
     }
@@ -56,6 +63,7 @@ impl Setting {
         match self {
             Self::WifiPower => "wi-fi power",
             Self::DiskTimeout => "disk sleep",
+            Self::EnergyPreference => "energy preference",
         }
     }
 }
@@ -78,6 +86,7 @@ impl Operation for PlanValue {
         match self.0 {
             Setting::WifiPower => ModuleId::WifiPower,
             Setting::DiskTimeout => ModuleId::DiskSleep,
+            Setting::EnergyPreference => ModuleId::PowerScheme,
         }
     }
 
@@ -85,6 +94,7 @@ impl Operation for PlanValue {
         match self.0 {
             Setting::WifiPower => "set_wifi_power_ac",
             Setting::DiskTimeout => "set_disk_timeout_ac",
+            Setting::EnergyPreference => "set_energy_preference_ac",
         }
     }
 
@@ -157,7 +167,7 @@ pub fn apply(journal: &mut Journal, session_id: u64, setting: Setting) -> ApplyO
     outcome
 }
 
-fn apply_on(
+pub(crate) fn apply_on(
     journal: &mut Journal,
     session_id: u64,
     setting: Setting,
@@ -233,7 +243,11 @@ mod tests {
     fn the_value_is_recorded_set_and_put_back() {
         let temp = TempScheme::new();
         temp.activate(temp.scheme);
-        for (setting, before) in [(Setting::DiskTimeout, 1200), (Setting::WifiPower, 2)] {
+        for (setting, before) in [
+            (Setting::DiskTimeout, 1200),
+            (Setting::WifiPower, 2),
+            (Setting::EnergyPreference, 25),
+        ] {
             // The Wi-Fi setting is missing on a PC without the subgroup.
             if setting == Setting::WifiPower
                 && PlanValue(setting)

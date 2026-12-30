@@ -54,6 +54,7 @@ use crate::power::{self, PowerScheme};
 use crate::priority::{self, ProcessPriority};
 use crate::security::{PIPE_SDDL, SecurityDescriptor};
 use crate::updates::{self, WindowsUpdatePause};
+use crate::wifi_scan::{self, WifiScan};
 
 /// How long a session's game may be gone before the session is restored.
 /// Covers games that restart themselves or hand over between executables.
@@ -78,6 +79,9 @@ const NETWORK_INTERVAL: Duration = Duration::from_secs(2);
 /// lists its rules. They end without a word if the Base Filtering Engine
 /// restarts.
 const NETWORK_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the follow task sets the Wi-Fi settings again after a reconnect
+/// (ADR-050).
+const WIFI_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// How many times Stop reads the process list for heirs, so that one started
 /// by a heir while that heir was being put back is found too.
 const HEIR_ROUNDS: usize = 3;
@@ -134,6 +138,10 @@ struct Shared {
     /// (GO-044). Never taken while holding `core`, `games` or `journal`, and
     /// takes none of them itself.
     network: Mutex<Option<NetworkBlock>>,
+    /// The Wi-Fi interfaces whose scan and streaming settings this session
+    /// holds (ADR-050). Cleared before a restore, so that no check writes
+    /// after it. Taken on its own.
+    wifi_held: Mutex<Vec<wifi_scan::Adapter>>,
     /// Opens the WFP rules of a session; a fake in tests.
     open_network: OpenRules,
     /// How often the follow task checks that the network rules are still
@@ -380,6 +388,7 @@ impl Shared {
             let recorded = journal.restore_incomplete(&refs);
             recorded.plus(sweep_heirs(&mut journal, session, &mut lowered, &refs))
         };
+        wifi_scan::release();
         let (spent, took) = (journal.stats().since(before), recovery_started.elapsed());
         if only_unrestorable_left(&summary) {
             issues.insert(ServiceIssue::UnrestorableChanges);
@@ -429,6 +438,7 @@ impl Shared {
             applying: Mutex::new(None),
             lowered: Mutex::new(lowered),
             network: Mutex::new(None),
+            wifi_held: Mutex::new(Vec::new()),
             open_network: network::open_wfp(),
             network_check_interval: NETWORK_CHECK_INTERVAL,
             journal_usable,
@@ -721,9 +731,15 @@ impl Shared {
             .nagle
             .then(|| self.machine_change(session_id, "nagle", |j| nagle::apply(j, session_id)));
         let wifi = hardware.wifi.then(|| {
-            self.machine_change(session_id, "wi-fi power", |j| {
+            let mut outcomes = vec![self.machine_change(session_id, "wi-fi power", |j| {
                 plan_setting::apply(j, session_id, Setting::WifiPower)
-            })
+            })];
+            let (scan, held) = self.machine_change(session_id, "wi-fi scan", |j| {
+                wifi_scan::apply(j, session_id, &WifiScan(wifi_scan::System))
+            });
+            outcomes.extend(scan);
+            *lock(&self.wifi_held) = held;
+            outcomes
         });
         let disks = hardware.disks.then(|| {
             self.machine_change(session_id, "disk sleep", |j| {
@@ -741,13 +757,29 @@ impl Shared {
             Some(Some(sid)) => Some(sid.clone()),
             None => None,
         };
+        // A game reads its graphics preference as it starts, so the games
+        // seen before get theirs now, not once they run (ADR-040).
+        let gpu_known = match &gpu_user {
+            Some(sid) => {
+                let known = lock(&self.games).known_paths();
+                self.machine_change(session_id, "gpu preference", |journal| {
+                    known
+                        .iter()
+                        .map(|path| gpu_pref::apply(journal, session_id, sid, path))
+                        .collect::<Vec<_>>()
+                })
+            }
+            None => Vec::new(),
+        };
         // A change that failed and could not be put back needs Restore.
-        let all_applied = ![&power, &updates, &wifi, &disks]
+        let all_applied = ![&power, &updates, &disks]
             .iter()
             .any(|o| matches!(o, Some(ApplyOutcome::NeedsRestore { .. })))
             && !nagle
                 .iter()
+                .chain(&wifi)
                 .flatten()
+                .chain(&gpu_known)
                 .any(|o| matches!(o, ApplyOutcome::NeedsRestore { .. }));
         // The network block needs no journal: its rules end with the WFP
         // session, whatever happens to the service (ADR-028).
@@ -781,15 +813,18 @@ impl Shared {
             .as_deref()
             .map(|o| outcomes_report(ModuleId::Nagle, o));
         core.wifi = wifi
-            .as_ref()
-            .map(|o| outcome_report(ModuleId::WifiPower, o));
+            .as_deref()
+            .map(|o| outcomes_report(ModuleId::WifiPower, o));
         core.disks = disks
             .as_ref()
             .map(|o| outcome_report(ModuleId::DiskSleep, o));
-        core.gpu = hardware
-            .gpu
-            .as_ref()
-            .map(|sid| if sid.is_some() { (0, 0, 0) } else { (0, 1, 0) });
+        core.gpu = hardware.gpu.as_ref().map(|sid| {
+            if sid.is_some() {
+                gpu_counts(&gpu_known)
+            } else {
+                (0, 1, 0)
+            }
+        });
         core.network = network;
         if overridden {
             core.issues.insert(ServiceIssue::NetworkRulesOverridden);
@@ -905,6 +940,14 @@ impl Shared {
         outcome
     }
 
+    /// Sets the session's Wi-Fi settings again if a reconnect reset them.
+    fn keep_wifi(&self) {
+        let held = lock(&self.wifi_held);
+        if !held.is_empty() {
+            wifi_scan::keep(&WifiScan(wifi_scan::System), &held);
+        }
+    }
+
     /// Sets the graphics preference of the followed game's `paths` for the
     /// user `sid`, from the follow task, and counts the outcomes.
     fn set_gpu(&self, session_id: u64, sid: &str, paths: &[String]) {
@@ -924,15 +967,10 @@ impl Shared {
             return;
         }
         if let Some(counts) = core.gpu.as_mut() {
-            for outcome in &outcomes {
-                match outcome {
-                    ApplyOutcome::Applied { .. } => counts.0 += 1,
-                    ApplyOutcome::Skipped(_) => counts.1 += 1,
-                    ApplyOutcome::Failed { .. } | ApplyOutcome::NeedsRestore { .. } => {
-                        counts.2 += 1;
-                    }
-                }
-            }
+            let (changed, skipped, failed) = gpu_counts(&outcomes);
+            counts.0 += changed;
+            counts.1 += skipped;
+            counts.2 += failed;
         }
         if outcomes
             .iter()
@@ -1229,6 +1267,8 @@ impl Shared {
         // Closing the gate waits for a background pass that is applying, so
         // the restore below sees every change it made.
         *lock(&self.applying) = None;
+        // Waits for a Wi-Fi check that is writing, and stops later ones.
+        lock(&self.wifi_held).clear();
         // Everything the journal still lists is restored, not only this
         // session's records: recovery after a crash may have left older ones.
         let recorded = self.restore_from_journal();
@@ -1278,6 +1318,8 @@ impl Shared {
             let summary = journal.restore_incomplete(&refs);
             (summary, journal.stats().since(before), started.elapsed())
         };
+        // The Wi-Fi settings are back; the handle is no longer needed.
+        wifi_scan::release();
         if summary != RestoreSummary::default() {
             log_info!(
                 "restored {} change(s), {} not restorable, {} failed; journal: {spent}; \
@@ -1624,7 +1666,12 @@ async fn follow_game(
     gpu_user: Option<String>,
 ) {
     // Program paths whose graphics preference this session has dealt with.
-    let mut gpu_done: HashSet<String> = HashSet::new();
+    // Start has dealt with the ones it remembered.
+    let mut gpu_done: HashSet<String> = if gpu_user.is_some() {
+        lock(&shared.games).known_paths().into_iter().collect()
+    } else {
+        HashSet::new()
+    };
     let Follow {
         mut tracker,
         mut events,
@@ -1653,6 +1700,7 @@ async fn follow_game(
     network_tick.tick().await; // Start just blocked what runs
     let mut next_network = Instant::now() + NETWORK_INTERVAL;
     let mut next_network_check = Instant::now() + shared.network_check_interval;
+    let mut next_wifi_check = Instant::now() + WIFI_CHECK_INTERVAL;
 
     loop {
         let deadline = follower.restore_deadline();
@@ -1740,6 +1788,7 @@ async fn follow_game(
                 .filter(|p| gpu_done.insert(p.clone()))
                 .collect();
             if !new.is_empty() {
+                lock(&shared.games).remember_paths(&new);
                 let worker = shared.clone();
                 let sid = sid.clone();
                 let _ = tokio::task::spawn_blocking(move || worker.set_gpu(session_id, &sid, &new))
@@ -1778,6 +1827,13 @@ async fn follow_game(
                 worker.update_network(session_id, &tracker, &profiles);
             })
             .await;
+        }
+        // The loop wakes at least every `LOST_CHECK_INTERVAL` or
+        // `POLL_INTERVAL`, so no timer of its own is needed.
+        if !update.restore_due && Instant::now() >= next_wifi_check {
+            next_wifi_check = Instant::now() + WIFI_CHECK_INTERVAL;
+            let worker = shared.clone();
+            let _ = tokio::task::spawn_blocking(move || worker.keep_wifi()).await;
         }
         // The programs in use, from the latest reports whatever their age:
         // to put changes back, any sign of use is enough.
@@ -2007,6 +2063,19 @@ fn resync(tracker: &mut ProcessTracker, session_id: u64, why: &str) {
     }
 }
 
+/// Changed, skipped and failed, of the graphics preference changes.
+fn gpu_counts(outcomes: &[ApplyOutcome]) -> (u32, u32, u32) {
+    let mut counts = (0, 0, 0);
+    for outcome in outcomes {
+        match outcome {
+            ApplyOutcome::Applied { .. } => counts.0 += 1,
+            ApplyOutcome::Skipped(_) => counts.1 += 1,
+            ApplyOutcome::Failed { .. } | ApplyOutcome::NeedsRestore { .. } => counts.2 += 1,
+        }
+    }
+    counts
+}
+
 /// The full paths of the followed game's own running programs, as Windows
 /// names them in the graphics settings (`C:\...\game.exe`).
 fn game_paths(
@@ -2120,6 +2189,8 @@ pub fn restorers() -> Vec<Box<dyn Restorer>> {
         Box::new(OperationRestorer(NagleOff)),
         Box::new(OperationRestorer(PlanValue(Setting::WifiPower))),
         Box::new(OperationRestorer(PlanValue(Setting::DiskTimeout))),
+        Box::new(OperationRestorer(PlanValue(Setting::EnergyPreference))),
+        Box::new(OperationRestorer(WifiScan(wifi_scan::System))),
         Box::new(OperationRestorer(GpuPreference)),
     ]
 }
@@ -3260,6 +3331,8 @@ mod tests {
             (ModuleId::WindowsUpdate, "pause_windows_update"),
             (ModuleId::Nagle, "set_tcp_no_delay"),
             (ModuleId::WifiPower, "set_wifi_power_ac"),
+            (ModuleId::WifiPower, "set_wifi_scan"),
+            (ModuleId::PowerScheme, "set_energy_preference_ac"),
             (ModuleId::DiskSleep, "set_disk_timeout_ac"),
             (ModuleId::GpuPreference, "set_gpu_preference"),
         ];
@@ -3282,9 +3355,9 @@ mod tests {
         assert_eq!(restorers.len(), journaled.len());
         // Nor are there more operations than restorers: every change is
         // journaled through one, so a new one has to be registered.
-        // `PlanValue` is one operation that serves two plan settings.
+        // `PlanValue` is one operation that serves three plan settings.
         let operations = crate::source_scan::operations();
-        assert_eq!(operations.len() + 1, restorers.len(), "{operations:#?}");
+        assert_eq!(operations.len() + 2, restorers.len(), "{operations:#?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
