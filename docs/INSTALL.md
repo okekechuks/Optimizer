@@ -17,7 +17,7 @@ The binaries are not code-signed (ADR-047, ADR-053). Check the SHA-256 of what y
 
 ## Setup wizard
 
-`tools/installer/Build-Setup.ps1` builds `GameOptimizer-<version>-Setup.exe` with Inno Setup 6. The wizard unpacks the package into `%ProgramFiles%\GameOptimizer\.setup`, which only administrators can change, runs the package's `Install.ps1`, and removes the unpacked files. So the checks and steps below are the same either way. If `Install.ps1` stops, the wizard shows its message and exits with code 1. After a successful install it opens the author's portfolio page as the signed-in user; a silent install does not.
+`tools/installer/Build-Setup.ps1` builds `GameOptimizer-<version>-Setup.exe` with Inno Setup 6. The wizard unpacks the package into `%ProgramFiles%\GameOptimizer\.setup`, which only administrators can change, runs the package's `Install.ps1`, and removes the unpacked files. So the checks and steps below are the same either way. If `Install.ps1` stops, the wizard shows its message and exits with code 1. After a successful install it opens my portfolio page as the signed-in user; a silent install does not.
 
 ## Install or upgrade
 
