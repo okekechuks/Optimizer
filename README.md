@@ -111,7 +111,7 @@ The differences in frames and latency are within normal variation. Frame rate an
 
 ### With the setup wizard
 
-1. Download `GameOptimizer-0.1.0-Setup.exe` from the link above.
+1. Download `GameOptimizer-0.1.0-Setup.exe` with the button above. Google Drive says it can't scan the file for viruses: choose **Download anyway**.
 2. Close your games and run it. Windows may say "Windows protected your PC" because the beta is not code-signed: choose **More info**, then **Run anyway**. Where Smart App Control is on, Windows may block it completely.
 3. Accept the administrator prompt and follow the pages. When it finishes, the [author's portfolio](https://mycmsportfolio.vercel.app/) opens in your browser.
 
