@@ -1,0 +1,13 @@
+Setup installs:
+  - Game Optimizer Service, a Windows service that runs with system rights
+    so it can make changes and undo them;
+  - the Game Optimizer app, with a Start menu entry.
+
+Nothing changes until you press Start. Stop puts your settings back.
+
+This is a beta. It is not code-signed and has been tested on one PC.
+Close your games before you continue.
+
+When Setup finishes, the author's portfolio page opens in your browser.
+
+Proprietary software, all rights reserved.
