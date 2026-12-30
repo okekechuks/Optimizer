@@ -16,7 +16,7 @@ To check the file you downloaded, compare its hash:
 Get-FileHash .\GameOptimizer-0.1.0-Setup.exe
 ```
 
-SHA-256: added with the link.
+SHA-256 of the current wizard: `0283d1c3fd70e393dc3e810e66a3d077c91264cf64d63745147970a6fb9fea4f`
 
 ## Features
 
