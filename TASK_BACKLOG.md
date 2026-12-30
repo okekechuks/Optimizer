@@ -459,6 +459,25 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **Dependency:** GO-070 harness and GO-071 overhead. Live game runs need the owner's go and the dev PC checks (idle, no foreground surprise, no build running).
 - **Status:** Ready, waiting on the owner's game runs (25 December 2026). The tools follow the protocol above: each run is labelled off or on and checked against the service, the comparison reports medians and ranges per state, and calls a difference real only when the ranges do not overlap with at least 3 runs a side. It also warns when the driver, power or display mode changed between runs. The runs themselves need the owner to play the same scenario at least 3 times each way (docs/BENCHMARK.md §3). Latency: PresentMon's input-to-photon comes from Windows input events, and PC latency needs a Reflex game; neither is a hardware click-to-photon test, and the report says which one it is.
 - **29 December 2026:** first attempt, on Apex Legends: no run recorded. Windows refused PresentMon's trace session while the game ran, very likely EA Anticheat (docs/BENCHMARK.md §6). The session stayed stopped and nothing was changed. `Start-BenchmarkSession.ps1` was checked with a stand-in process. Another game is needed, or manual readings for Apex.
+- **30 December 2026:** first game runs, on Fortnite, on the development PC. **No significant gain was measured.** Not marked Done (below). PresentMon, attached by process ID, ran beside Easy Anti-Cheat with no warning.
+  - **App off against on**, one stretch each: 7 minutes off, then 9 minutes on. On were the switches the owner uses: background throttle with the memory trim, internet block, update hold, Nagle, hard disks, Wi-Fi power, GPU and power plan (the last three changed nothing, as this PC already had those settings or no such plan). 30 s blocks, Mann-Whitney test.
+
+    | Measure | Off | On | p |
+    |---|---|---|---|
+    | Frames a second | 116.5 | 118.1 | 0.82 |
+    | 1% low, frames a second | 59.9 | 64.2 | not tested |
+    | Frame time, 99th percentile (ms) | 13.9 | 13.1 | 0.50 |
+    | PC latency, median (ms) | 19.0 | 19.5 | 0.48 |
+    | Stutters a minute | 15.8 | 11.6 | not tested |
+    | Ping to the router, median (ms) | 2 | 2 | not tested |
+    | Lost router pings | 0% | 0% | not tested |
+    | TCP connect to an Epic server, median (ms) | 118 | 118 | not tested |
+    | Free memory, median (MB) | 1,577 | 2,067 | not tested |
+    | Pages read from disk a second, 95th percentile | 920 | 158 | not tested |
+
+  - **Wi-Fi scan block alone** (ADR-050), 2-minute blocks in the order off on on off, medians of 5 blocks: Wi-Fi scans a block 2 and 0; router ping spikes of 10 ms or more 2.7 and 3.3 a minute; frames 88.8 and 89.7; 1% low 40.8 and 41.5; PC latency 23.8 and 23.9 ms; nothing lost. The scans stopped and nothing else improved. Frames were lower than in the first test in both states; why is not known.
+  - **Not done, so the task stays open:** repeated alternating runs of the whole app, ping and loss to the match server (needs administrator rights to trace), and temperatures. The capture and test scripts were one-off and are not in the repository.
+  - **Seen, not acted on:** HP's `AppHelperCap` service keeps about 1.2 processor threads busy, with or without a game. The owner chose to leave it.
 
 ### GO-073 — Test crash/reboot/recovery matrix
 - Kill UI, crash service, interrupt apply/restore, reboot mid-session.
@@ -530,3 +549,4 @@ Note, 25 December 2026, for M3 to M5: the Fortnite runs and telemetry readings o
 - **Acceptance:** a measured before and after on the development PC for input-to-frame latency and page reads, in the same scenario; no claim of a gain that is not measured; every change journaled and restorable; no process killed, suspended or given Realtime priority.
 - **Status:** Not started. Builds on the background throttle (ADR-032) and the memory trim idea in the 13 December discussion. Needs a measurement harness first (GO-070).
 - **29 December 2026:** first step built, not measured. The owner chose a memory trim of background programs, as the switch "Improve input delay" under Background processes, off by default (ADR-049). Unit and live-process tests pass; it has not run in an installed build or a game. PresentMon cannot run beside Apex (GO-072), so input delay there cannot be measured by this project; page reads and available memory can, and the log records the memory each trim frees.
+- **30 December 2026:** run in Fortnite with the other switches (GO-072). PC latency did not improve (19.0 ms off, 19.5 ms on). Page reads and free memory improved in that run, which was one stretch each way and changed several switches at once, so the trim's own effect is not known. Not marked Done: no gain in input delay.

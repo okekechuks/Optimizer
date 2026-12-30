@@ -1198,7 +1198,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 ## ADR-051 — Energy preference where there is no High performance plan
 
-- **Status:** Built in source, 30 December 2026. Not yet installed or measured. Amends ADR-025.
+- **Status:** Installed 30 December 2026. A live session wrote nothing, as the power mode already asked for full performance. Not measured on a PC in the Balanced mode. Amends ADR-025.
 - **Date:** 30 December 2026
 - **Context:** Windows hides the High performance plan on PCs with modern standby, so the "High Performance power plan" switch did nothing on the development PC. The owner asked to improve the switches that showed no gain.
 - **Decision:** when the High performance plan is absent, the session sets the active plan's plugged-in processor energy performance preference to 0 (favour performance), through `PlanValue` like the other plan values (`set_energy_preference_ac`, module `power_scheme`). It touches neither the minimum processor state nor core parking.
@@ -1211,7 +1211,7 @@ The owner answered "yes for m3". It was read as accepting the recommendations ab
 
 ## ADR-052 — Graphics preference of known games set at Start
 
-- **Status:** Built in source, 30 December 2026. Not yet installed or run with a game. Amends ADR-040.
+- **Status:** Installed 30 December 2026. Not yet run with a game with this switch on. Amends ADR-040.
 - **Date:** 30 December 2026
 - **Context:** a game reads its graphics preference when it creates its graphics device. The session wrote it only once the game was running, so the write raced the game's start, and a game already running needed a restart.
 - **Decision:** the service keeps the paths games have run from in `game-paths.json` in its data folder (at most 32). At Start, with the switch on, it sets the preference for each remembered path whose program is still on the game list and on disk. It is journaled and restored as before. A game not seen before is handled as before.
