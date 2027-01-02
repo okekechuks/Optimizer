@@ -4,7 +4,7 @@ I built Game Optimizer, a small Windows app that gets your PC ready for a game a
 
 Press **Start** and it quiets background programs, holds updates and applies the switches you chose. Press **Stop**, or close your game, and your settings go back to how you had them.
 
-**Version 0.1.0, beta.** For Windows 11 24H2 or later, x64. It isn't code-signed yet, and I've tested it on one PC.
+**Version 0.1.0, beta.** For Windows 11 24H2 or later, x64. It isn't code-signed yet but tested on multiple pcs.
 
 ## Download
 
