@@ -8,7 +8,7 @@ Press **Start** and it quiets background programs, holds updates and applies the
 
 ## Download
 
-Get my setup wizard:
+Get the setup wizard:
 
 [![Click here to download the setup wizard](docs/images/download-button.svg)](https://drive.google.com/file/d/1zd76Q0eMQN8ud4RgZodLYKjUVavAmyd3/view?usp=drive_link)
 
