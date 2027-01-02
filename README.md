@@ -12,13 +12,6 @@ Get the setup wizard:
 
 [![Click here to download the setup wizard](docs/images/download-button.svg)](https://drive.google.com/file/d/1zd76Q0eMQN8ud4RgZodLYKjUVavAmyd3/view?usp=drive_link)
 
-If you want to check the file, compare its hash with mine:
-
-```powershell
-Get-FileHash .\GameOptimizer-0.1.0-Setup.exe
-```
-
-SHA-256 of my current wizard: `2c16a31966a76e31b830c0d1b691cd98214b92327f64569d313794c7017a450a`
 
 ## Using the app
 
